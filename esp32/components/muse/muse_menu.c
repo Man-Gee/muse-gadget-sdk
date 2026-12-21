@@ -759,6 +759,10 @@ static void align_on_bar(lv_obj_t *l, int slot, int pad)
     }
 }
 
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+static lv_obj_t *s_note4_rule_obj;
+#endif
+
 void muse_menu_build(lv_obj_t *parent, int w, int h)
 {
     bool small = h < 200 || w < 200;
@@ -833,6 +837,9 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
 
     /* Hints sit next to their buttons, where the face shows their icons. */
     lv_obj_t *rule = lv_obj_create(s_root);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    s_note4_rule_obj = rule;
+#endif
     lv_obj_remove_style_all(rule);
     lv_obj_set_size(rule, w, 1);
     muse_theme_set_style_bg_color(rule, lv_color_hex(COLOR_RULE), 0);
@@ -895,3 +902,36 @@ void muse_menu_close(void)
     s_open = false;
     lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
 }
+
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+void muse_menu_note4_on_resize(int w, int h)
+{
+    if (!s_root || w <= 0 || h <= 0) {
+        return;
+    }
+    const bool small = h < 200 || w < 200;
+    const int pad = small ? 2 : 8;
+    const int title_h = small ? lv_font_get_line_height(muse_lang_label_font(muse_lang_menu("MENU"), s_fine)) + 5 : 40;
+    const int hint_h = small ? 17 : 44;
+    s_row_h = small ? 16 : 36;
+    s_visible_rows = (h - title_h - hint_h) / s_row_h;
+    if (s_visible_rows < 1) s_visible_rows = 1;
+
+    lv_obj_set_size(s_root, w, h);
+    if (s_title) lv_obj_align(s_title, LV_ALIGN_TOP_MID, 0, small ? 3 : 12);
+    if (s_list) {
+        lv_obj_set_size(s_list, w, s_visible_rows * s_row_h);
+        lv_obj_set_pos(s_list, 0, title_h);
+    }
+    if (s_page_box) {
+        lv_obj_set_size(s_page_box, w - 4 * pad, h - hint_h - 1 - (title_h + pad));
+        lv_obj_set_pos(s_page_box, 2 * pad, title_h + pad);
+    }
+    if (s_note4_rule_obj) {
+        lv_obj_set_size(s_note4_rule_obj, w, 1);
+        lv_obj_align(s_note4_rule_obj, LV_ALIGN_BOTTOM_MID, 0, -hint_h);
+    }
+    if (s_hint_down) align_on_bar(s_hint_down, bar_slot(&muse_board->aux_hint), pad);
+    if (s_hint_select) align_on_bar(s_hint_select, bar_slot(&muse_board->talk_hint), pad);
+}
+#endif

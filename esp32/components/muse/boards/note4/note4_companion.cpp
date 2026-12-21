@@ -1,21 +1,24 @@
 /*
- * ZecTrix NOTE4 Unified Mode, Menu, Transcript & EPUB Companion Controller
+ * ZecTrix NOTE4 Unified Mode, Menu, Multi-Turn Conversation History & EPUB Controller
  *
  * Implements:
  * - Non-blocking event dispatch (`poll_buttons` & `on_ws_command` never block on SPI
- *   or touch NVS/LittleFS on PSRAM/4KB stacks; all rendering, flash writes, and SSD2683
+ *   e-paper refreshes or flash I/O; all NVS/LittleFS saves and SSD2683 display
  *   refreshes run exclusively on `epd_worker_task`'s 8 KB internal SRAM stack)
  * - Unified UP+OK Menu (consistent across Muse Mode & eBook Mode, Item #1 = Switch Mode,
  *   1-press = 1-item without hold auto-repeat, zero right-edge cutoff in 300x400 vertical
- *   modes, true physical button footer, and safe Menu Power Off with confirmation)
- * - Default enhanced `FACE` layout (with live vertical Volume Bar & bottom CJK/English
- *   transcript banner) + toggleable full-screen `TEXT` white-paper transcript layout
+ *   modes, true physical button footer, Clear Chat History, and Menu Power Off)
+ * - Default enhanced `FACE` layout (1:1 aspect ratio in 0/90/180/270 deg, vertical Volume Bar,
+ *   and 20-second readable bottom CJK/English transcript card)
+ * - Scrollable multi-turn `TEXT` white-paper conversation history preserving past turns and
+ *   untruncated long structured Markdown responses (headings, numbered lists, bullets, CJK)
  * - `display.show_text` & `device.set_mode` gadget commands + offline LittleFS EPUB reader
  */
 #include "note4_companion.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
@@ -70,7 +73,13 @@ const char *TAG = "note4_comp";
 const char *kNvsNamespace = "note4_cfg";
 const char *kDefaultBookPath = "/files/book.epub";
 const char *kMemoFilePath = "/files/memo.txt";
+const char *kChatHistoryPath = "/files/chat_history.log";
+
 constexpr size_t kMaxBookmarks = 12;
+constexpr size_t kMaxChatMessages = 32;
+constexpr size_t kMaxSingleMsgBytes = 24576;     /* 24 KB per structured response */
+constexpr size_t kMaxTotalChatBytes = 65536;     /* 64 KB in-memory history */
+constexpr size_t kMaxPersistedChatBytes = 16384; /* 16 KB persisted across reboots */
 
 enum class OverlayView : uint8_t {
     kNone = 0,          /* Showing primary mode (Muse Face/Transcript OR eBook Reader) */
@@ -97,6 +106,7 @@ enum class MenuAction : uint8_t {
     kAgentTranscriptToggle,
     kMutedAutoTranscriptToggle,
     kMuseScreenStyleToggle,
+    kClearChatHistory,
     kRotateScreen,
     kDeskStatusMemo,
     kPomodoro,

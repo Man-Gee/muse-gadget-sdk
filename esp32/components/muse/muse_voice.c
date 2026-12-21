@@ -2690,7 +2690,9 @@ static void face_show(face_t face)
         s_face_until = now + FACE_TIMEOUT_US;
         break;
     case FACE_RESPONDING:
+#if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
         muse_state_set_caption("%s", "");
+#endif
         set_mode(MUSE_MODE_SPEAKING);
         s_face_until = now + FACE_TIMEOUT_US;
         break;

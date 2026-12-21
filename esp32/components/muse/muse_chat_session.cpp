@@ -84,6 +84,7 @@
 extern "C" {
 void note4_companion_on_user_transcript(const char *utf8_text, bool is_final);
 void note4_companion_on_agent_transcript(const char *utf8_text);
+void note4_companion_on_agent_message(const char *msg_id, const char *utf8_text, bool is_final);
 bool note4_companion_should_show_user_transcript(void);
 bool note4_companion_should_show_agent_transcript(void);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
@@ -175,11 +176,16 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define MP3_DECODE_JUNK_MAX (32 * 1024)    /* searched since the last frame decoded: no more */
 #define MP3_DECODE_JUNK_TOTAL (64 * 1024)  /* nor in all: a file's whole search stays bounded */
 #define EV_TEXT 72
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#define CAPTION_TEXT (16 * 1024)           /* e-paper reader: pace captions across long replies */
+#define TEXT_MAX     (32 * 1024)           /* keep full structured replies in PSRAM without 1 KB cut */
+#else
 #define CAPTION_TEXT 1024                  /* a message's text, for captions timed to its speech */
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #define TEXT_MAX (32 * 1024)               /* the whole reply, kept for later review, in PSRAM */
 #else
 #define TEXT_MAX CAPTION_TEXT
+#endif
 #endif
 /* The part of a message's kept text the automatic captions pace and show. */
 #define CAPTION_LEN(text) strnlen((text), CAPTION_TEXT - 1)
@@ -1981,9 +1987,13 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
         cJSON_AddStringToObject(body, "message", text);
         cJSON_AddStringToObject(body, "output_modality", modality);
     }
+#if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     if (spoken) {
         cJSON_AddStringToObject(body, "device", MUSE_CHAT_SPOKEN_DEVICE);
     }
+#else
+    (void)spoken;
+#endif
     char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     size_t len = json ? strlen(json) : 0;
@@ -2454,6 +2464,11 @@ static void append_visible(msg_t &m, const char *text, size_t add)
             memcpy(full + used, text, take);
             full[take < add ? whole_chars(full, used + take) : used + take] = '\0';
         }
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        if (strcmp(m.id, "local-notice") != 0 && full[0] != '\0') {
+            note4_companion_on_agent_message(m.id, full, false);
+        }
+#endif
     }
     m.len += add;
     size_t have = strlen(m.tail);
@@ -2684,6 +2699,15 @@ static void message_done(int i, const char *final_text, bool row = false)
     }
     m.done = true;
     mark(M_DONE);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (!emptied && strcmp(m.id, "local-notice") != 0) {
+        const char *note4_full = (final_text && final_text[0]) ? final_text
+            : (m.len && s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr);
+        if (note4_full && note4_full[0]) {
+            note4_companion_on_agent_message(m.id, note4_full, true);
+        }
+    }
+#endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     /* Keep complete final text, rather than the 1 KB automatic-caption copy.
      * turn_detach()'s own "working on it" notice isn't an answer: keep the last one. */
@@ -3231,33 +3255,37 @@ static void on_event(cJSON *line)
     pending_retract(event, payload, line);
     if (s_turn.phase == P_IDLE) {
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        /* Mirror live assistant replies onto NOTE4 screen even when PTT ran over BLE phone app */
-        static char s_note4_ble_reply[1024];
+        /* Mirror full untruncated assistant replies (up to 24 KB in PSRAM) onto NOTE4 screen
+         * even when Push-to-Talk routed over the BLE phone app! */
+        EXT_RAM_BSS_ATTR static char s_note4_ble_reply[24576];
+        static char s_note4_ble_id[80];
         static size_t s_note4_ble_len = 0;
+        const char *ev_id = msg_id(payload, line);
         if (!strcmp(event, "delta.message_start")) {
             s_note4_ble_len = 0;
             s_note4_ble_reply[0] = '\0';
+            strlcpy(s_note4_ble_id, ev_id ? ev_id : "", sizeof(s_note4_ble_id));
         } else if (!strcmp(event, "delta.text_append") && payload) {
+            if (ev_id && ev_id[0]) {
+                if (s_note4_ble_id[0] && strcmp(s_note4_ble_id, ev_id) != 0) {
+                    s_note4_ble_len = 0;
+                    s_note4_ble_reply[0] = '\0';
+                }
+                strlcpy(s_note4_ble_id, ev_id, sizeof(s_note4_ble_id));
+            }
             const char *piece = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "text"));
             if (piece && piece[0]) {
                 const size_t plen = strlen(piece);
-                if (s_note4_ble_len + plen >= sizeof(s_note4_ble_reply)) {
-                    const size_t keep = sizeof(s_note4_ble_reply) / 2;
-                    if (s_note4_ble_len > keep) {
-                        memmove(s_note4_ble_reply, s_note4_ble_reply + (s_note4_ble_len - keep), keep);
-                        s_note4_ble_len = keep;
-                    } else {
-                        s_note4_ble_len = 0;
-                    }
+                if (s_note4_ble_len + 1 < sizeof(s_note4_ble_reply)) {
+                    const size_t avail = sizeof(s_note4_ble_reply) - 1 - s_note4_ble_len;
+                    const size_t copy_n = plen <= avail ? plen : whole_chars(piece, avail);
+                    memcpy(s_note4_ble_reply + s_note4_ble_len, piece, copy_n);
+                    s_note4_ble_len += copy_n;
+                    s_note4_ble_reply[s_note4_ble_len] = '\0';
                 }
-                const size_t avail = sizeof(s_note4_ble_reply) - 1 - s_note4_ble_len;
-                const size_t copy_n = plen < avail ? plen : avail;
-                memcpy(s_note4_ble_reply + s_note4_ble_len, piece, copy_n);
-                s_note4_ble_len += copy_n;
-                s_note4_ble_reply[s_note4_ble_len] = '\0';
-                note4_companion_on_agent_transcript(s_note4_ble_reply);
+                note4_companion_on_agent_message(s_note4_ble_id, s_note4_ble_reply, false);
                 if (note4_companion_should_show_agent_transcript() && !note4_subs_band_active()) {
-                    const size_t tail_max = 120;
+                    const size_t tail_max = 240;
                     const char *tail = s_note4_ble_len > tail_max
                         ? (s_note4_ble_reply + s_note4_ble_len - tail_max)
                         : s_note4_ble_reply;
@@ -3267,20 +3295,22 @@ static void on_event(cJSON *line)
             }
         } else if ((!strcmp(event, "message.assistant") || !strcmp(event, "delta.message_done")) && payload) {
             if (!cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))) {
-                const char *id = msg_id(payload, line);
                 char *owned = nullptr;
-                const char *ftxt = reply_text(payload, id, &owned);
+                const char *ftxt = reply_text(payload, ev_id, &owned);
                 if (ftxt && ftxt[0]) {
+                    strlcpy(s_note4_ble_id, ev_id ? ev_id : s_note4_ble_id, sizeof(s_note4_ble_id));
                     strlcpy(s_note4_ble_reply, ftxt, sizeof(s_note4_ble_reply));
                     s_note4_ble_len = strlen(s_note4_ble_reply);
-                    note4_companion_on_agent_transcript(ftxt);
+                    note4_companion_on_agent_message(s_note4_ble_id, ftxt, true);
                     if (note4_companion_should_show_agent_transcript() && !note4_subs_band_active()) {
-                        const size_t tail_max = 120;
+                        const size_t tail_max = 240;
                         const size_t flen = strlen(ftxt);
                         const char *tail = flen > tail_max ? (ftxt + flen - tail_max) : ftxt;
                         while (*tail && ((*tail & 0xC0) == 0x80)) tail++;
                         muse_state_set_caption("%s", tail);
                     }
+                } else if (s_note4_ble_len > 0 && (!ev_id || !s_note4_ble_id[0] || !strcmp(ev_id, s_note4_ble_id))) {
+                    note4_companion_on_agent_message(s_note4_ble_id, s_note4_ble_reply, true);
                 }
                 free(owned);
             }

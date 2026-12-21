@@ -28,6 +28,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__has_include) && __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,10 +40,17 @@ extern "C" {
 #define MUSE_SUBS_POOL 1536            /* bytes of a reply's words kept (older ones scroll away) */
 #define MUSE_SUBS_LINE_MAX 160         /* bytes of one laid-out line */
 #define MUSE_SUBS_NOW 0xFFFFFFFFu      /* show_at: at once */
+#if defined(CONFIG_MUSE_BOARD_ZECTRIX_NOTE4) && CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#define MUSE_SUBS_LINGER_MS 18000      /* e-paper: hold finished subtitles 18 s to read comfortably */
+#define MUSE_SUBS_LATE_MS 2000
+#define MUSE_SUBS_IDLE_MS 25000
+#define MUSE_SUBS_NO_END_MS 18000
+#else
 #define MUSE_SUBS_LINGER_MS 1500       /* the band stays this long after the reply's end */
 #define MUSE_SUBS_LATE_MS 2000         /* a word with no time to judge it by (no frame, no clock) shows this long after it came */
 #define MUSE_SUBS_IDLE_MS 12000        /* nothing new for this long (an end whose moment never came): the band goes */
 #define MUSE_SUBS_NO_END_MS 3000       /* every word shown, no reply_end, nothing new for this long: as if it ended */
+#endif
 #define MUSE_SUBS_VIDEO_LINES 2        /* the band over video (<= 2 lines, the picture stays visible) */
 #define MUSE_SUBS_TALL_MAX 24          /* the tall band's most lines (no video on screen) */
 #define MUSE_SUBS_SCROLL_MS 150        /* lines that come at once scroll in one at a time, this far apart */

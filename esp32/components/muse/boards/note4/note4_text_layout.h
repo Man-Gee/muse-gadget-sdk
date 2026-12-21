@@ -1,16 +1,6 @@
 /*
- * UTF-8 Sanitizer & Character-Offset Reflow Word-Wrap Engine
- *
- * Shared by the EPUB/TXT/MD reader, Desk Sticky Memo, and status detail views.
- * - Preserves exact character offsets across 0/90/180/270° rotation and 1x/2x
- *   font scale toggles so readers never lose their place.
- * - Decodes multi-byte UTF-8 codepoints cleanly:
- *     * Optional smart transliteration converts curly quotes, em/en-dashes,
- *       ellipses, non-breaking spaces, and common Latin-1 accents/umlauts to
- *       clean ASCII equivalents.
- *     * All unmapped non-ASCII codepoints (such as CJK characters without a
- *       CJK bitmap font) emit a single visible '?' per codepoint (never dropped
- *       silently, and never 3x '???' for one 3-byte UTF-8 character).
+ * UTF-8 + CJK Preserving Normalizer, Structured Markdown Formatter &
+ * Character-Offset Reflow Word-Wrap Engine
  */
 #ifndef NOTE4_TEXT_LAYOUT_H_
 #define NOTE4_TEXT_LAYOUT_H_
@@ -34,17 +24,27 @@ struct PageMetrics {
 };
 
 /**
- * Normalize UTF-8 text into displayable ASCII text:
+ * Normalize UTF-8 text into clean displayable UTF-8 + CJK text:
  * - Normalizes `\r\n` and `\r` to `\n`, collapses 3+ blank lines to `\n\n`.
- * - If `transliterate` is true, maps typographic punctuation (`“ ” ‘ ’ — – …`)
- *   and common Latin-1 accented letters (`ä`->`ae`, `ö`->`oe`, `ü`->`ue`,
- *   `ß`->`ss`, `é`->`e`, etc.) to readable ASCII.
- * - Every unmapped codepoint > U+007E produces `'?'` so missing glyphs remain
- *   explicitly visible.
+ * - Preserves CJK characters and centered bullet/middle-dot codepoints (`U+2022`, `U+00B7`).
+ * - If `transliterate` is true, maps smart quotes/dashes/ellipses and Latin-1
+ *   accents/umlauts to readable ASCII equivalents.
  */
 std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
                                         size_t len,
                                         bool transliterate);
+
+/**
+ * Cleanly format structured multi-line LLM / Markdown responses for 1-bit e-paper:
+ * - Strips internal `[[hatch_widget:...]]` markers.
+ * - Formats `# / ## / ### Heading` lines as `[Heading]`.
+ * - Formats `- ` / `* ` / `+ ` list items as crisp `• ` bullet items (preserving indent).
+ * - Unwraps paired `**bold**`, `__bold__`, and inline `` `code` `` markers cleanly
+ *   while preserving numbered lists, paragraph breaks, and CJK text.
+ */
+std::string FormatStructuredMarkdown(const char *utf8,
+                                     size_t len,
+                                     bool transliterate);
 
 /**
  * Compute one page of word-wrapped lines starting at `start_offset` inside

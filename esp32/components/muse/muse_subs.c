@@ -45,8 +45,14 @@ LV_FONT_DECLARE(muse_font_cjk_16)
 #endif
 
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-extern void note4_companion_on_agent_transcript(const char *utf8_text);
+#include "muse_settings.h"
+extern void note4_companion_on_ble_subs_words(uint16_t reply_id,
+                                              uint8_t flags,
+                                              uint32_t char_offset,
+                                              const char *chunk_utf8);
 extern bool note4_companion_should_show_agent_transcript(void);
+static int s_note4_panel_w = 0;
+static int s_note4_panel_h = 0;
 #endif
 
 static const char *TAG = "muse_subs";
@@ -227,6 +233,15 @@ static void draw_line(uint8_t *buf, int x0, int y, const char *s)
 static void geometry(const muse_board_t *b)
 {
     int w = b->width, h = b->height;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (s_note4_panel_w <= 0 || s_note4_panel_h <= 0) {
+        const bool portrait = (muse_settings_rotation() & 1) != 0;
+        s_note4_panel_w = portrait ? b->height : b->width;
+        s_note4_panel_h = portrait ? b->width  : b->height;
+    }
+    w = s_note4_panel_w;
+    h = s_note4_panel_h;
+#endif
     int s = w < h ? w : h;
     int ring = muse_mic_ring_width(w, h);
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 && CONFIG_LV_FONT_MONTSERRAT_16
@@ -276,11 +291,19 @@ static int tall_top(const muse_board_t *b, bool clock)
 static void place_tall(bool clock)
 {
     const muse_board_t *b = muse_board ? muse_board : muse_board_get();
-    muse_subs_place_tall(b->width, b->height, b->round, b->corner_px, muse_mic_ring_width(b->width, b->height),
+    int pw = b->width, ph = b->height;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (s_note4_panel_w > 0 && s_note4_panel_h > 0) {
+        pw = s_note4_panel_w;
+        ph = s_note4_panel_h;
+    }
+#endif
+    muse_subs_place_tall(pw, ph, b->round, b->corner_px, muse_mic_ring_width(pw, ph),
                          s_line_h, tall_top(b, clock), &s_tall);
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    if (s_tall.lines > 3) {
-        s_tall.lines = 3;   /* keep bottom transcript card clear of Muse's face */
+    const int max_face_lines = (ph > pw) ? 4 : 3;
+    if (s_tall.lines > max_face_lines) {
+        s_tall.lines = max_face_lines;   /* keep bottom transcript card clear of Muse's face */
     }
 #endif
     s_tall_placed = true;
@@ -486,7 +509,11 @@ void muse_subs_ui_init(void)
     if (s_ready || !setup_geometry()) {
         return;
     }
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    size_t n = (size_t)400 * s_bh;   /* fits both 400x300 landscape and 300x400 vertical */
+#else
     size_t n = (size_t)s_bw * s_bh;
+#endif
     s_text[0] = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_text[1] = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bg = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -572,6 +599,26 @@ void muse_subs_event(const mg_subs_event_t *ev)
             muse_input_keep_lit("subtitles");
         }
         muse_subs_words(&s_m, ev->reply_id, ev->flags, ev->char_offset, w, ev->count, now);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        if (active && ev->count > 0) {
+            char chunk_buf[512];
+            size_t out_len = 0;
+            for (int i = 0; i < ev->count && out_len + 2 < sizeof(chunk_buf); i++) {
+                size_t wl = ev->words[i].len;
+                if (out_len + wl >= sizeof(chunk_buf)) {
+                    wl = sizeof(chunk_buf) - 1 - out_len;
+                }
+                if (wl > 0 && ev->words[i].utf8) {
+                    memcpy(chunk_buf + out_len, ev->words[i].utf8, wl);
+                    out_len += wl;
+                }
+            }
+            chunk_buf[out_len] = '\0';
+            if (out_len > 0) {
+                note4_companion_on_ble_subs_words(ev->reply_id, ev->flags, ev->char_offset, chunk_buf);
+            }
+        }
+#endif
         if (active && (s_m.nwords <= ev->count || ev->flags & 0x02)) {
             s_auto_pending = s_auto_shot;
             /* A reply's first words (or a rewrite): where the reveal stands. */
@@ -769,11 +816,6 @@ static void tall_tick(int f)
     lv_obj_set_pos(s_obj, r.x, r.y);
     lv_obj_set_size(s_obj, r.w, r.h);
     lv_label_set_text(s_tall_lbl, txt);   /* (copied) */
-#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    if (txt[0] != '\0') {
-        note4_companion_on_agent_transcript(txt);
-    }
-#endif
     free(txt);
     /* Newest at the bottom: fewer lines than the band holds (a rewrite) sit low. */
     lv_obj_set_pos(s_tall_lbl, 0, PAD_Y + (s_tall_n - (n > 0 ? n : 0)) * s_line_h);
@@ -916,3 +958,33 @@ void muse_subs_talk_press(void)
         ESP_LOGI(TAG, "talk press: band cleared");
     }
 }
+
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+void muse_subs_note4_on_resize(int new_w, int new_h)
+{
+    if (new_w <= 0 || new_h <= 0) {
+        return;
+    }
+    s_note4_panel_w = new_w;
+    s_note4_panel_h = new_h;
+    const muse_board_t *b = muse_board ? muse_board : muse_board_get();
+    if (!b || !s_ready) {
+        return;
+    }
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    geometry(b);
+    make_backdrop();
+    s_tall_placed = false;
+    s_tall_gen = ~0u;
+    if (s_lock) {
+        xSemaphoreGive(s_lock);
+    }
+    if (s_obj && s_tall_lbl) {
+        lv_obj_set_pos(s_obj, s_bx, s_by);
+        lv_obj_set_size(s_obj, s_bw, s_bh);
+        lv_obj_set_width(s_tall_lbl, s_bw);
+    }
+}
+#endif

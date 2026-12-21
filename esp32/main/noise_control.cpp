@@ -2515,9 +2515,10 @@ static char *build_register_json(void) {
                                 "If true, also saves this text as the persistent Desk Sticky Memo.");
         cJSON_AddItemToObject(txt_opt, "save_memo", memo_p);
         add_command(commands, "display.show_text",
-                    "Display formatted multi-line text information, lists, notes, or answers "
-                    "directly on the ZecTrix NOTE4 monochrome e-paper screen. Prefer this over "
-                    "display.show_image whenever showing text information.",
+                    "Display multi-page structured Markdown/UTF-8 text (headings, numbered steps, "
+                    "bullet lists, notes, or long answers in English or Chinese) on the ZecTrix NOTE4 "
+                    "e-paper screen with UP/DOWN page scrolling. Prefer this over display.draw_file "
+                    "and display.draw_url whenever showing text information.",
                     txt_req, txt_opt);
 
         cJSON *mode_req = cJSON_CreateObject();

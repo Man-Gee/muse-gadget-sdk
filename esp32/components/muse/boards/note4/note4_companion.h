@@ -75,6 +75,8 @@ bool note4_companion_owns_screen(void);
 bool note4_companion_wants_immediate_ok(void);
 /* True when a menu/dialog is open where UP/DOWN must step 1 item without hold auto-repeat */
 bool note4_companion_is_menu_open(void);
+/* True when UP/DOWN currently scrolls eBook/Conversation/InfoCard pages (420 ms repeat) */
+bool note4_companion_is_page_scroll_mode(void);
 bool note4_companion_is_native_menu_active(void);
 
 /* Transcript visibility queries (for FACE and TEXT layouts & BLE subtitles) */
@@ -90,7 +92,7 @@ void note4_companion_dismiss_image(void);
 bool note4_companion_dispatch_event(note4_ui_event_t ev);
 
 /* Worker service called strictly on epd_worker_task (internal SRAM stack):
- * flushes deferred NVS/LittleFS writes, polls live Muse state/captions, and
+ * flushes deferred NVS/LittleFS writes, polls live Muse state, and
  * populates `out_canvas` + `out_force_full` when a 1bpp companion frame is due. */
 bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool *out_force_full);
 void note4_companion_poll_muse_transcript(void);
@@ -101,6 +103,11 @@ void note4_companion_adjust_volume(int delta_pct);
 /* Live hooks called from patched Muse SDK files */
 void note4_companion_on_user_transcript(const char *utf8_text, bool is_final);
 void note4_companion_on_agent_transcript(const char *utf8_text);
+void note4_companion_on_agent_message(const char *msg_id, const char *utf8_text, bool is_final);
+void note4_companion_on_ble_subs_words(uint16_t reply_id,
+                                       uint8_t flags,
+                                       uint32_t char_offset,
+                                       const char *chunk_utf8);
 void note4_companion_notify_muse_image(bool active, int duration_ms);
 
 /* Muse Agent gadget command handlers (`display.show_text` & `device.set_mode`) */

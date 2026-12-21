@@ -43,6 +43,12 @@
 #include "note4/note4_pins.h"
 #include "note4/note4_rtc_pcf8563.h"
 
+extern void muse_ui_note4_on_resize(int new_w, int new_h);
+extern void muse_menu_note4_on_resize(int w, int h);
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+extern void muse_subs_note4_on_resize(int new_w, int new_h);
+#endif
+
 #ifndef CONFIG_NOTE4_LVGL_COALESCE_MS
 #define CONFIG_NOTE4_LVGL_COALESCE_MS 130
 #endif
@@ -77,6 +83,7 @@ static TaskHandle_t s_epd_worker = NULL;
 static lv_display_t *s_display = NULL;
 static int s_lvgl_w = NOTE4_EPD_WIDTH;
 static int s_lvgl_h = NOTE4_EPD_HEIGHT;
+static volatile int s_pending_lvgl_rot = -1;
 
 /* PSRAM-allocated 15 KB staging buffers (frees 30 KB internal DMA SRAM) */
 static note4_canvas_t *s_lvgl_staging = NULL;
@@ -214,6 +221,7 @@ static void display_unlock(void);
 
 void note4_board_request_lvgl_full_refresh(void)
 {
+    s_pending_lvgl_rot = (int)note4_companion_get_rotation();
     if (display_lock(200)) {
         if (s_display) {
             lv_obj_invalidate(lv_screen_active());
@@ -270,8 +278,12 @@ static void request_board_power_off(void)
 
 static void on_companion_rotation_changed(note4_rotation_t rot)
 {
-    (void)rot;
-    note4_board_request_lvgl_full_refresh();
+    s_pending_lvgl_rot = (int)rot;
+    s_force_full_next = true;
+    s_frame_dirty = true;
+    if (s_epd_worker) {
+        xTaskNotifyGive(s_epd_worker);
+    }
 }
 
 /*
@@ -319,13 +331,13 @@ static void epd_worker_task(void *arg)
         }
 
         /* 2. Service LVGL screen (FACE layout, Volume Bar, BLE Subtitles, Agent Images, Pairing) */
-        if (s_display_paused || note4_companion_owns_screen() || !s_frame_dirty) {
+        if (s_display_paused || note4_companion_owns_screen() || !s_frame_dirty || s_pending_lvgl_rot >= 0) {
             continue;
         }
 
         vTaskDelay(pdMS_TO_TICKS(CONFIG_NOTE4_LVGL_COALESCE_MS));
         check_speaker_pa_idle_gate(esp_timer_get_time() / 1000LL);
-        if (s_display_paused || s_shutdown_requested) {
+        if (s_display_paused || s_shutdown_requested || s_pending_lvgl_rot >= 0) {
             continue;
         }
         /* Re-check companion in case a menu or text card opened during coalesce */
@@ -340,7 +352,7 @@ static void epd_worker_task(void *arg)
                 &did_refresh);
             continue;
         }
-        if (note4_companion_owns_screen() || !s_frame_dirty) {
+        if (note4_companion_owns_screen() || !s_frame_dirty || s_pending_lvgl_rot >= 0) {
             continue;
         }
 
@@ -386,23 +398,16 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     const int cw = note4_canvas_width(s_lvgl_staging);
     const int ch = note4_canvas_height(s_lvgl_staging);
 
-    if (cw == s_lvgl_w && ch == s_lvgl_h) {
-        for (int y = area->y1; y <= area->y2; ++y) {
+    /* Strictly 1:1 native pixel copy (zero non-uniform stretching or skipped scanlines!) */
+    for (int y = area->y1; y <= area->y2; ++y) {
+        if (y >= 0 && y < ch) {
             for (int x = area->x1; x <= area->x2; ++x) {
-                note4_canvas_dither_rgb565(s_lvgl_staging, x, y, pixels[x - area->x1]);
+                if (x >= 0 && x < cw) {
+                    note4_canvas_dither_rgb565(s_lvgl_staging, x, y, pixels[x - area->x1]);
+                }
             }
-            pixels += stride;
         }
-    } else {
-        /* Aspect-fit LVGL frame into rotated portrait/landscape canvas with zero right-edge cutoff */
-        for (int y = area->y1; y <= area->y2; ++y) {
-            const int dy = (y * ch) / s_lvgl_h;
-            for (int x = area->x1; x <= area->x2; ++x) {
-                const int dx = (x * cw) / s_lvgl_w;
-                note4_canvas_dither_rgb565(s_lvgl_staging, dx, dy, pixels[x - area->x1]);
-            }
-            pixels += stride;
-        }
+        pixels += stride;
     }
 
     if (lv_display_flush_is_last(disp)) {
@@ -471,6 +476,43 @@ static esp_err_t start_epd_and_lvgl(void)
     return ESP_OK;
 }
 
+static void apply_pending_lvgl_rotation(void)
+{
+    const int req_rot = s_pending_lvgl_rot;
+    if (req_rot < 0 || !s_display) {
+        return;
+    }
+    s_pending_lvgl_rot = -1;
+
+    const note4_rotation_t rot = (note4_rotation_t)(req_rot & 3);
+    const bool portrait = (rot == NOTE4_ROT_90 || rot == NOTE4_ROT_270);
+    const int target_w = portrait ? NOTE4_EPD_HEIGHT : NOTE4_EPD_WIDTH;
+    const int target_h = portrait ? NOTE4_EPD_WIDTH  : NOTE4_EPD_HEIGHT;
+
+    xSemaphoreTakeRecursive(s_lv_lock, portMAX_DELAY);
+    xSemaphoreTake(s_fb_lock, portMAX_DELAY);
+    note4_canvas_set_rotation(s_lvgl_staging, rot);
+    note4_canvas_clear(s_lvgl_staging, true);
+    xSemaphoreGive(s_fb_lock);
+
+    if (target_w != s_lvgl_w || target_h != s_lvgl_h) {
+        s_lvgl_w = target_w;
+        s_lvgl_h = target_h;
+        lv_display_set_resolution(s_display, s_lvgl_w, s_lvgl_h);
+        muse_ui_note4_on_resize(s_lvgl_w, s_lvgl_h);
+        muse_menu_note4_on_resize(s_lvgl_w, s_lvgl_h);
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+        muse_subs_note4_on_resize(s_lvgl_w, s_lvgl_h);
+#endif
+    }
+
+    lv_obj_invalidate(lv_screen_active());
+    lv_obj_invalidate(lv_layer_top());
+    lv_obj_invalidate(lv_layer_sys());
+    s_force_full_next = true;
+    xSemaphoreGiveRecursive(s_lv_lock);
+}
+
 static void lvgl_loop_task(void *arg)
 {
     (void)arg;
@@ -482,6 +524,9 @@ static void lvgl_loop_task(void *arg)
     }
 
     for (;;) {
+        if (s_pending_lvgl_rot >= 0) {
+            apply_pending_lvgl_rotation();
+        }
         if (!s_display_paused && !note4_companion_is_active()) {
             xSemaphoreTakeRecursive(s_lv_lock, portMAX_DELAY);
             uint32_t ms = lv_timer_handler();
@@ -540,6 +585,7 @@ static bool set_rotation(int quarter_turns)
 {
     const note4_rotation_t rot = (note4_rotation_t)(quarter_turns & 3);
     note4_companion_set_rotation(rot, false);
+    s_pending_lvgl_rot = (int)rot;
     s_force_full_next = true;
     s_frame_dirty = true;
     if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
@@ -1025,7 +1071,7 @@ static unsigned poll_buttons(void)
     if (!s_btn_ok.stable_pressed && !s_btn_ok.raw_last) {
         const bool menu_mode = note4_companion_is_menu_open() || native_menu;
         const int64_t repeat_iv =
-            (note4_companion_get_mode() == NOTE4_MODE_EBOOK && !immediate_ok)
+            (note4_companion_is_page_scroll_mode() && !immediate_ok)
                 ? BTN_REPEAT_PAGE_MS
                 : BTN_REPEAT_VOL_MS;
 

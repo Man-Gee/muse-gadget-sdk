@@ -1,5 +1,6 @@
 /*
- * UTF-8 + CJK Preserving Normalizer & Character-Offset Reflow Word-Wrap Engine
+ * UTF-8 + CJK Preserving Normalizer, Structured Markdown Formatter &
+ * Character-Offset Reflow Word-Wrap Engine
  */
 #include "note4_text_layout.h"
 
@@ -32,7 +33,7 @@ void AppendUtf8(std::string *out, uint32_t cp)
     }
 }
 
-/* Typographic smart punctuation & Latin-1 transliteration (never touches CJK!) */
+/* Typographic smart punctuation & Latin-1 transliteration (never touches CJK or mid-dot bullets!) */
 const char *TransliterateLatinOrPunct(uint32_t cp)
 {
     switch (cp) {
@@ -57,8 +58,7 @@ const char *TransliterateLatinOrPunct(uint32_t cp)
         case 0x2014:
         case 0x2015: return "--";
         case 0x2026: return "...";
-        case 0x2022:
-        case 0x00B7: return "*";
+        /* U+2022 and U+00B7 render natively as centered 2x2 dots in note4_canvas_rot.c */
         case 0x00A9: return "(c)";
         case 0x00AE: return "(R)";
         case 0x2122: return "(TM)";
@@ -132,6 +132,41 @@ bool IsCjkClosingPunct(uint32_t cp)
     }
 }
 
+std::string StripInlineMarkdownOnLine(const std::string &line)
+{
+    std::string out;
+    out.reserve(line.size());
+    size_t i = 0;
+    const size_t n = line.size();
+    while (i < n) {
+        /* Unwrap paired **bold** or __bold__ */
+        if (i + 3 < n &&
+            ((line[i] == '*' && line[i + 1] == '*') ||
+             (line[i] == '_' && line[i + 1] == '_'))) {
+            const char m = line[i];
+            const char pair[3] = {m, m, '\0'};
+            const size_t close = line.find(pair, i + 2);
+            if (close != std::string::npos && close > i + 2) {
+                out.append(line, i + 2, close - (i + 2));
+                i = close + 2;
+                continue;
+            }
+        }
+        /* Unwrap paired inline `code` */
+        if (line[i] == '`' && (i + 1 >= n || line[i + 1] != '`')) {
+            const size_t close = line.find('`', i + 1);
+            if (close != std::string::npos && close > i + 1) {
+                out.append(line, i + 1, close - (i + 1));
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push_back(line[i]);
+        ++i;
+    }
+    return out;
+}
+
 }  // namespace
 
 std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
@@ -178,7 +213,7 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
         }
 
         if (cp == '\t') {
-            out.push_back(' ');
+            out.append("  ");
             consecutive_newlines = 0;
             continue;
         }
@@ -214,6 +249,118 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
         AppendUtf8(&out, cp);
     }
 
+    return out;
+}
+
+std::string FormatStructuredMarkdown(const char *utf8,
+                                     size_t len,
+                                     bool transliterate)
+{
+    std::string norm = NormalizeUtf8ToDisplayAscii(utf8, len, transliterate);
+    if (norm.empty()) {
+        return norm;
+    }
+
+    /* Strip internal [[hatch_widget:...]] markers */
+    static const char kWidgetOpen[] = "[[hatch_widget:";
+    for (;;) {
+        const size_t start = norm.find(kWidgetOpen);
+        if (start == std::string::npos) break;
+        const size_t end = norm.find("]]", start + sizeof(kWidgetOpen) - 1);
+        if (end != std::string::npos) {
+            norm.erase(start, end + 2 - start);
+        } else {
+            norm.erase(start);
+            break;
+        }
+    }
+
+    std::string out;
+    out.reserve(norm.size() + 32);
+    bool in_fence = false;
+    size_t pos = 0;
+    const size_t n = norm.size();
+
+    while (pos <= n) {
+        const size_t eol = norm.find('\n', pos);
+        const size_t line_end = (eol == std::string::npos) ? n : eol;
+        std::string line = norm.substr(pos, line_end - pos);
+
+        /* Trim leading whitespace while counting indent */
+        size_t indent = 0;
+        while (indent < line.size() && line[indent] == ' ') {
+            ++indent;
+        }
+        const std::string trimmed = line.substr(indent);
+
+        /* Code fence ``` line: toggle fenced block without printing raw backticks */
+        if (trimmed.size() >= 3 &&
+            trimmed[0] == '`' && trimmed[1] == '`' && trimmed[2] == '`') {
+            in_fence = !in_fence;
+            if (eol == std::string::npos) break;
+            pos = eol + 1;
+            continue;
+        }
+
+        if (in_fence) {
+            out.append("  ");
+            out.append(line);
+        } else if (trimmed.empty()) {
+            /* Keep at most one blank line */
+            if (!out.empty() &&
+                !(out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n')) {
+                out.push_back('\n');
+            }
+            if (eol == std::string::npos) break;
+            pos = eol + 1;
+            continue;
+        } else {
+            /* Markdown Heading: # / ## / ### / #### Title -> [Title] */
+            size_t hashes = 0;
+            while (hashes < trimmed.size() && hashes < 6 && trimmed[hashes] == '#') {
+                ++hashes;
+            }
+            if (hashes > 0 && hashes < trimmed.size() && trimmed[hashes] == ' ') {
+                std::string htxt = trimmed.substr(hashes + 1);
+                while (!htxt.empty() && (htxt.back() == '#' || htxt.back() == ' ')) {
+                    htxt.pop_back();
+                }
+                htxt = StripInlineMarkdownOnLine(htxt);
+                if (!out.empty() &&
+                    !(out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n')) {
+                    out.push_back('\n');
+                }
+                out.push_back('[');
+                out.append(htxt);
+                out.push_back(']');
+            } else if ((trimmed == "---" || trimmed == "***" || trimmed == "___")) {
+                out.append("----------------");
+            } else if (trimmed.size() >= 2 &&
+                       (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') &&
+                       trimmed[1] == ' ') {
+                /* Markdown unordered list bullet -> centered • dot (`U+2022`) */
+                const size_t pad = std::min<size_t>(6, (indent / 2) * 2);
+                out.append(pad, ' ');
+                out.append("\xE2\x80\xA2 ");
+                out.append(StripInlineMarkdownOnLine(trimmed.substr(2)));
+            } else if (trimmed.size() >= 2 && trimmed[0] == '>' && trimmed[1] == ' ') {
+                out.append("| ");
+                out.append(StripInlineMarkdownOnLine(trimmed.substr(2)));
+            } else {
+                const size_t pad = std::min<size_t>(6, indent);
+                out.append(pad, ' ');
+                out.append(StripInlineMarkdownOnLine(trimmed));
+            }
+        }
+
+        if (eol == std::string::npos) break;
+        out.push_back('\n');
+        pos = eol + 1;
+    }
+
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
+        out.pop_back();
+    }
     return out;
 }
 
@@ -273,10 +420,20 @@ static size_t FitNextLine(const std::string &text,
 
         width_px += cw;
         const size_t after_cp = cursor + consumed;
-        if (cp == ' ') {
-            last_break_end = cursor;
-            last_break_next = after_cp;
-            have_break = true;
+        if (cp == ' ' && cursor > pos) {
+            /* Only break after spaces past leading indentation */
+            bool all_lead_spaces = true;
+            for (size_t k = pos; k < cursor; ++k) {
+                if (text[k] != ' ') {
+                    all_lead_spaces = false;
+                    break;
+                }
+            }
+            if (!all_lead_spaces) {
+                last_break_end = cursor;
+                last_break_next = after_cp;
+                have_break = true;
+            }
         } else if (cp == '-' && cursor > pos) {
             last_break_end = after_cp;
             last_break_next = after_cp;
