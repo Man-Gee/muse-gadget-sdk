@@ -100,6 +100,9 @@ __attribute__((constructor)) static void reserve_dma_pool(void) {
 #endif
 
 
+#ifdef ESP_PLATFORM /* NOTE4_MAIN_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 extern void note4_early_power_hold(void);
 #endif

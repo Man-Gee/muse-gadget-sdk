@@ -647,23 +647,27 @@ extern "C" esp_err_t note4_http_server_start(void)
         return err;
     }
 
-    const auto reg = [](const char *u, httpd_method_t m, esp_err_t (*h)(httpd_req_t *)) {
+    const auto register_route = [](const char *uri, httpd_method_t method,
+                                   esp_err_t (*handler)(httpd_req_t *)) {
         httpd_uri_t r;
         std::memset(&r, 0, sizeof(r));
-        r.uri = u; r.method = m; r.handler = h;
+        r.uri = uri;
+        r.method = method;
+        r.handler = handler;
+        r.user_ctx = nullptr;
         (void)httpd_register_uri_handler(s_server, &r);
     };
-    reg("/", HTTP_GET, HandleGetRoot);
-    reg("/book", HTTP_PUT, HandlePutDefaultBook);
-    reg("/book", HTTP_POST, HandlePutDefaultBook);
-    reg("/api/status", HTTP_GET, HandleGetStatus);
-    reg("/api/books", HTTP_GET, HandleGetBooks);
-    reg("/api/books", HTTP_PUT, HandlePutNamedBook);
-    reg("/api/books", HTTP_POST, HandlePutNamedBook);
-    reg("/api/books", HTTP_DELETE, HandleDeleteBook);
-    reg("/api/books/select", HTTP_POST, HandleSelectBook);
-    reg("/api/memo", HTTP_POST, HandlePostMemo);
-    reg("/api/screen.bmp", HTTP_GET, HandleGetScreenBmp);
+    register_route("/",                HTTP_GET,    HandleGetRoot);
+    register_route("/book",            HTTP_PUT,    HandlePutDefaultBook);
+    register_route("/book",            HTTP_POST,   HandlePutDefaultBook);
+    register_route("/api/status",      HTTP_GET,    HandleGetStatus);
+    register_route("/api/books",       HTTP_GET,    HandleGetBooks);
+    register_route("/api/books",       HTTP_PUT,    HandlePutNamedBook);
+    register_route("/api/books",       HTTP_POST,   HandlePutNamedBook);
+    register_route("/api/books",       HTTP_DELETE, HandleDeleteBook);
+    register_route("/api/books/select",HTTP_POST,   HandleSelectBook);
+    register_route("/api/memo",        HTTP_POST,   HandlePostMemo);
+    register_route("/api/screen.bmp",  HTTP_GET,    HandleGetScreenBmp);
 
     ESP_LOGI(TAG, "NOTE4 Book Upload & Desk Portal listening on http://%s:%d/",
              s_lan_ip[0] ? s_lan_ip : "0.0.0.0", cfg.server_port);

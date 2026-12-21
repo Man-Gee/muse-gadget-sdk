@@ -1,5 +1,5 @@
 /*
- * UTF-8 Sanitizer & Character-Offset Reflow Word-Wrap Engine
+ * UTF-8 + CJK Preserving Normalizer & Character-Offset Reflow Word-Wrap Engine
  */
 #include "note4_text_layout.h"
 
@@ -11,51 +11,29 @@
 namespace note4 {
 namespace {
 
-/* Decode one UTF-8 codepoint starting at s[0..rem-1]; advances *consumed >= 1. */
-uint32_t DecodeNextUtf8(const unsigned char *s, size_t rem, size_t *consumed)
+void AppendUtf8(std::string *out, uint32_t cp)
 {
-    if (rem == 0) {
-        *consumed = 0;
-        return 0;
+    if (cp <= 0x7FU) {
+        out->push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out->push_back(static_cast<char>(0xC0U | (cp >> 6)));
+        out->push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out->push_back(static_cast<char>(0xE0U | (cp >> 12)));
+        out->push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out->push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0x10FFFFU) {
+        out->push_back(static_cast<char>(0xF0U | (cp >> 18)));
+        out->push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+        out->push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out->push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+        out->push_back('?');
     }
-    const unsigned char b0 = s[0];
-    if (b0 < 0x80U) {
-        *consumed = 1;
-        return b0;
-    }
-    if ((b0 & 0xE0U) == 0xC0U && rem >= 2 && (s[1] & 0xC0U) == 0x80U) {
-        const uint32_t cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(s[1] & 0x3FU);
-        if (cp >= 0x80U) {
-            *consumed = 2;
-            return cp;
-        }
-    } else if ((b0 & 0xF0U) == 0xE0U && rem >= 3 &&
-               (s[1] & 0xC0U) == 0x80U && (s[2] & 0xC0U) == 0x80U) {
-        const uint32_t cp = ((uint32_t)(b0 & 0x0FU) << 12) |
-                            ((uint32_t)(s[1] & 0x3FU) << 6) |
-                            (uint32_t)(s[2] & 0x3FU);
-        if (cp >= 0x800U) {
-            *consumed = 3;
-            return cp;
-        }
-    } else if ((b0 & 0xF8U) == 0xF0U && rem >= 4 &&
-               (s[1] & 0xC0U) == 0x80U && (s[2] & 0xC0U) == 0x80U &&
-               (s[3] & 0xC0U) == 0x80U) {
-        const uint32_t cp = ((uint32_t)(b0 & 0x07U) << 18) |
-                            ((uint32_t)(s[1] & 0x3FU) << 12) |
-                            ((uint32_t)(s[2] & 0x3FU) << 6) |
-                            (uint32_t)(s[3] & 0x3FU);
-        if (cp >= 0x10000U && cp <= 0x10FFFFU) {
-            *consumed = 4;
-            return cp;
-        }
-    }
-    /* Invalid UTF-8 byte -> consume 1 byte and return replacement U+FFFD. */
-    *consumed = 1;
-    return 0xFFFDU;
 }
 
-const char *TransliterateCodepoint(uint32_t cp)
+/* Typographic smart punctuation & Latin-1 transliteration (never touches CJK!) */
+const char *TransliterateLatinOrPunct(uint32_t cp)
 {
     switch (cp) {
         case 0x00A0: return " ";    /* NBSP */
@@ -88,7 +66,7 @@ const char *TransliterateCodepoint(uint32_t cp)
         case 0x20AC: return "EUR ";
         case 0x00A3: return "GBP ";
         case 0x00A5: return "JPY ";
-        /* German / Nordic / French / Spanish common Latin-1 letters */
+        /* Common Latin-1 letters for European texts */
         case 0x00C4: return "Ae";
         case 0x00E4: return "ae";
         case 0x00D6: return "Oe";
@@ -122,6 +100,38 @@ const char *TransliterateCodepoint(uint32_t cp)
     }
 }
 
+bool IsCjkBreakable(uint32_t cp)
+{
+    /* CJK Radicals, Symbols/Punctuation, Kana, Hangul, CJK Unified Ideographs, Fullwidth */
+    return (cp >= 0x2E80U && cp <= 0xA4CFU) ||
+           (cp >= 0xAC00U && cp <= 0xD7AFU) ||
+           (cp >= 0xF900U && cp <= 0xFAFFU) ||
+           (cp >= 0xFE30U && cp <= 0xFE4FU) ||
+           (cp >= 0xFF01U && cp <= 0xFF60U);
+}
+
+bool IsCjkClosingPunct(uint32_t cp)
+{
+    switch (cp) {
+        case 0x3001: /* 、 */
+        case 0x3002: /* 。 */
+        case 0x3009: /* 〉 */
+        case 0x300B: /* 》 */
+        case 0x300D: /* 」 */
+        case 0x300F: /* 』 */
+        case 0x3011: /* 】 */
+        case 0xFF01: /* ！ */
+        case 0xFF09: /* ） */
+        case 0xFF0C: /* ， */
+        case 0xFF1A: /* ： */
+        case 0xFF1B: /* ； */
+        case 0xFF1F: /* ？ */
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace
 
 std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
@@ -134,18 +144,16 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
     }
     out.reserve(len);
 
-    const unsigned char *ptr = reinterpret_cast<const unsigned char *>(utf8);
     size_t idx = 0;
     int consecutive_newlines = 0;
 
     while (idx < len) {
         size_t consumed = 0;
-        const uint32_t cp = DecodeNextUtf8(ptr + idx, len - idx, &consumed);
+        const uint32_t cp = note4_utf8_next(utf8 + idx, len - idx, &consumed);
         if (consumed == 0) break;
 
-        /* Handle CRLF as single newline */
         if (cp == '\r') {
-            if (idx + 1 < len && ptr[idx + 1] == '\n') {
+            if (idx + 1 < len && utf8[idx + 1] == '\n') {
                 idx += 2;
             } else {
                 idx += 1;
@@ -159,7 +167,6 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
         idx += consumed;
 
         if (cp == '\n') {
-            /* Trim trailing spaces before newline */
             while (!out.empty() && out.back() == ' ') {
                 out.pop_back();
             }
@@ -186,21 +193,31 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
             continue;
         }
 
+        /* Strip invisible Format/Zero-width chars always */
+        if (cp == 0x00ADU || cp == 0x200BU || cp == 0xFEFFU) {
+            continue;
+        }
+        if (cp == 0x00A0U) {
+            out.push_back(' ');
+            continue;
+        }
+
         if (transliterate) {
-            const char *rep = TransliterateCodepoint(cp);
+            const char *rep = TransliterateLatinOrPunct(cp);
             if (rep != nullptr) {
                 out.append(rep);
                 continue;
             }
         }
-        /* Explicit '?' fallback so unmapped glyphs (e.g. CJK) are never silently lost. */
-        out.push_back('?');
+
+        /* Preserve CJK & Unicode UTF-8 intact so muse_font_cjk_16 renders real glyphs! */
+        AppendUtf8(&out, cp);
     }
 
     return out;
 }
 
-/* Measure single visual line starting at `pos` inside `text` that fits `max_w`. */
+/* Measure single visual line starting at byte offset `pos` inside UTF-8 `text`. */
 static size_t FitNextLine(const std::string &text,
                           size_t pos,
                           int max_w,
@@ -214,7 +231,6 @@ static size_t FitNextLine(const std::string &text,
         return n;
     }
 
-    /* Blank line / immediate paragraph break */
     if (text[pos] == '\n') {
         out_span->start_offset = pos;
         out_span->length = 0;
@@ -223,47 +239,61 @@ static size_t FitNextLine(const std::string &text,
 
     int width_px = 0;
     size_t cursor = pos;
-    size_t last_break_end = 0;      /* End of text before break char */
-    size_t last_break_next = 0;     /* Start of next line after break char */
+    size_t last_break_end = 0;
+    size_t last_break_next = 0;
     bool have_break = false;
 
     while (cursor < n) {
-        const char ch = text[cursor];
-        if (ch == '\n') {
+        if (text[cursor] == '\n') {
             out_span->start_offset = pos;
             out_span->length = cursor - pos;
             return cursor + 1;
         }
 
-        const int cw = note4_font_char_width(ch, scale);
+        size_t consumed = 0;
+        const uint32_t cp = note4_utf8_next(text.data() + cursor, n - cursor, &consumed);
+        if (consumed == 0) break;
+
+        const int cw = note4_font_codepoint_width(cp, scale);
         if (width_px + cw > max_w && cursor > pos) {
-            if (have_break) {
+            if (have_break && !IsCjkClosingPunct(cp)) {
                 out_span->start_offset = pos;
                 out_span->length = last_break_end - pos;
-                /* Skip additional spaces at wrap boundary */
                 size_t next = last_break_next;
                 while (next < n && text[next] == ' ') {
                     ++next;
                 }
                 return next;
             }
-            /* Single overlong word/URL: hard-break at character boundary */
+            /* Break cleanly at current UTF-8 codepoint boundary (never mid-UTF-8!) */
             out_span->start_offset = pos;
             out_span->length = cursor - pos;
             return cursor;
         }
 
         width_px += cw;
-        if (ch == ' ') {
+        const size_t after_cp = cursor + consumed;
+        if (cp == ' ') {
             last_break_end = cursor;
-            last_break_next = cursor + 1;
+            last_break_next = after_cp;
             have_break = true;
-        } else if (ch == '-' && cursor > pos) {
-            last_break_end = cursor + 1;
-            last_break_next = cursor + 1;
+        } else if (cp == '-' && cursor > pos) {
+            last_break_end = after_cp;
+            last_break_next = after_cp;
             have_break = true;
+        } else if (IsCjkBreakable(cp)) {
+            /* CJK characters wrap naturally after any character unless next is closing punct */
+            size_t peek_len = 0;
+            const uint32_t next_cp = (after_cp < n)
+                ? note4_utf8_next(text.data() + after_cp, n - after_cp, &peek_len)
+                : 0;
+            if (!IsCjkClosingPunct(next_cp)) {
+                last_break_end = after_cp;
+                last_break_next = after_cp;
+                have_break = true;
+            }
         }
-        ++cursor;
+        cursor = after_cp;
     }
 
     out_span->start_offset = pos;
@@ -287,8 +317,12 @@ size_t WrapSinglePage(const std::string &text,
     const int scale = metrics.font_scale >= 2 ? 2 : 1;
     size_t pos = start_offset;
 
+    /* Snap `pos` forward if it ever landed on a UTF-8 continuation byte (10xxxxxx) */
+    while (pos < n && (static_cast<unsigned char>(text[pos]) & 0xC0U) == 0x80U) {
+        ++pos;
+    }
+
     for (int line_idx = 0; line_idx < metrics.max_lines && pos < n; ++line_idx) {
-        /* Avoid leading blank line at the very top of a newly wrapped page */
         if (line_idx == 0 && pos > 0 && text[pos] == '\n') {
             ++pos;
             if (pos >= n) break;
@@ -296,9 +330,10 @@ size_t WrapSinglePage(const std::string &text,
         TextLineSpan span = { pos, 0 };
         size_t next_pos = FitNextLine(text, pos, metrics.max_width_px, scale, &span);
         if (next_pos <= pos) {
-            next_pos = pos + 1; /* Guarantee forward progress */
+            size_t step = 0;
+            (void)note4_utf8_next(text.data() + pos, n - pos, &step);
+            next_pos = pos + (step > 0 ? step : 1);
         }
-        /* Trim trailing spaces on visual line */
         while (span.length > 0 && text[span.start_offset + span.length - 1] == ' ') {
             span.length--;
         }

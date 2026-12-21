@@ -140,6 +140,15 @@
 #define camera_capture_base64 mosaico_camera_capture
 #endif
 #include "setup_boot.h"
+
+#ifdef ESP_PLATFORM /* NOTE4_APP_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include <stdbool.h>
+extern bool note4_agent_show_text(const char *title, const char *text, bool save_memo);
+extern bool note4_agent_set_mode(const char *mode_str);
+#endif
 #if CONFIG_MUSE_ENABLED
 #include "muse_glue.h"
 #include "muse_input.h"
@@ -5086,6 +5095,30 @@ static cJSON *on_ws_command(
 #if CONFIG_MUSE_SOUND_PLAY
     if (strcmp(command, "sound.play") == 0) {
         return sound_play_command(params, request_id, session_generation);
+    }
+#endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (strcmp(command, "display.show_text") == 0) {
+        const char *text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "text"));
+        const char *title_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "title"));
+        const bool save_m = cJSON_IsTrue(cJSON_GetObjectItem(params, "save_memo"));
+        if (!text_v) {
+            return command_error("invalid_args", "missing required parameter: text");
+        }
+        note4_agent_show_text(title_v, text_v, save_m);
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", true);
+        return res;
+    }
+    if (strcmp(command, "device.set_mode") == 0) {
+        const char *mode_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "mode"));
+        if (!mode_v || !note4_agent_set_mode(mode_v)) {
+            return command_error("invalid_args", "mode must be 'ebook' or 'muse'");
+        }
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", true);
+        cJSON_AddStringToObject(res, "mode", mode_v);
+        return res;
     }
 #endif
 #if CONFIG_MUSE_SESSION_IMAGE

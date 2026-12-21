@@ -19,18 +19,18 @@ static void note4_psram_free(void *p) { std::free(p); }
 #else
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#if __has_include("miniz.h")
-#include "miniz.h"
-#elif __has_include("rom/miniz.h")
+#if defined(__has_include)
 #if __has_include("miniz.h")
 #include "miniz.h"
 #elif __has_include("rom/miniz.h")
 #include "rom/miniz.h"
-#else
+#elif __has_include("esp32s3/rom/miniz.h")
 #include "esp32s3/rom/miniz.h"
+#else
+#include "miniz.h"
 #endif
 #else
-#include "esp32s3/rom/miniz.h"
+#include "miniz.h"
 #endif
 static void *note4_psram_alloc(size_t sz)
 {
@@ -430,7 +430,7 @@ bool InflateRawDeflateStream(std::FILE *fp,
             out_buf,
             out_buf + out_pos,
             &out_bytes,
-            static_cast<mz_uint32>(flags));
+            flags);
 
         in_ofs += in_bytes;
         avail_in -= in_bytes;

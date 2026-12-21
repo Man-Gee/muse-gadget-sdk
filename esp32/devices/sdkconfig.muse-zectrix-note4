@@ -5,7 +5,6 @@
 #
 # Loaded after sdkconfig.defaults and devices/sdkconfig.muse:
 #   tools/muse/board.sh build note4
-#   MUSE_CJK=1 tools/muse/board.sh build note4
 CONFIG_IDF_TARGET="esp32s3"
 CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-zectrix-note4"
 CONFIG_MUSE_DEVICE_MODEL_NAME="ZecTrix NOTE4"
@@ -26,11 +25,18 @@ CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
 
-# Muse Gadget BLE audio + Wi-Fi Noise VM session + Avatar face
+# Allocate mbedTLS buffers in 8 MB Octal PSRAM so internal DMA SRAM stays free
+# for `display.show_image` downloads and Wi-Fi/BLE coexistence
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+
+# Muse Gadget BLE audio + Wi-Fi Noise VM session + Avatar + Full-reply & CJK font
 CONFIG_MUSE_GADGET_BLE_AUDIO=y
 CONFIG_MUSE_AVATAR_FACE=y
 CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
 CONFIG_MUSE_STACKS_IN_PSRAM=y
+CONFIG_MUSE_SMALL_FULL_REPLY=y
+CONFIG_MUSE_CJK_FONT=y
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
 
@@ -38,12 +44,11 @@ CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_HOMEHUB_BUTTON_GPIO=0
 
-# Light e-paper theme (white paper background, crisp black ink)
+# Pure Light e-paper theme (white paper background, crisp black ink; no dark flashes)
 CONFIG_LV_THEME_DEFAULT_DARK=n
 CONFIG_MUSE_UI_THEME=y
 
-# TLS certificate bundle & HTTP server support for LAN EPUB/memo portal
-CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+# HTTP server support for LAN EPUB/memo portal
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=512
 
@@ -63,6 +68,7 @@ CONFIG_MUSE_DEFAULT_VOLUME=65
 # Enable NOTE4 EPUB Reader, Bookmarks, LAN Book Portal, Memo, Timer & NFC URL
 CONFIG_NOTE4_COMPANION_ENABLED=y
 CONFIG_NOTE4_UPLOAD_SERVER_ENABLED=y
+CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT=30
 CONFIG_NOTE4_FEATURE_BOOKMARKS=y
 CONFIG_NOTE4_FEATURE_MEMO=y
 CONFIG_NOTE4_FEATURE_POMODORO=y

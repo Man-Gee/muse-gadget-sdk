@@ -2,12 +2,13 @@ menu "ZecTrix NOTE4 Companion & EPUB Reader"
     depends on MUSE_BOARD_ZECTRIX_NOTE4
 
     config NOTE4_COMPANION_ENABLED
-        bool "Enable NOTE4 EPUB Reader & Desk Companion Mode (UP button)"
+        bool "Enable NOTE4 EPUB Reader, Unified Menu & Transcript View"
         default y
         help
             Enables the offline LittleFS EPUB/TXT/MD e-book reader, 4-way
-            screen rotation, bookmarks, desk clock/memo card, and focus timer
-            alongside Meta's Muse Gadget voice/UI mode.
+            screen rotation with button orientation remapping, unified UP+OK
+            menu, double-click OK mode switch, live user/agent transcripts
+            with Chinese (CJK) rendering, desk memo, and Pomodoro focus timer.
 
     config NOTE4_UPLOAD_SERVER_ENABLED
         bool "Enable LAN HTTP Book Upload & Desk Portal Server"
@@ -36,29 +37,29 @@ menu "ZecTrix NOTE4 Companion & EPUB Reader"
 
     config NOTE4_PARTIAL_REFRESH_LIMIT
         int "Partial refreshes before automatic full anti-ghosting refresh"
-        default 12
-        range 1 50
+        default 30
+        range 1 100
         help
             Performs a clean full 1bpp OTP refresh after this many windowed
-            partial refreshes to clear accumulated e-paper ghosting.
+            partial refreshes to clear accumulated e-paper ghosting without
+            unnecessary screen flashes.
 
     config NOTE4_MUSE_COALESCE_MS
-        int "Muse LVGL frame coalescing window (ms)"
-        default 450
+        int "Muse e-paper frame coalescing window (ms)"
+        default 320
         range 100 2000
         help
-            Coalesces rapid LVGL animation frames into crisp e-paper updates
-            so SSD2683 refreshes never block audio, BLE, or button polling.
+            Coalesces rapid UI updates into crisp partial e-paper refreshes
+            so SSD2683 updates never block audio, BLE, or button polling.
 
     config NOTE4_UTF8_TRANSLITERATE
-        bool "Transliterate typographic UTF-8 punctuation & Latin accents to ASCII"
+        bool "Normalize smart quotes/dashes while preserving CJK & Unicode glyphs"
         default y
         depends on NOTE4_COMPANION_ENABLED
         help
-            Converts curly quotes, em/en-dashes, ellipses, NBSP, and common
-            Latin-1 umlauts/accents (e.g. German/Swedish) to readable ASCII.
-            All unmapped non-ASCII codepoints (such as CJK without a CJK bitmap
-            font) still render visibly as '?' per specification.
+            Converts curly quotes, em/en-dashes, ellipses, and NBSP to crisp
+            proportional ASCII punctuation while keeping Chinese/Japanese/Korean
+            and other UTF-8 characters intact for CJK bitmap rendering.
 
     config NOTE4_FEATURE_BOOKMARKS
         bool "Enable multi-bookmark & per-book progress persistence"
@@ -66,7 +67,7 @@ menu "ZecTrix NOTE4 Companion & EPUB Reader"
         depends on NOTE4_COMPANION_ENABLED
 
     config NOTE4_FEATURE_MEMO
-        bool "Enable LAN-pushed Desk Sticky Memo card"
+        bool "Enable LAN & Agent-pushed Desk Sticky Memo card"
         default y
         depends on NOTE4_COMPANION_ENABLED
 

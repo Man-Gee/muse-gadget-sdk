@@ -76,6 +76,14 @@
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 
+#ifdef ESP_PLATFORM /* NOTE4_USER_TX_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include <stdbool.h>
+extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool is_final);
+#endif
+
 extern "C" {
 #include "cJSON.h"
 #include "minimp3.h"
@@ -2098,10 +2106,16 @@ static void on_dictation_line(cJSON *line)
         strlcpy(s_turn.partial, text, sizeof(s_turn.partial));
         snprintf(heard, sizeof(heard), "%s%s%s", s_turn.committed, s_turn.committed[0] ? " " : "", text);
         emit(MUSE_CHAT_EV_HEARD, heard);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        note4_companion_on_user_transcript(heard, false);
+#endif
     } else if (!strcmp(type, "final")) {
         snprintf(heard, sizeof(heard), "%s%s%s", s_turn.committed, s_turn.committed[0] && text ? " " : "",
                  text ? text : "");
         s_turn.partial[0] = '\0';
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        note4_companion_on_user_transcript(heard, true);
+#endif
         if (s_turn.end_sent) {
             post_chat(heard);
         } else {

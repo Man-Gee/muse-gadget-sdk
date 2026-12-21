@@ -22,6 +22,10 @@
 #endif
 #include "noise_control.h"
 #include "sdkconfig.h"
+
+#ifdef ESP_PLATFORM /* NOTE4_IMGFETCH_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
 #if CONFIG_HOMEHUB_DAILY_WAKE
 #include "daily_wake.h"
 #endif
@@ -76,7 +80,7 @@ static const char *TAG = "link.image";
 // 16 KB receive and 4 KB send record buffers plus handshake scratch. The
 // receive buffer needs one contiguous block, so without PSRAM it rarely fits
 // next to the Noise session.
-#if CONFIG_HOMEHUB_LED_BACKEND_MUSE && CONFIG_SPIRAM && CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
+#if (CONFIG_HOMEHUB_LED_BACKEND_MUSE || CONFIG_MUSE_BOARD_ZECTRIX_NOTE4) && CONFIG_SPIRAM && CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
 // On boards with the full UI, mbedTLS allocates from PSRAM, so HTTPS only adds a little
 // socket state and needs no large internal block. The display backends keep
 // the sizes they were tuned with.

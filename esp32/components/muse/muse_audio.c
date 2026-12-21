@@ -40,6 +40,16 @@
 #include "muse_motion.h"
 #include "muse_spk_dsp.h"   /* the speech chain, on a board with muse_board_t.speaker_speech_chain */
 
+#ifdef ESP_PLATFORM /* NOTE4_PA_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+extern void note4_audio_notify_tx_frames(const int16_t *mono, size_t frames, bool muted);
+#endif
+
 static const char *TAG = "muse_audio";
 
 #define CHANNELS 2
@@ -687,6 +697,9 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
      * the audio scroll as if it were heard. */
     while (frames) {
         bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    note4_audio_notify_tx_frames(mono, frames, mute);
+#endif
         /* Pieces that stay in one DMA buffer, so a barge-in's clear knows where each went (muse_audio_tx.h). */
         size_t n = muse_audio_tx_note_begin(frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames);
         for (size_t i = 0; i < n; i++) {

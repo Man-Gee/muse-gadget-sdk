@@ -108,6 +108,14 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_wifi.h"
 #include "muse_voice.h"
 #include "muse_volume_swipe.h"
+
+#ifdef ESP_PLATFORM /* NOTE4_UI_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include <stdbool.h>
+extern void note4_companion_notify_muse_image(bool active, int duration_ms);
+#endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
 #endif
@@ -5182,6 +5190,9 @@ esp_err_t muse_ui_start(void)
     muse_input_set_arm_touch_read(arm_touch_read);
     s_w = muse_board->width;
     s_h = muse_board->height;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if ((muse_settings_rotation() & 1) != 0) { int t_wh = s_w; s_w = s_h; s_h = t_wh; }
+#endif
     /* The full layout assumes room for the 466 px board's header and bottom
      * captions. Short landscape panels (BOX-3, and 480x320, where the full
      * layout's status line would sit above the screen) need the compact
@@ -5465,6 +5476,9 @@ bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *pixels)
             xSemaphoreGive(s_image_mutex);
             return false;
         }
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        memset(s_image_buf, 0xFF, (size_t)s_w * s_h * sizeof(uint16_t));
+#endif
         wake = true;
     }
 #if CONFIG_MUSE_WATCHER_CAMERA
@@ -5498,18 +5512,27 @@ bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *pixels)
         a->x2 = LV_MAX(a->x2, x + w - 1);
         a->y2 = LV_MAX(a->y2, y + h - 1);
     }
+    #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    note4_companion_notify_muse_image(true, 0);
+#endif
     xSemaphoreGive(s_image_mutex);
     return true;
 }
 
 void muse_ui_image_hide_after(int ms)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    note4_companion_notify_muse_image(true, ms);
+#endif
     unsigned at = (uint32_t)(esp_timer_get_time() / 1000) + (uint32_t)ms;
     atomic_store(&s_image_hide_ms, ms > 0 ? (at ? at : 1) : 0);
 }
 
 void muse_ui_image_hide(void)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    note4_companion_notify_muse_image(false, 0);
+#endif
     if (!s_ready) {
         return;
     }

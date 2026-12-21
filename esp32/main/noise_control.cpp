@@ -59,6 +59,10 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 
+#ifdef ESP_PLATFORM /* NOTE4_NC_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
+
 extern "C" {
 #include "cJSON.h"
 #include "config_store.h"
@@ -2485,6 +2489,37 @@ static char *build_register_json(void) {
 #endif
 #if CONFIG_MUSE_WASM_APPS
     muse_apps_advertise(commands);   // app.run and app.stop
+#endif
+
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    {
+        cJSON *txt_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(txt_req, "text",
+                              string_param("UTF-8 text (supports English and Chinese/CJK) "
+                                           "to display crisply on the 400x300 e-paper screen."));
+        cJSON *txt_opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(txt_opt, "title",
+                              string_param("Optional short card title, e.g. 'Notes' or 'Schedule'."));
+        cJSON *memo_p = cJSON_CreateObject();
+        cJSON_AddStringToObject(memo_p, "type", "boolean");
+        cJSON_AddStringToObject(memo_p, "description",
+                                "If true, also saves this text as the persistent Desk Sticky Memo.");
+        cJSON_AddItemToObject(txt_opt, "save_memo", memo_p);
+        add_command(commands, "display.show_text",
+                    "Display formatted multi-line text information, lists, notes, or answers "
+                    "directly on the ZecTrix NOTE4 monochrome e-paper screen. Prefer this over "
+                    "display.show_image whenever showing text information.",
+                    txt_req, txt_opt);
+
+        cJSON *mode_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(mode_req, "mode",
+                              string_param("Target device mode: 'ebook' (open offline EPUB/book reader) "
+                                           "or 'muse' (return to Muse assistant view)."));
+        add_command(commands, "device.set_mode",
+                    "Switch the ZecTrix NOTE4 between 'ebook' (offline book reader) and 'muse' mode "
+                    "when the user asks to switch to ebook mode, open their book, or return to Muse.",
+                    mode_req, nullptr);
+    }
 #endif
 
 #if CONFIG_HOMEHUB_VOICE

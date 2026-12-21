@@ -33,6 +33,10 @@
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
 
+#ifdef ESP_PLATFORM /* NOTE4_SETTINGS_SDKCFG_V3 */
+#include "sdkconfig.h"
+#endif
+
 static const char *TAG = "muse_settings";
 
 #define NS MUSE_SETTINGS_NS
@@ -285,6 +289,10 @@ void muse_settings_set_listener(muse_setting_cb_t cb)
 
 #if CONFIG_MUSE_UI_THEME
 muse_theme_mode_t muse_settings_theme(void) {
+
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 /* NOTE4_FORCE_LIGHT_THEME */
+    return MUSE_THEME_LIGHT;
+#endif
     return (muse_theme_mode_t)(atomic_load(&s_theme_chosen)?atomic_load(&s_theme):atomic_load(&s_theme_default));
 }
 void muse_settings_set_theme_default(muse_theme_mode_t mode) {

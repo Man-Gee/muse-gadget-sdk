@@ -4,18 +4,10 @@
  *
  * WARNING: Targets ONLY the monochrome ZecTrix NOTE4 Devkit (PCB 1.0).
  * NEVER flash to the four-color NOTE4C.
- *
- * Hardware & Driver Sources:
- * - SSD2683 400x300 1bpp full/partial e-paper, GPIO17 battery power latch,
- *   GPIO4 2x battery ADC curve, GPIO3 active-low green LED, GPIO42 audio rail,
- *   GPIO46 speaker PA, ES8311 I2S0 pins, PCF8563 RTC (0x51), NT3H NFC (0x55),
- *   and GPIO0/39/18 buttons from Zectrix Lab's MIT-licensed reference project
- *   (https://github.com/itopinion/zectrix-note4-epd-demo).
- * - LVGL 9.6 400x300 monochrome flush architecture and duplex I2S0 live audio
- *   DMA integration adapted from Meta's Muse Gadget SDK (Apache-2.0).
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -39,6 +31,9 @@
 #include "muse_audio_dma.h"
 #include "muse_board.h"
 #include "muse_mem.h"
+#include "muse_menu.h"
+#include "muse_settings.h"
+#include "muse_state.h"
 
 #include "note4/note4_canvas_rot.h"
 #include "note4/note4_companion.h"
@@ -48,40 +43,25 @@
 #include "note4/note4_pins.h"
 #include "note4/note4_rtc_pcf8563.h"
 
-#if defined(__has_include)
-#if __has_include("note4/note4_sdk_autogen.h")
-#include "note4/note4_sdk_autogen.h"
-#endif
-#endif
-
-#ifndef NOTE4_FILL_MUSE_POWER
-#define NOTE4_FILL_MUSE_POWER(out_ptr, pct_v, mv_v, chg_v, usb_v, full_v) \
-    do {                                                                   \
-        memset((out_ptr), 0, sizeof(*(out_ptr)));                          \
-        (out_ptr)->battery = (pct_v);                                      \
-        (out_ptr)->battery_mv = (mv_v);                                    \
-        (out_ptr)->charging = (chg_v);                                     \
-        (out_ptr)->usb = (usb_v);                                          \
-        (void)(full_v);                                                    \
-    } while (0)
-#endif
-
 #ifndef CONFIG_NOTE4_MUSE_COALESCE_MS
-#define CONFIG_NOTE4_MUSE_COALESCE_MS 450
+#define CONFIG_NOTE4_MUSE_COALESCE_MS 320
 #endif
 
 #ifndef CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT
-#define CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT 12
+#define CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT 30
 #endif
 
 static const char *TAG = "board_note4";
 
 #define LVGL_DRAW_ROWS          30
-#define BTN_DEBOUNCE_MS         35
-#define BTN_LONG_UP_MS          1200
-#define BTN_LONG_OK_MS          1000
-#define BTN_MED_DOWN_MS         1100
-#define BTN_SHUTDOWN_DOWN_MS    3000
+#define BTN_DEBOUNCE_MS         30
+#define BTN_PTT_HOLD_MS         240
+#define BTN_DBLCLICK_GAP_MS     340
+#define BTN_CHORD_MENU_MS       450
+#define BTN_REPEAT_DELAY_MS     360
+#define BTN_REPEAT_VOL_MS       180
+#define BTN_REPEAT_PAGE_MS      420
+#define PA_IDLE_SHUTOFF_MS      160
 
 static note4_epd_handle_t s_epd = NULL;
 static i2c_master_bus_handle_t s_i2c = NULL;
@@ -95,25 +75,41 @@ static SemaphoreHandle_t s_fb_lock = NULL;
 static SemaphoreHandle_t s_started = NULL;
 static TaskHandle_t s_epd_worker = NULL;
 static lv_display_t *s_display = NULL;
+static int s_lvgl_w = NOTE4_EPD_WIDTH;
+static int s_lvgl_h = NOTE4_EPD_HEIGHT;
 
-static note4_canvas_t s_lvgl_staging;
-static note4_canvas_t s_epd_pending;
+/* PSRAM-allocated 15 KB staging buffers (frees 30 KB internal DMA SRAM) */
+static note4_canvas_t *s_lvgl_staging = NULL;
+static note4_canvas_t *s_epd_pending = NULL;
+
 static volatile bool s_frame_dirty = false;
 static volatile bool s_force_full_next = true;
 static volatile bool s_display_paused = false;
 static volatile bool s_shutdown_requested = false;
 
+/* Hardware Speaker PA (GPIO46) zero-hiss gate */
+static volatile bool s_pa_enabled = false;
+static volatile bool s_codec_want_pa = false;
+static volatile int64_t s_pa_hold_until_ms = 0;
+
 void note4_early_power_hold(void)
 {
     const gpio_config_t out = {
-        .pin_bit_mask = (1ULL << NOTE4_PIN_VBAT_LATCH) | (1ULL << NOTE4_PIN_POWER_LED),
+        .pin_bit_mask = (1ULL << NOTE4_PIN_VBAT_LATCH) |
+                        (1ULL << NOTE4_PIN_POWER_LED)  |
+                        (1ULL << NOTE4_PIN_AUDIO_PA),
         .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&out));
     gpio_hold_dis(NOTE4_PIN_VBAT_LATCH);
     ESP_ERROR_CHECK(gpio_set_level(NOTE4_PIN_VBAT_LATCH, 1));
     gpio_hold_en(NOTE4_PIN_VBAT_LATCH);
+    /* LED off (active low) & Speaker PA strictly OFF at boot (no hiss) */
     ESP_ERROR_CHECK(gpio_set_level(NOTE4_PIN_POWER_LED, 1));
+    ESP_ERROR_CHECK(gpio_set_level(NOTE4_PIN_AUDIO_PA, 0));
 }
 
 static void hold_pin(gpio_num_t pin, int level)
@@ -134,6 +130,75 @@ static void set_audio_rail(bool on)
     hold_pin(NOTE4_PIN_AUDIO_POWER, on ? 1 : 0);
 }
 
+static void set_speaker_pa_hw(bool on)
+{
+    if (s_pa_enabled != on) {
+        s_pa_enabled = on;
+        gpio_set_level(NOTE4_PIN_AUDIO_PA, on ? 1 : 0);
+    }
+}
+
+static void check_speaker_pa_idle_gate(int64_t now_ms)
+{
+    if (!s_pa_enabled) return;
+    if (!s_codec_want_pa ||
+        note4_companion_is_active() ||
+        !muse_settings_speaker_on() ||
+        muse_settings_volume() <= 0 ||
+        now_ms >= s_pa_hold_until_ms) {
+        set_speaker_pa_hw(false);
+    }
+}
+
+/*
+ * Called from `muse_audio_write_chained()` in `muse_audio.c`:
+ * Only enables the analog class-D speaker PA (GPIO46) when non-silent,
+ * unmuted PCM audio samples are actually being sent to ES8311, and shuts it
+ * off 160 ms after playback stops so idle Muse mode & eBook mode have ZERO hiss.
+ */
+void note4_audio_notify_tx_frames(const int16_t *mono, size_t frames, bool muted)
+{
+    if (muted || !mono || frames == 0 ||
+        note4_companion_is_active() ||
+        !muse_settings_speaker_on() ||
+        muse_settings_volume() <= 0) {
+        if (s_pa_enabled) {
+            set_speaker_pa_hw(false);
+        }
+        return;
+    }
+
+    bool has_signal = false;
+    const size_t step = frames > 64 ? 4 : 1;
+    for (size_t i = 0; i < frames; i += step) {
+        const int v = (int)mono[i];
+        if (v > 6 || v < -6) {
+            has_signal = true;
+            break;
+        }
+    }
+    if (!has_signal) {
+        return;
+    }
+
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    s_pa_hold_until_ms = now_ms + PA_IDLE_SHUTOFF_MS;
+    s_codec_want_pa = true;
+    if (!s_pa_enabled) {
+        set_speaker_pa_hw(true);
+    }
+}
+
+static void board_audio_power(bool on)
+{
+    s_codec_want_pa = on;
+    if (!on) {
+        set_speaker_pa_hw(false);
+    }
+    /* Note: when `on` is true, we still keep GPIO46 LOW until real non-silent
+     * audio arrives via note4_audio_notify_tx_frames() so idle READY never hisses! */
+}
+
 static uint32_t epd_scans(void)
 {
     return note4_epd_get_refresh_count(s_epd);
@@ -144,14 +209,12 @@ static esp_err_t perform_hardware_power_off(void)
     ESP_LOGI(TAG, "Shutting down NOTE4: clearing e-paper and cutting GPIO17 latch");
     s_display_paused = true;
 
+    set_speaker_pa_hw(false);
     note4_http_server_stop();
-    /* Clean white full refresh + SSD2683 rail shutdown */
     if (s_epd) {
         (void)note4_epd_clear_and_power_off(s_epd);
     }
 
-    /* Shut down audio amplifier, codec rail, NFC rail, and LED */
-    gpio_set_level(NOTE4_PIN_AUDIO_PA, 0);
     set_audio_rail(false);
     gpio_set_level(NOTE4_PIN_NFC_POWER, 0);
     set_status_led(false);
@@ -160,14 +223,11 @@ static esp_err_t perform_hardware_power_off(void)
     hold_pin(NOTE4_PIN_VBAT_LATCH, 0);
     vTaskDelay(pdMS_TO_TICKS(180));
 
-    /*
-     * When USB-C is plugged in, VBUS keeps the 3.3V rail alive even with the
-     * battery latch released (matching official ZecTrix reference firmware).
-     * Configure BOOT/OK (GPIO0, active low) wake and enter deep sleep.
-     */
-    ESP_LOGI(TAG, "USB power present; entering deep sleep (press OK/BOOT to wake)");
-    while (gpio_get_level(NOTE4_PIN_BTN_DOWN) == 0 ||
-           gpio_get_level(NOTE4_PIN_BTN_OK) == 0) {
+    /* If USB-C is plugged in, VBUS keeps 3.3V alive: enter GPIO0-wake deep sleep */
+    ESP_LOGI(TAG, "USB power present; entering deep sleep (press front OK to wake)");
+    while (gpio_get_level(NOTE4_PIN_BTN_OK) == 0 ||
+           gpio_get_level(NOTE4_PIN_BTN_UP) == 0 ||
+           gpio_get_level(NOTE4_PIN_BTN_DOWN) == 0) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     (void)esp_sleep_enable_ext0_wakeup(NOTE4_PIN_BTN_OK, 0);
@@ -175,10 +235,35 @@ static esp_err_t perform_hardware_power_off(void)
     return ESP_OK;
 }
 
+static void request_board_power_off(void)
+{
+    s_shutdown_requested = true;
+    if (s_epd_worker) {
+        xTaskNotifyGive(s_epd_worker);
+    }
+}
+
+static bool display_lock(int timeout_ms);
+static void display_unlock(void);
+
+static void on_companion_rotation_changed(note4_rotation_t rot)
+{
+    (void)rot;
+    if (display_lock(300)) {
+        if (s_display) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+        display_unlock();
+    }
+    s_force_full_next = true;
+    s_frame_dirty = true;
+    if (s_epd_worker) {
+        xTaskNotifyGive(s_epd_worker);
+    }
+}
+
 /*
- * Background EPD refresh worker:
- * Decouples ~450-1500 ms SSD2683 SPI refreshes from LVGL, button polling,
- * BLE audio, and Wi-Fi Noise transport.
+ * Background EPD refresh & transcript sync worker
  */
 static void epd_worker_task(void *arg)
 {
@@ -190,36 +275,43 @@ static void epd_worker_task(void *arg)
             continue;
         }
 
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(120));
+
+        const int64_t now_ms = esp_timer_get_time() / 1000LL;
+        check_speaker_pa_idle_gate(now_ms);
 
         if (s_shutdown_requested) {
             continue;
         }
-        if (s_display_paused || note4_companion_is_active() || !s_frame_dirty) {
+
+        /* Drive live Muse transcript polling when our white-paper transcript view is active */
+        note4_companion_poll_muse_transcript();
+
+        if (s_display_paused || note4_companion_owns_screen() || !s_frame_dirty) {
             continue;
         }
 
-        /* Coalesce burst of LVGL animation updates into one crisp e-paper frame */
         vTaskDelay(pdMS_TO_TICKS(CONFIG_NOTE4_MUSE_COALESCE_MS));
-        if (s_display_paused || note4_companion_is_active() || s_shutdown_requested) {
+        check_speaker_pa_idle_gate(esp_timer_get_time() / 1000LL);
+        if (s_display_paused || note4_companion_owns_screen() || s_shutdown_requested) {
             continue;
         }
 
         bool force_full = false;
         xSemaphoreTake(s_fb_lock, portMAX_DELAY);
-        memcpy(&s_epd_pending, &s_lvgl_staging, sizeof(note4_canvas_t));
+        memcpy(s_epd_pending, s_lvgl_staging, sizeof(note4_canvas_t));
         force_full = s_force_full_next;
         s_force_full_next = false;
         s_frame_dirty = false;
         xSemaphoreGive(s_fb_lock);
 
-        note4_companion_record_muse_canvas(&s_epd_pending);
+        note4_companion_record_muse_canvas(s_epd_pending);
 
         bool did_refresh = false;
         esp_err_t err = note4_epd_refresh_smart_1bpp(
             s_epd,
-            s_epd_pending.phys,
-            sizeof(s_epd_pending.phys),
+            s_epd_pending->phys,
+            sizeof(s_epd_pending->phys),
             force_full,
             CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT,
             &did_refresh);
@@ -238,17 +330,37 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
         sizeof(uint16_t);
 
     xSemaphoreTake(s_fb_lock, portMAX_DELAY);
-    note4_canvas_set_rotation(&s_lvgl_staging, note4_companion_get_rotation());
-    for (int y = area->y1; y <= area->y2; ++y) {
-        for (int x = area->x1; x <= area->x2; ++x) {
-            note4_canvas_dither_rgb565(&s_lvgl_staging, x, y, pixels[x - area->x1]);
+    const note4_rotation_t cur_rot = note4_companion_get_rotation();
+    if (s_lvgl_staging->rotation != cur_rot) {
+        note4_canvas_set_rotation(s_lvgl_staging, cur_rot);
+        note4_canvas_clear(s_lvgl_staging, true);
+    }
+
+    const int cw = note4_canvas_width(s_lvgl_staging);
+    const int ch = note4_canvas_height(s_lvgl_staging);
+
+    if (cw == s_lvgl_w && ch == s_lvgl_h) {
+        for (int y = area->y1; y <= area->y2; ++y) {
+            for (int x = area->x1; x <= area->x2; ++x) {
+                note4_canvas_dither_rgb565(s_lvgl_staging, x, y, pixels[x - area->x1]);
+            }
+            pixels += stride;
         }
-        pixels += stride;
+    } else {
+        /* Aspect-fit LVGL frame into rotated portrait/landscape canvas with zero right-edge cutoff */
+        for (int y = area->y1; y <= area->y2; ++y) {
+            const int dy = (y * ch) / s_lvgl_h;
+            for (int x = area->x1; x <= area->x2; ++x) {
+                const int dx = (x * cw) / s_lvgl_w;
+                note4_canvas_dither_rgb565(s_lvgl_staging, dx, dy, pixels[x - area->x1]);
+            }
+            pixels += stride;
+        }
     }
 
     if (lv_display_flush_is_last(disp)) {
         s_frame_dirty = true;
-        if (s_epd_worker && !note4_companion_is_active() && !s_display_paused) {
+        if (s_epd_worker && !note4_companion_owns_screen() && !s_display_paused) {
             xTaskNotifyGive(s_epd_worker);
         }
     }
@@ -262,26 +374,24 @@ static uint32_t lvgl_tick_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000LL);
 }
 
-static void apply_lvgl_logical_resolution(note4_rotation_t rot)
-{
-    if (!s_display) return;
-    const bool portrait = (rot == NOTE4_ROT_90 || rot == NOTE4_ROT_270);
-    const int lw = portrait ? NOTE4_EPD_HEIGHT : NOTE4_EPD_WIDTH;
-    const int lh = portrait ? NOTE4_EPD_WIDTH  : NOTE4_EPD_HEIGHT;
-    lv_display_set_resolution(s_display, lw, lh);
-    lv_obj_invalidate(lv_screen_active());
-}
-
 static esp_err_t start_epd_and_lvgl(void)
 {
+    s_lvgl_staging = (note4_canvas_t *)heap_caps_calloc(
+        1, sizeof(note4_canvas_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_epd_pending = (note4_canvas_t *)heap_caps_calloc(
+        1, sizeof(note4_canvas_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_RETURN_ON_FALSE(s_lvgl_staging && s_epd_pending, ESP_ERR_NO_MEM, TAG, "canvas psram");
+
     ESP_RETURN_ON_ERROR(note4_epd_init(&s_epd), TAG, "epd init");
-    ESP_RETURN_ON_ERROR(note4_companion_init(s_epd), TAG, "companion init");
+    ESP_RETURN_ON_ERROR(note4_companion_init(s_epd,
+                                             on_companion_rotation_changed,
+                                             request_board_power_off),
+                        TAG, "companion init");
 
     const note4_rotation_t boot_rot = note4_companion_get_rotation();
-    note4_canvas_init(&s_lvgl_staging, boot_rot);
-    note4_canvas_init(&s_epd_pending, boot_rot);
+    note4_canvas_init(s_lvgl_staging, boot_rot);
+    note4_canvas_init(s_epd_pending, boot_rot);
 
-    /* Draw buffer sized for max dimension (400 px) * LVGL_DRAW_ROWS in PSRAM */
     const uint32_t draw_bytes = 400U * LVGL_DRAW_ROWS * sizeof(uint16_t);
     void *draw_buf = heap_caps_malloc(draw_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_RETURN_ON_FALSE(draw_buf != NULL, ESP_ERR_NO_MEM, TAG, "lvgl draw buf");
@@ -292,8 +402,9 @@ static esp_err_t start_epd_and_lvgl(void)
     lv_tick_set_cb(lvgl_tick_ms);
 
     const bool portrait = (boot_rot == NOTE4_ROT_90 || boot_rot == NOTE4_ROT_270);
-    s_display = lv_display_create(portrait ? NOTE4_EPD_HEIGHT : NOTE4_EPD_WIDTH,
-                                  portrait ? NOTE4_EPD_WIDTH  : NOTE4_EPD_HEIGHT);
+    s_lvgl_w = portrait ? NOTE4_EPD_HEIGHT : NOTE4_EPD_WIDTH;
+    s_lvgl_h = portrait ? NOTE4_EPD_WIDTH  : NOTE4_EPD_HEIGHT;
+    s_display = lv_display_create(s_lvgl_w, s_lvgl_h);
     ESP_RETURN_ON_FALSE(s_display != NULL, ESP_ERR_NO_MEM, TAG, "lv_display_create");
 
     lv_display_set_color_format(s_display, LV_COLOR_FORMAT_RGB565);
@@ -307,7 +418,7 @@ static esp_err_t start_epd_and_lvgl(void)
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "NOTE4 SSD2683 400x300 LVGL + Companion display ready (rot=%d deg)",
+    ESP_LOGI(TAG, "NOTE4 SSD2683 400x300 LVGL + Unified Companion ready (rot=%d deg)",
              note4_rotation_degrees(boot_rot));
     return ESP_OK;
 }
@@ -327,10 +438,10 @@ static void lvgl_loop_task(void *arg)
             xSemaphoreTakeRecursive(s_lv_lock, portMAX_DELAY);
             uint32_t ms = lv_timer_handler();
             xSemaphoreGiveRecursive(s_lv_lock);
-            ms = ms < 15 ? 15 : (ms > 80 ? 80 : ms);
+            ms = ms < 20 ? 20 : (ms > 100 ? 100 : ms);
             vTaskDelay(pdMS_TO_TICKS(ms));
         } else {
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(60));
         }
     }
 }
@@ -381,10 +492,6 @@ static bool set_rotation(int quarter_turns)
 {
     const note4_rotation_t rot = (note4_rotation_t)(quarter_turns & 3);
     note4_companion_set_rotation(rot, true);
-    if (display_lock(500)) {
-        apply_lvgl_logical_resolution(rot);
-        display_unlock();
-    }
     s_force_full_next = true;
     s_frame_dirty = true;
     if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
@@ -393,7 +500,6 @@ static bool set_rotation(int quarter_turns)
 
 static void set_brightness(int pct)
 {
-    /* Monochrome e-paper has no backlight */
     (void)pct;
 }
 
@@ -429,9 +535,8 @@ static void init_battery_adc(void)
 }
 
 /*
- * Exact ZecTrix NOTE4 battery measurement from zectrix_board.cc:
- * 10-sample average on ADC1_CH3 (GPIO4), 2x voltage divider, and Zectrix Lab's
- * calibrated quadratic SOC polynomial.
+ * ZecTrix NOTE4 battery measurement (ADC1_CH3 GPIO4, 2x voltage divider):
+ * Populates `muse_power_t.battery_pct` and `muse_power_t.charge_done` directly.
  */
 static esp_err_t read_power(muse_power_t *out)
 {
@@ -450,7 +555,6 @@ static esp_err_t read_power(muse_power_t *out)
                 mv_sum += pin_mv * 2;
                 valid_samples++;
             } else {
-                /* Linear 12-bit 12dB fallback (~3300 mV full scale) */
                 mv_sum += ((raw * 3300) / 4095) * 2;
                 valid_samples++;
             }
@@ -471,17 +575,23 @@ static esp_err_t read_power(muse_power_t *out)
     const int final_pct = chg_full ? 100 : (int)calc_pct;
 
     note4_companion_update_power_cache(final_pct, (int)avg_mv, charging, chg_full);
-    NOTE4_FILL_MUSE_POWER(out, final_pct, (int)avg_mv, charging, usb_present, chg_full);
+
+    memset(out, 0, sizeof(*out));
+    out->battery_pct = final_pct;
+    out->battery_mv  = (int)avg_mv;
+    out->charging    = charging;
+    out->usb         = usb_present;
+    out->charge_done = chg_full;
     return ESP_OK;
 }
 
 static esp_err_t board_init(void)
 {
-    /* Assert GPIO17 battery rail latch first */
     const gpio_config_t out_pins = {
         .pin_bit_mask = (1ULL << NOTE4_PIN_VBAT_LATCH) |
                         (1ULL << NOTE4_PIN_POWER_LED)  |
-                        (1ULL << NOTE4_PIN_AUDIO_POWER),
+                        (1ULL << NOTE4_PIN_AUDIO_POWER) |
+                        (1ULL << NOTE4_PIN_AUDIO_PA),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -490,12 +600,20 @@ static esp_err_t board_init(void)
     ESP_RETURN_ON_ERROR(gpio_config(&out_pins), TAG, "power gpio");
     hold_pin(NOTE4_PIN_VBAT_LATCH, 1);
     set_status_led(false);
+    /* Keep Speaker PA (GPIO46) strictly LOW until real audio plays -> zero idle hiss */
+    gpio_set_level(NOTE4_PIN_AUDIO_PA, 0);
+    s_pa_enabled = false;
 
-    /* Enable audio rail early so ES8311 I2C pull-ups/bus are powered before probe */
+    /* Power ES8311 & I2C pull-up rail */
     set_audio_rail(true);
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    /* Buttons (OK=0, UP=39, DOWN=18) & Charger inputs (CHG=2, FULL=1) */
+    /* Force Light Theme (white background, black ink) for e-paper */
+#if CONFIG_MUSE_UI_THEME
+    muse_settings_set_theme_default(MUSE_THEME_LIGHT);
+    (void)muse_settings_set_theme(MUSE_THEME_LIGHT);
+#endif
+
     const gpio_config_t btn_pins = {
         .pin_bit_mask = (1ULL << NOTE4_PIN_BTN_OK)   |
                         (1ULL << NOTE4_PIN_BTN_UP)   |
@@ -510,8 +628,11 @@ static esp_err_t board_init(void)
     ESP_RETURN_ON_ERROR(gpio_config(&btn_pins), TAG, "button gpio");
 
     init_battery_adc();
+    muse_power_t boot_pwr;
+    if (read_power(&boot_pwr) == ESP_OK) {
+        muse_state_set_power(&boot_pwr);
+    }
 
-    /* Shared I2C0 master bus on SDA=GPIO47, SCL=GPIO48 */
     s_i2c_lock = xSemaphoreCreateRecursiveMutex();
     const i2c_master_bus_config_t bus_cfg = {
         .i2c_port = NOTE4_I2C_PORT,
@@ -531,14 +652,10 @@ static esp_err_t board_init(void)
     return ESP_OK;
 }
 
-/*
- * ES8311 full-duplex codec (speaker DAC + microphone ADC) on I2S_NUM_0.
- * Configured in 16-bit stereo @ MUSE_AUDIO_RATE (16 kHz) with Muse's 30 ms
- * live DMA geometry (MUSE_AUDIO_DMA_LIVE_DESC x MUSE_AUDIO_DMA_LIVE_FRAMES).
- */
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
 {
     set_audio_rail(true);
+    set_speaker_pa_hw(false);
     vTaskDelay(pdMS_TO_TICKS(10));
 
     i2s_chan_handle_t tx = NULL, rx = NULL;
@@ -575,7 +692,7 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 
     audio_codec_i2c_cfg_t i2c_cfg = {
         .port = NOTE4_I2C_PORT,
-        .addr = ES8311_CODEC_DEFAULT_ADDR, /* 0x30 8-bit shifted */
+        .addr = ES8311_CODEC_DEFAULT_ADDR,
         .bus_handle = s_i2c,
     };
     const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
@@ -583,11 +700,16 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     ESP_RETURN_ON_FALSE(data_if && ctrl_if && gpio_if, ESP_ERR_NO_MEM,
                         TAG, "codec interfaces");
 
+    /*
+     * Critical: `.pa_pin = -1` prevents esp_codec_dev from holding GPIO46 HIGH
+     * while the codec is idle. We gate GPIO46 strictly during active playback
+     * via `note4_audio_notify_tx_frames()` to eliminate speaker hiss completely.
+     */
     es8311_codec_cfg_t es_cfg = {
         .ctrl_if = ctrl_if,
         .gpio_if = gpio_if,
         .codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH,
-        .pa_pin = NOTE4_PIN_AUDIO_PA,
+        .pa_pin = -1,
         .use_mclk = true,
         .hw_gain = {
             .pa_voltage = 5.0f,
@@ -613,7 +735,15 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 }
 
 /*
- * 3-Button Debounced & Multi-Gesture Poll Engine (OK=GPIO0, UP=GPIO39, DOWN=GPIO18)
+ * Unified Orientation-Aware 3-Button Engine:
+ * - Double-click OK: Switch between Muse Mode & eBook Mode
+ * - Hold UP + OK (450 ms): Open / close Unified Menu (Item #1 = Switch Mode)
+ * - Hold OK alone (>= 240 ms in Muse Mode): Push-to-Talk
+ * - UP / DOWN (mapped to screen orientation: flipped on 180 deg, Left/Right in 90/270 deg):
+ *     * Inside Menus: Move 1 item up/down (never 2!), OK to select/confirm
+ *     * Muse Mode: Volume +/- (with continuous hold auto-repeat)
+ *     * eBook Mode: Previous / Next page flip (with continuous hold auto-repeat)
+ * - Power Off: Safely located in Menu -> Power Off Device
  */
 typedef struct {
     gpio_num_t pin;
@@ -621,14 +751,29 @@ typedef struct {
     bool raw_last;
     int64_t raw_changed_ms;
     int64_t pressed_at_ms;
-    bool long_fired;
-    bool med_cue_fired;
+    int64_t last_repeat_ms;
+    bool repeat_fired;
 } btn_tracker_t;
 
-static btn_tracker_t s_btn_ok   = { NOTE4_PIN_BTN_OK,   false, false, 0, 0, false, false };
-static btn_tracker_t s_btn_up   = { NOTE4_PIN_BTN_UP,   false, false, 0, 0, false, false };
-static btn_tracker_t s_btn_down = { NOTE4_PIN_BTN_DOWN, false, false, 0, 0, false, false };
-static bool s_pending_aux_release = false;
+static btn_tracker_t s_btn_ok     = { NOTE4_PIN_BTN_OK,   false, false, 0, 0, 0, false };
+static btn_tracker_t s_btn_gpio39 = { NOTE4_PIN_BTN_UP,   false, false, 0, 0, 0, false };
+static btn_tracker_t s_btn_gpio18 = { NOTE4_PIN_BTN_DOWN, false, false, 0, 0, 0, false };
+
+static bool s_chord_active = false;
+static bool s_chord_fired = false;
+static int64_t s_chord_start_ms = 0;
+
+static bool s_ptt_active = false;
+static bool s_ok_waiting_second = false;
+static bool s_ok_double_armed = false;
+static int64_t s_ok_first_release_ms = 0;
+static bool s_pending_talk_release = false;
+static int s_pending_native_menu_pulse = 0;
+
+void note4_board_request_native_menu(void)
+{
+    s_pending_native_menu_pulse = 2;
+}
 
 static void sample_button(btn_tracker_t *b, int64_t now_ms,
                           bool *out_just_pressed, bool *out_just_released,
@@ -649,8 +794,8 @@ static void sample_button(btn_tracker_t *b, int64_t now_ms,
         b->stable_pressed = raw_pressed;
         if (raw_pressed) {
             b->pressed_at_ms = now_ms;
-            b->long_fired = false;
-            b->med_cue_fired = false;
+            b->last_repeat_ms = now_ms;
+            b->repeat_fired = false;
             *out_just_pressed = true;
         } else {
             *out_just_released = true;
@@ -661,122 +806,205 @@ static void sample_button(btn_tracker_t *b, int64_t now_ms,
     }
 }
 
+static unsigned route_step_event(bool is_up)
+{
+    const note4_ui_event_t ev = is_up ? NOTE4_EV_UP_STEP : NOTE4_EV_DOWN_STEP;
+    if (note4_companion_dispatch_event(ev)) {
+        if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
+        return 0;
+    }
+    /* Native Muse menu fallback: emit ONLY single UP or DOWN (never AUX + DOWN!) */
+    return is_up ? MUSE_BTN_UP : MUSE_BTN_DOWN;
+}
+
+static void refresh_lvgl_if_visible(void)
+{
+    if (!note4_companion_owns_screen()) {
+        if (display_lock(200)) {
+            if (s_display) lv_obj_invalidate(lv_screen_active());
+            display_unlock();
+        }
+        s_force_full_next = true;
+        s_frame_dirty = true;
+        if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
+    }
+}
+
 static unsigned poll_buttons(void)
 {
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
-    unsigned muse_edges = 0;
+    check_speaker_pa_idle_gate(now_ms);
 
-    if (s_pending_aux_release) {
+    unsigned muse_edges = 0;
+    if (s_pending_talk_release) {
+        muse_edges |= MUSE_BTN_TALK_RELEASE;
+        s_pending_talk_release = false;
+    }
+    if (s_pending_native_menu_pulse == 2) {
+        muse_edges |= MUSE_BTN_AUX_PRESS;
+        s_pending_native_menu_pulse = 1;
+    } else if (s_pending_native_menu_pulse == 1) {
         muse_edges |= MUSE_BTN_AUX_RELEASE;
-        s_pending_aux_release = false;
+        s_pending_native_menu_pulse = 0;
     }
 
     bool ok_dn = false, ok_up = false;
-    bool up_dn = false, up_up = false;
-    bool dn_dn = false, dn_up = false;
-    int64_t ok_held = 0, up_held = 0, dn_held = 0;
+    bool p39_dn = false, p39_up = false;
+    bool p18_dn = false, p18_up = false;
+    int64_t ok_held = 0, p39_held = 0, p18_held = 0;
 
-    sample_button(&s_btn_ok,   now_ms, &ok_dn, &ok_up, &ok_held);
-    sample_button(&s_btn_up,   now_ms, &up_dn, &up_up, &up_held);
-    sample_button(&s_btn_down, now_ms, &dn_dn, &dn_up, &dn_held);
+    sample_button(&s_btn_ok,     now_ms, &ok_dn,  &ok_up,  &ok_held);
+    sample_button(&s_btn_gpio39, now_ms, &p39_dn, &p39_up, &p39_held);
+    sample_button(&s_btn_gpio18, now_ms, &p18_dn, &p18_up, &p18_held);
 
-    /* 1. Global 3-second DOWN hold -> hardware shutdown */
-    if (s_btn_down.stable_pressed && dn_held >= BTN_SHUTDOWN_DOWN_MS &&
-        !s_btn_down.long_fired) {
-        s_btn_down.long_fired = true;
-        s_shutdown_requested = true;
-        if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
-        return MUSE_BTN_POWER_LONG;
-    }
+    /*
+     * Map physical GPIO39 / GPIO18 to orientation-aware Logical UP (or LEFT)
+     * and Logical DOWN (or RIGHT):
+     * - 0 deg   (400x300): GPIO39 = Right-Top (UP),    GPIO18 = Right-Bottom (DOWN)
+     * - 180 deg (400x300): GPIO18 = Left-Top  (UP),    GPIO39 = Left-Bottom  (DOWN) [flipped]
+     * - 90 deg  (300x400): GPIO39 = Top-Left  (LEFT),  GPIO18 = Top-Right    (RIGHT)
+     * - 270 deg (300x400): GPIO18 = Bot-Left  (LEFT),  GPIO39 = Bot-Right    (RIGHT)
+     */
+    const note4_rotation_t rot = note4_companion_get_rotation();
+    const bool swap_side_btns = (rot == NOTE4_ROT_180 || rot == NOTE4_ROT_270);
 
-    /* Visual LED cue at 1.1s DOWN hold so user knows medium-hold armed */
-    if (s_btn_down.stable_pressed && dn_held >= BTN_MED_DOWN_MS &&
-        !s_btn_down.med_cue_fired) {
-        s_btn_down.med_cue_fired = true;
-        set_status_led(true);
-    }
-    if (dn_up && s_btn_down.med_cue_fired) {
-        set_status_led(false);
-    }
+    btn_tracker_t *btn_up = swap_side_btns ? &s_btn_gpio18 : &s_btn_gpio39;
+    btn_tracker_t *btn_dn = swap_side_btns ? &s_btn_gpio39 : &s_btn_gpio18;
+    const bool up_just_dn = swap_side_btns ? p18_dn : p39_dn;
+    const bool up_just_up = swap_side_btns ? p18_up : p39_up;
+    const int64_t up_held = swap_side_btns ? p18_held : p39_held;
+    const bool dn_just_dn = swap_side_btns ? p39_dn : p18_dn;
+    const bool dn_just_up = swap_side_btns ? p39_up : p18_up;
+    const int64_t dn_held = swap_side_btns ? p39_held : p18_held;
+    (void)up_just_dn;
+    (void)dn_just_up;
 
-    /* 2. Global 1.2-second UP hold -> cycle 0/90/180/270 deg rotation */
-    if (s_btn_up.stable_pressed && up_held >= BTN_LONG_UP_MS &&
-        !s_btn_up.long_fired) {
-        s_btn_up.long_fired = true;
-        const note4_rotation_t next_rot = note4_canvas_cycle_rotation(
-            note4_companion_get_rotation());
-        (void)set_rotation((int)next_rot);
-        return 0;
-    }
-
-    /* 3. Companion / EPUB Reader mode input routing */
-#if CONFIG_NOTE4_COMPANION_ENABLED
-    if (note4_companion_is_active()) {
-        bool stay_in_companion = true;
-
-        if (s_btn_ok.stable_pressed && ok_held >= BTN_LONG_OK_MS &&
-            !s_btn_ok.long_fired) {
-            s_btn_ok.long_fired = true;
-            stay_in_companion = note4_companion_handle_input(NOTE4_INPUT_OK_LONG);
-        } else if (ok_up && !s_btn_ok.long_fired) {
-            stay_in_companion = note4_companion_handle_input(NOTE4_INPUT_OK_SHORT);
-        }
-
-        if (stay_in_companion && up_up && !s_btn_up.long_fired) {
-            stay_in_companion = note4_companion_handle_input(NOTE4_INPUT_UP_SHORT);
-        }
-
-        if (stay_in_companion && dn_up && !s_btn_down.long_fired) {
-            const note4_input_event_t dev =
-                (dn_held >= BTN_MED_DOWN_MS) ? NOTE4_INPUT_DOWN_MEDIUM
-                                             : NOTE4_INPUT_DOWN_SHORT;
-            stay_in_companion = note4_companion_handle_input(dev);
-        }
-
-        if (!stay_in_companion) {
-            /* Returned to Muse UI: force a full 1bpp refresh of LVGL canvas */
-            if (display_lock(300)) {
-                lv_obj_invalidate(lv_screen_active());
-                display_unlock();
+    /* 1. Hold UP + OK Chord -> Unified Menu (consistent across Muse & eBook modes) */
+    if (s_btn_ok.stable_pressed && btn_up->stable_pressed) {
+        if (!s_chord_active) {
+            s_chord_active = true;
+            s_chord_fired = false;
+            s_chord_start_ms = now_ms;
+            s_ok_waiting_second = false;
+            s_ok_double_armed = false;
+            if (s_ptt_active) {
+                s_ptt_active = false;
+                set_status_led(false);
+                muse_edges |= MUSE_BTN_TALK_RELEASE;
             }
-            s_force_full_next = true;
-            s_frame_dirty = true;
-            if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
         }
-        return 0;
-    }
-#endif
-
-    /* 4. Muse Voice / UI Mode routing */
-    if (ok_dn) {
-        muse_edges |= MUSE_BTN_TALK_PRESS;
-        set_status_led(true);
-    }
-    if (s_btn_ok.stable_pressed) {
-        muse_edges |= MUSE_BTN_TALK_HELD;
-    }
-    if (ok_up) {
-        muse_edges |= MUSE_BTN_TALK_RELEASE;
-        set_status_led(false);
-    }
-
-    if (up_up && !s_btn_up.long_fired) {
-#if CONFIG_NOTE4_COMPANION_ENABLED
-        /* Short UP click from Muse mode opens the EPUB Reader unless recording */
-        if (!s_btn_ok.stable_pressed) {
-            note4_companion_enter_reader();
-            return 0;
+        if (!s_chord_fired && (now_ms - s_chord_start_ms) >= BTN_CHORD_MENU_MS) {
+            s_chord_fired = true;
+            set_status_led(true);
+            (void)note4_companion_dispatch_event(NOTE4_EV_MENU_CHORD);
+            refresh_lvgl_if_visible();
         }
-#endif
-        muse_edges |= MUSE_BTN_UP;
+        return muse_edges;
     }
 
-    if (dn_up && !s_btn_down.long_fired) {
-        if (dn_held >= BTN_MED_DOWN_MS) {
-            muse_edges |= MUSE_BTN_ESCAPE;
-        } else {
-            muse_edges |= MUSE_BTN_AUX_PRESS | MUSE_BTN_DOWN;
-            s_pending_aux_release = true;
+    if (s_chord_active) {
+        if (!s_btn_ok.stable_pressed && !btn_up->stable_pressed) {
+            s_chord_active = false;
+            s_chord_fired = false;
+            set_status_led(false);
+        }
+        return muse_edges;
+    }
+
+    /* 2. Front OK Button: Menu Confirm vs Double-Click Mode Toggle vs Push-to-Talk */
+    const bool native_menu = note4_companion_is_native_menu_active();
+    const bool immediate_ok = note4_companion_wants_immediate_ok();
+    if (immediate_ok) {
+        s_ok_waiting_second = false;
+        s_ok_double_armed = false;
+        if (ok_up && ok_held < 1500) {
+            (void)note4_companion_dispatch_event(NOTE4_EV_OK_CLICK);
+            refresh_lvgl_if_visible();
+        }
+    } else {
+        if (ok_dn) {
+            if (s_ok_waiting_second && (now_ms - s_ok_first_release_ms) <= BTN_DBLCLICK_GAP_MS) {
+                s_ok_double_armed = true;
+                s_ok_waiting_second = false;
+            }
+        }
+
+        if (s_btn_ok.stable_pressed && !s_ok_double_armed && !btn_up->stable_pressed) {
+            if (note4_companion_get_mode() == NOTE4_MODE_MUSE &&
+                ok_held >= BTN_PTT_HOLD_MS) {
+                if (!s_ptt_active) {
+                    s_ptt_active = true;
+                    s_ok_waiting_second = false;
+                    set_status_led(true);
+                    muse_edges |= MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_HELD;
+                    if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
+                } else {
+                    muse_edges |= MUSE_BTN_TALK_HELD;
+                }
+            }
+        }
+
+        if (ok_up) {
+            if (s_ptt_active) {
+                s_ptt_active = false;
+                set_status_led(false);
+                muse_edges |= MUSE_BTN_TALK_RELEASE;
+                if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
+            } else if (s_ok_double_armed) {
+                s_ok_double_armed = false;
+                (void)note4_companion_dispatch_event(NOTE4_EV_OK_DOUBLE);
+                refresh_lvgl_if_visible();
+            } else {
+                s_ok_waiting_second = true;
+                s_ok_first_release_ms = now_ms;
+            }
+        }
+
+        if (s_ok_waiting_second && !s_btn_ok.stable_pressed &&
+            (now_ms - s_ok_first_release_ms) > BTN_DBLCLICK_GAP_MS) {
+            s_ok_waiting_second = false;
+            if (!note4_companion_dispatch_event(NOTE4_EV_OK_CLICK)) {
+                if (native_menu) {
+                    muse_edges |= MUSE_BTN_ENTER;
+                } else {
+                    /* Single OK click in unpaired / confirm Muse mode confirms BLE pairing */
+                    muse_edges |= MUSE_BTN_TALK_PRESS | MUSE_BTN_ENTER;
+                    s_pending_talk_release = true;
+                }
+            } else {
+                refresh_lvgl_if_visible();
+            }
+        }
+    }
+
+    /* 3. Side UP / DOWN Buttons (Volume with hold-ramp, eBook page flip, or 1-step Menu nav) */
+    if (!s_btn_ok.stable_pressed) {
+        const int64_t repeat_iv =
+            (note4_companion_get_mode() == NOTE4_MODE_EBOOK && !note4_companion_wants_immediate_ok())
+                ? BTN_REPEAT_PAGE_MS
+                : BTN_REPEAT_VOL_MS;
+
+        /* Logical UP: fires on short release (<360ms) so UP+OK chord never misfires,
+         * and auto-repeats smoothly while held >=360ms without OK. */
+        if (btn_up->stable_pressed && up_held >= BTN_REPEAT_DELAY_MS) {
+            if (!btn_up->repeat_fired || (now_ms - btn_up->last_repeat_ms) >= repeat_iv) {
+                btn_up->repeat_fired = true;
+                btn_up->last_repeat_ms = now_ms;
+                muse_edges |= route_step_event(true);
+            }
+        } else if (up_just_up && !btn_up->repeat_fired) {
+            muse_edges |= route_step_event(true);
+        }
+
+        /* Logical DOWN: immediate step on press + smooth hold auto-repeat */
+        if (dn_just_dn) {
+            btn_dn->last_repeat_ms = now_ms;
+            muse_edges |= route_step_event(false);
+        } else if (btn_dn->stable_pressed && dn_held >= BTN_REPEAT_DELAY_MS &&
+                   (now_ms - btn_dn->last_repeat_ms) >= repeat_iv) {
+            btn_dn->repeat_fired = true;
+            btn_dn->last_repeat_ms = now_ms;
+            muse_edges |= route_step_event(false);
         }
     }
 
@@ -795,13 +1023,14 @@ static const muse_board_t s_board = {
     .epaper = true,
     .no_ring = true,
     .touch = false,
+    .flat_menu_hints = true,
     .diagonal_in = 4.2f,
-    .talk_button = "OK (front)",
-    .aux_button = "DOWN",
-    .wake_button = "OK (front)",
-    .power_button = "DOWN (3s)",
+    .talk_button = "Front OK",
+    .aux_button = "Side Up/Down",
+    .wake_button = "Front OK",
+    .power_button = "Menu -> Power Off",
     .talk_hint = { LV_ALIGN_BOTTOM_MID, 0, -8 },
-    .frame_ms = 100,
+    .frame_ms = 120,
     .init = board_init,
     .safe_key = safe_key,
     .display_start = display_start,
@@ -811,6 +1040,7 @@ static const muse_board_t s_board = {
     .set_rotation = set_rotation,
     .display_pause = display_pause,
     .audio_init = audio_init,
+    .audio_power = board_audio_power,
     .i2s_dma_desc = MUSE_AUDIO_DMA_LIVE_DESC,
     .i2s_dma_frames = MUSE_AUDIO_DMA_LIVE_FRAMES,
     .i2s_ready_at_init = true,

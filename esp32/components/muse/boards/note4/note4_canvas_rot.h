@@ -1,12 +1,6 @@
 /*
- * Logical-Coordinate 1bpp Canvas with 0/90/180/270° Rotation Transform
- *
- * All UI and EPUB reader drawing functions operate in logical coordinates:
- *   - 0° / 180° (Landscape): width = 400, height = 300
- *   - 90° / 270° (Portrait): width = 300, height = 400
- *
- * Pixels map directly onto the physical 400x300 MSB-first 1bpp SSD2683 frame
- * (1 = white, 0 = black; 15,000 bytes).
+ * Logical-Coordinate 1bpp Canvas with 0/90/180/270 deg Rotation Transform
+ * & UTF-8 + Chinese (CJK 16x16 LVGL Unifont) Glyph Renderer
  */
 #ifndef NOTE4_CANVAS_ROT_H_
 #define NOTE4_CANVAS_ROT_H_
@@ -22,18 +16,18 @@ extern "C" {
 #define NOTE4_PHYS_W        400
 #define NOTE4_PHYS_H        300
 #define NOTE4_PHYS_STRIDE   (NOTE4_PHYS_W / 8)
-#define NOTE4_PHYS_BYTES    (NOTE4_PHYS_STRIDE * NOTE4_PHYS_H) /* 15,000 */
+#define NOTE4_PHYS_BYTES    (NOTE4_PHYS_STRIDE * NOTE4_PHYS_H)
 
 typedef enum {
-    NOTE4_ROT_0   = 0, /* 400x300 normal landscape */
-    NOTE4_ROT_90  = 1, /* 300x400 portrait (90 deg CW) */
-    NOTE4_ROT_180 = 2, /* 400x300 inverted landscape */
-    NOTE4_ROT_270 = 3, /* 300x400 portrait (270 deg CW) */
+    NOTE4_ROT_0   = 0, /* 400x300 Landscape (side buttons on right) */
+    NOTE4_ROT_90  = 1, /* 300x400 Portrait  (side buttons on top: L=GPIO39, R=GPIO18) */
+    NOTE4_ROT_180 = 2, /* 400x300 Flipped   (side buttons on left: Top=GPIO18, Bot=GPIO39) */
+    NOTE4_ROT_270 = 3, /* 300x400 Portrait  (side buttons on bottom: L=GPIO18, R=GPIO39) */
 } note4_rotation_t;
 
 typedef struct {
-    uint8_t phys[NOTE4_PHYS_BYTES];
     note4_rotation_t rotation;
+    uint8_t phys[NOTE4_PHYS_BYTES]; /* 1 = white, 0 = black (SSD2683 native) */
 } note4_canvas_t;
 
 void note4_canvas_init(note4_canvas_t *c, note4_rotation_t rot);
@@ -47,45 +41,43 @@ int note4_canvas_height(const note4_canvas_t *c);
 void note4_canvas_clear(note4_canvas_t *c, bool white);
 void note4_canvas_set_pixel(note4_canvas_t *c, int lx, int ly, bool black);
 bool note4_canvas_get_pixel(const note4_canvas_t *c, int lx, int ly);
-
-/**
- * Dither an RGB565 pixel into the rotated logical coordinate (lx, ly) using
- * an 8x8 Bayer matrix with contrast boost for crisp text & icons on e-paper.
- */
 void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565);
 
 void note4_canvas_fill_rect(note4_canvas_t *c, int x, int y, int w, int h, bool black);
-void note4_canvas_rect(note4_canvas_t *c, int x, int y, int w, int h, bool black);
 void note4_canvas_hline(note4_canvas_t *c, int x, int y, int w, bool black);
 void note4_canvas_vline(note4_canvas_t *c, int x, int y, int h, bool black);
+void note4_canvas_rect(note4_canvas_t *c, int x, int y, int w, int h, bool black);
 void note4_canvas_line(note4_canvas_t *c, int x0, int y0, int x1, int y1, bool black);
-void note4_canvas_progress_bar(note4_canvas_t *c, int x, int y, int w, int h,
-                               int permille);
+void note4_canvas_progress_bar(note4_canvas_t *c, int x, int y, int w, int h, int permille);
 
-/**
- * Proportional 16px ASCII bitmap font metrics & rendering.
- * Any byte outside printable ASCII 0x20..0x7E renders visibly as '?' so loss is
- * never silent. Supports scale = 1 (16px tall) or scale = 2 (32px tall).
- */
+/* UTF-8 decoding & glyph width / drawing (ASCII + CJK via muse_font_cjk_16) */
+uint32_t note4_utf8_next(const char *s, size_t rem, size_t *out_consumed);
+int note4_font_codepoint_width(uint32_t cp, int scale);
 int note4_font_char_width(char ch, int scale);
-int note4_font_text_width(const char *text, int scale);
 int note4_font_text_n_width(const char *text, size_t len, int scale);
+int note4_font_text_width(const char *text, int scale);
 int note4_font_line_height(int scale);
 
+int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                int scale, bool inverted);
 void note4_canvas_draw_char(note4_canvas_t *c, int x, int y, char ch,
-                            int scale, bool inverted);
-void note4_canvas_draw_text(note4_canvas_t *c, int x, int y, const char *text,
                             int scale, bool inverted);
 void note4_canvas_draw_text_n(note4_canvas_t *c, int x, int y, const char *text,
                               size_t len, int scale, bool inverted);
+void note4_canvas_draw_text(note4_canvas_t *c, int x, int y, const char *text,
+                            int scale, bool inverted);
+void note4_canvas_draw_text_clipped(note4_canvas_t *c, int x, int y,
+                                    const char *text, int max_px,
+                                    int scale, bool inverted);
 void note4_canvas_draw_text_centered(note4_canvas_t *c, int y, const char *text,
                                      int scale, bool inverted);
 
-/**
- * Encode the canvas in its current logical orientation as a standard 1-bit BMP
- * file into caller-supplied buffer `out_bmp` (requires <= 16,500 bytes).
- * Useful for live browser screenshots (`GET /api/screen.bmp`) and debugging.
- */
+/* Orientation-aware physical button labels for ZecTrix NOTE4 */
+const char *note4_orient_menu_hint(note4_rotation_t rot);
+const char *note4_orient_muse_hint(note4_rotation_t rot);
+const char *note4_orient_reader_hint(note4_rotation_t rot);
+
+/* Encode current logical view as a 1-bit monochrome Windows BMP image */
 size_t note4_canvas_encode_bmp(const note4_canvas_t *c,
                                uint8_t *out_bmp,
                                size_t out_capacity);
