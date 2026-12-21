@@ -412,12 +412,13 @@ static esp_err_t start_epd_and_lvgl(void)
                            LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(s_display, lvgl_flush_cb);
 
-    if (xTaskCreatePinnedToCoreWithCaps(epd_worker_task, "note4_epd", 6144,
+    if (xTaskCreatePinnedToCoreWithCaps(epd_worker_task, "note4_epd", 12288,
                                         NULL, 3, &s_epd_worker, 0,
                                         MUSE_BIG_CAPS) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
+    set_status_led(false);
     ESP_LOGI(TAG, "NOTE4 SSD2683 400x300 LVGL + Unified Companion ready (rot=%d deg)",
              note4_rotation_degrees(boot_rot));
     return ESP_OK;
@@ -455,7 +456,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (!s_lv_lock || !s_fb_lock || !s_started) {
         return NULL;
     }
-    if (xTaskCreatePinnedToCoreWithCaps(lvgl_loop_task, "lvgl", 8192, NULL,
+    if (xTaskCreatePinnedToCoreWithCaps(lvgl_loop_task, "lvgl", 12288, NULL,
                                         MUSE_UI_PRIORITY, NULL, MUSE_UI_CORE,
                                         MUSE_BIG_CAPS) != pdPASS) {
         return NULL;
@@ -491,7 +492,7 @@ static void display_pause(bool pause)
 static bool set_rotation(int quarter_turns)
 {
     const note4_rotation_t rot = (note4_rotation_t)(quarter_turns & 3);
-    note4_companion_set_rotation(rot, true);
+    note4_companion_set_rotation(rot, false);
     s_force_full_next = true;
     s_frame_dirty = true;
     if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
@@ -599,7 +600,8 @@ static esp_err_t board_init(void)
     };
     ESP_RETURN_ON_ERROR(gpio_config(&out_pins), TAG, "power gpio");
     hold_pin(NOTE4_PIN_VBAT_LATCH, 1);
-    set_status_led(false);
+    /* Lit briefly while hardware + SSD2683 initialize; turned off once display is up */
+    set_status_led(true);
     /* Keep Speaker PA (GPIO46) strictly LOW until real audio plays -> zero idle hiss */
     gpio_set_level(NOTE4_PIN_AUDIO_PA, 0);
     s_pa_enabled = false;
@@ -608,10 +610,9 @@ static esp_err_t board_init(void)
     set_audio_rail(true);
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    /* Force Light Theme (white background, black ink) for e-paper */
+    /* Set atomic theme default only (board_init runs BEFORE muse_settings_init & muse_state_init!) */
 #if CONFIG_MUSE_UI_THEME
     muse_settings_set_theme_default(MUSE_THEME_LIGHT);
-    (void)muse_settings_set_theme(MUSE_THEME_LIGHT);
 #endif
 
     const gpio_config_t btn_pins = {
@@ -629,9 +630,7 @@ static esp_err_t board_init(void)
 
     init_battery_adc();
     muse_power_t boot_pwr;
-    if (read_power(&boot_pwr) == ESP_OK) {
-        muse_state_set_power(&boot_pwr);
-    }
+    (void)read_power(&boot_pwr);
 
     s_i2c_lock = xSemaphoreCreateRecursiveMutex();
     const i2c_master_bus_config_t bus_cfg = {

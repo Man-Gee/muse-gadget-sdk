@@ -35,6 +35,7 @@
 
 extern "C" {
 #include "muse_audio.h"
+#include "muse_link.h"
 #include "muse_menu.h"
 #include "muse_settings.h"
 #include "muse_state.h"
@@ -454,7 +455,14 @@ bool IsEffectiveAgentTranscriptOn()
 
 bool MusePairedReady()
 {
-    return muse_settings_device_token_len() > 0;
+    const muse_link_state_t st = muse_link_state();
+    if (st == MUSE_LINK_PAIRING || st == MUSE_LINK_CONFIRM) {
+        /* Always yield to LVGL during active BLE setup / button confirm prompt */
+        return false;
+    }
+    return muse_link_token_stored() ||
+           muse_link_vm_linked() ||
+           (muse_settings_device_token_len() > 0);
 }
 
 bool IsMuseImageCurrentlyShown()
@@ -1320,6 +1328,19 @@ extern "C" esp_err_t note4_companion_ensure_storage(void)
     return err;
 }
 
+extern "C" void note4_companion_sync_boot_rotation(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t rot = 0;
+        if (nvs_get_u8(h, "rot", &rot) == ESP_OK) {
+            s_rotation = static_cast<note4_rotation_t>(rot & 3U);
+            (void)muse_settings_set_rotation(static_cast<int>(s_rotation));
+        }
+        nvs_close(h);
+    }
+}
+
 extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
                                           note4_rotation_apply_cb_t rot_cb,
                                           note4_power_off_cb_t power_off_cb)
@@ -1601,6 +1622,18 @@ extern "C" void note4_companion_poll_muse_transcript(void)
     if (!s_comp_canvas) return;
 
     Lock();
+    static int s_last_paired_state = -1;
+    const int cur_paired = MusePairedReady() ? 1 : 0;
+    if (cur_paired != s_last_paired_state) {
+        const bool was_paired = (s_last_paired_state == 1);
+        s_last_paired_state = cur_paired;
+        s_muse_dirty = true;
+        if (was_paired && cur_paired == 0 && s_rot_cb) {
+            /* Entered BLE pairing / confirm prompt: force LVGL full refresh */
+            s_rot_cb(s_rotation);
+        }
+    }
+
     float secs = 0.0f;
     const int cur_mode = static_cast<int>(muse_state_mode(&secs));
     if (cur_mode != s_last_muse_mode) {
@@ -1628,17 +1661,17 @@ extern "C" void note4_companion_poll_muse_transcript(void)
         s_muse_dirty = true;
     }
 
-    /* Pull live captions from muse_state_caption() */
-    char cap_buf[1024];
-    cap_buf[0] = '\0';
+    /* Pull live captions from muse_state_caption() (static buffer keeps stack lean) */
+    static char s_cap_buf[1024];
+    s_cap_buf[0] = '\0';
     uint32_t ver = 0;
-    if (muse_state_caption(cap_buf, sizeof(cap_buf), &ver) && ver != s_last_caption_ver) {
+    if (muse_state_caption(s_cap_buf, sizeof(s_cap_buf), &ver) && ver != s_last_caption_ver) {
         s_last_caption_ver = ver;
-        if (cap_buf[0] != '\0') {
+        if (s_cap_buf[0] != '\0') {
             if (cur_mode == static_cast<int>(MUSE_MODE_LISTENING)) {
-                note4_companion_on_user_transcript(cap_buf, false);
+                note4_companion_on_user_transcript(s_cap_buf, false);
             } else {
-                note4_companion_on_agent_transcript(cap_buf);
+                note4_companion_on_agent_transcript(s_cap_buf);
                 muse_state_caption_shown();
             }
         }
@@ -1648,8 +1681,9 @@ extern "C" void note4_companion_poll_muse_transcript(void)
         s_overlay == OverlayView::kNone &&
         note4_companion_owns_screen() &&
         s_muse_dirty &&
-        (now_ms - s_last_muse_draw_ms) >= CONFIG_NOTE4_MUSE_COALESCE_MS) {
-        RenderAndRefreshLocked(false);
+        (now_ms - s_last_muse_draw_ms) >= 320) {
+        const bool first_boot_draw = (s_last_muse_draw_ms == 0);
+        RenderAndRefreshLocked(first_boot_draw);
     }
     Unlock();
 }

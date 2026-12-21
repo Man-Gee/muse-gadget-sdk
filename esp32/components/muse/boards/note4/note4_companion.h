@@ -47,6 +47,7 @@ typedef struct {
 typedef void (*note4_rotation_apply_cb_t)(note4_rotation_t rot);
 typedef void (*note4_power_off_cb_t)(void);
 
+void note4_companion_sync_boot_rotation(void);
 esp_err_t note4_companion_init(note4_epd_handle_t epd,
                                note4_rotation_apply_cb_t rot_cb,
                                note4_power_off_cb_t power_off_cb);

@@ -114,6 +114,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 #include <stdbool.h>
+extern void note4_companion_sync_boot_rotation(void);
 extern void note4_companion_notify_muse_image(bool active, int duration_ms);
 #endif
 #if CONFIG_MUSE_VIDEO
@@ -5191,6 +5192,7 @@ esp_err_t muse_ui_start(void)
     s_w = muse_board->width;
     s_h = muse_board->height;
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    note4_companion_sync_boot_rotation();
     if ((muse_settings_rotation() & 1) != 0) { int t_wh = s_w; s_w = s_h; s_h = t_wh; }
 #endif
     /* The full layout assumes room for the 466 px board's header and bottom
