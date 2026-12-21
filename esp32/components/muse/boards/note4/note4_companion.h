@@ -71,14 +71,28 @@ bool note4_companion_is_active(void);
  * currently owns the SSD2683 panel instead of raw LVGL flushes. */
 bool note4_companion_owns_screen(void);
 
-/* True when a menu/dialog/info-card is open where single OK click must be handled immediately */
+/* True when a discrete menu/dialog is open where single OK confirms immediately */
 bool note4_companion_wants_immediate_ok(void);
+/* True when a menu/dialog is open where UP/DOWN must step 1 item without hold auto-repeat */
+bool note4_companion_is_menu_open(void);
 bool note4_companion_is_native_menu_active(void);
 
-/* Unified button event handler. Returns true if consumed by NOTE4 UI; false to pass to Muse LVGL. */
+/* Transcript visibility queries (for FACE and TEXT layouts & BLE subtitles) */
+bool note4_companion_should_show_user_transcript(void);
+bool note4_companion_should_show_agent_transcript(void);
+
+/* Agent image state queries & dismissal helper */
+bool note4_companion_is_image_shown(void);
+void note4_companion_dismiss_image(void);
+
+/* Unified button event handler (non-blocking; renders & refreshes on epd_worker_task).
+ * Returns true if consumed by NOTE4 UI; false to pass to Muse LVGL. */
 bool note4_companion_dispatch_event(note4_ui_event_t ev);
 
-/* Periodic 150ms tick from board worker to sync live Muse state/captions onto Transcript View */
+/* Worker service called strictly on epd_worker_task (internal SRAM stack):
+ * flushes deferred NVS/LittleFS writes, polls live Muse state/captions, and
+ * populates `out_canvas` + `out_force_full` when a 1bpp companion frame is due. */
+bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool *out_force_full);
 void note4_companion_poll_muse_transcript(void);
 
 /* Volume adjust helper for Muse mode UP/DOWN taps & holds (`delta_pct` e.g. +5 or -5) */

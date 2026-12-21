@@ -81,7 +81,22 @@
 #endif
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 #include <stdbool.h>
-extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool is_final);
+extern "C" {
+void note4_companion_on_user_transcript(const char *utf8_text, bool is_final);
+void note4_companion_on_agent_transcript(const char *utf8_text);
+bool note4_companion_should_show_user_transcript(void);
+bool note4_companion_should_show_agent_transcript(void);
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+bool muse_subs_band_shown(void);
+#endif
+}
+static inline bool note4_subs_band_active(void) {
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    return muse_subs_band_shown();
+#else
+    return false;
+#endif
+}
 #endif
 
 extern "C" {
@@ -3110,6 +3125,37 @@ static void on_event(cJSON *line)
         if (s_turn.phase != P_IDLE) {   /* one while the note is still recorded counts too */
             strlcpy(s_turn.user_row, id ? id : "", sizeof(s_turn.user_row));
         }
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        if (payload) {
+            const char *utxt = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "display_text"));
+            if (!utxt || !utxt[0]) utxt = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "content"));
+            if (!utxt || !utxt[0]) utxt = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "text"));
+            if (!utxt || !utxt[0]) {
+                cJSON *tr = cJSON_GetObjectItem(payload, "transcript");
+                if (cJSON_IsString(tr)) {
+                    utxt = tr->valuestring;
+                } else {
+                    cJSON *rows = cJSON_GetObjectItem(tr, "messages");
+                    cJSON *r = nullptr;
+                    cJSON_ArrayForEach(r, rows) {
+                        const char *role = cJSON_GetStringValue(cJSON_GetObjectItem(r, "role"));
+                        if (!role || strcmp(role, "user") != 0) continue;
+                        cJSON *blk = nullptr;
+                        cJSON_ArrayForEach(blk, cJSON_GetObjectItem(r, "content")) {
+                            const char *bt = cJSON_GetStringValue(cJSON_GetObjectItem(blk, "text"));
+                            if (bt && bt[0]) utxt = bt;
+                        }
+                    }
+                }
+            }
+            if (utxt && utxt[0]) {
+                note4_companion_on_user_transcript(utxt, true);
+                if (note4_companion_should_show_user_transcript() && !note4_subs_band_active()) {
+                    muse_state_set_caption("You: %s", utxt);
+                }
+            }
+        }
+#endif
         return;
     }
     cJSON *seq = cJSON_GetObjectItem(line, "seq");
@@ -3184,6 +3230,62 @@ static void on_event(cJSON *line)
     }
     pending_retract(event, payload, line);
     if (s_turn.phase == P_IDLE) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        /* Mirror live assistant replies onto NOTE4 screen even when PTT ran over BLE phone app */
+        static char s_note4_ble_reply[1024];
+        static size_t s_note4_ble_len = 0;
+        if (!strcmp(event, "delta.message_start")) {
+            s_note4_ble_len = 0;
+            s_note4_ble_reply[0] = '\0';
+        } else if (!strcmp(event, "delta.text_append") && payload) {
+            const char *piece = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "text"));
+            if (piece && piece[0]) {
+                const size_t plen = strlen(piece);
+                if (s_note4_ble_len + plen >= sizeof(s_note4_ble_reply)) {
+                    const size_t keep = sizeof(s_note4_ble_reply) / 2;
+                    if (s_note4_ble_len > keep) {
+                        memmove(s_note4_ble_reply, s_note4_ble_reply + (s_note4_ble_len - keep), keep);
+                        s_note4_ble_len = keep;
+                    } else {
+                        s_note4_ble_len = 0;
+                    }
+                }
+                const size_t avail = sizeof(s_note4_ble_reply) - 1 - s_note4_ble_len;
+                const size_t copy_n = plen < avail ? plen : avail;
+                memcpy(s_note4_ble_reply + s_note4_ble_len, piece, copy_n);
+                s_note4_ble_len += copy_n;
+                s_note4_ble_reply[s_note4_ble_len] = '\0';
+                note4_companion_on_agent_transcript(s_note4_ble_reply);
+                if (note4_companion_should_show_agent_transcript() && !note4_subs_band_active()) {
+                    const size_t tail_max = 120;
+                    const char *tail = s_note4_ble_len > tail_max
+                        ? (s_note4_ble_reply + s_note4_ble_len - tail_max)
+                        : s_note4_ble_reply;
+                    while (*tail && ((*tail & 0xC0) == 0x80)) tail++;
+                    muse_state_set_caption("%s", tail);
+                }
+            }
+        } else if ((!strcmp(event, "message.assistant") || !strcmp(event, "delta.message_done")) && payload) {
+            if (!cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))) {
+                const char *id = msg_id(payload, line);
+                char *owned = nullptr;
+                const char *ftxt = reply_text(payload, id, &owned);
+                if (ftxt && ftxt[0]) {
+                    strlcpy(s_note4_ble_reply, ftxt, sizeof(s_note4_ble_reply));
+                    s_note4_ble_len = strlen(s_note4_ble_reply);
+                    note4_companion_on_agent_transcript(ftxt);
+                    if (note4_companion_should_show_agent_transcript() && !note4_subs_band_active()) {
+                        const size_t tail_max = 120;
+                        const size_t flen = strlen(ftxt);
+                        const char *tail = flen > tail_max ? (ftxt + flen - tail_max) : ftxt;
+                        while (*tail && ((*tail & 0xC0) == 0x80)) tail++;
+                        muse_state_set_caption("%s", tail);
+                    }
+                }
+                free(owned);
+            }
+        }
+#endif
         pending_event(event, payload, line);
         return;
     }

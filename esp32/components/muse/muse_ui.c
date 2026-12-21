@@ -116,6 +116,8 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include <stdbool.h>
 extern void note4_companion_sync_boot_rotation(void);
 extern void note4_companion_notify_muse_image(bool active, int duration_ms);
+extern bool note4_companion_should_show_user_transcript(void);
+extern bool note4_companion_should_show_agent_transcript(void);
 #endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
@@ -1375,9 +1377,15 @@ static void build_button_icons(lv_obj_t *face)
 {
     if (muse_board->rim_controls) return;   /* dedicated rim hints below */
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    s_mic_icon = make_mic(face, 26);
+    lv_obj_align(s_mic_icon, t->align, t->x, t->y);
+    set_mic_color(0xffffff);
+#else
     s_mic_icon = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
     lv_obj_align(s_mic_icon, t->align, t->x, t->y);
     set_mic_color(COLOR_DIM);
+#endif
     if (muse_board->touch_talk) {
         lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_ext_click_area(s_mic_icon, 12);
@@ -1480,7 +1488,7 @@ static const lv_font_t *caption_font(void)
 
 /* The small screen's caption band: two lines of unscii-8, as replies are paged
  * there, 2 px apart with 2 px above and below. */
-static int caption_band_h(void)
+__attribute__((unused)) static int caption_band_h(void)
 {
     return 2 * lv_font_get_line_height(&lv_font_unscii_8) + 2 + 2 * 2;
 }
@@ -1504,7 +1512,7 @@ static int caption_band_h(void)
 /* A caption's font off a small screen's band: caption_font(), or with
  * CONFIG_MUSE_LATIN_FONT, Unifont's 8x16 for the whole of a caption with
  * accented letters and no CJK. */
-static const lv_font_t *caption_font_for(const char *text)
+__attribute__((unused)) static const lv_font_t *caption_font_for(const char *text)
 {
 #if CONFIG_MUSE_LATIN_FONT
 #if CONFIG_MUSE_CJK_FONT
@@ -1531,7 +1539,7 @@ static int s_cjk_lines;         /* lines of CJK the small screen's caption band 
 /* The small screen's band: two lines of unscii-8, or s_cjk_lines of the 16 px
  * caption font with room between them for CJK, or for accented letters one
  * line of Unifont's 8x16 in the same band as unscii-8's two. */
-static void set_caption_font(const char *caption)
+__attribute__((unused)) static void set_caption_font(const char *caption)
 {
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     if (s_full_reply) {
@@ -2312,7 +2320,7 @@ static int long_glyph_px(uint32_t letter, uint32_t next)
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT
 /* The long layout's font for a caption: Montserrat, or as caption_font_for()
  * picks for one with CJK or accented letters, which are paged by characters. */
-static const lv_font_t *long_caption_font(const char *text)
+__attribute__((unused)) static const lv_font_t *long_caption_font(const char *text)
 {
 #if CONFIG_MUSE_CJK_FONT
     if (muse_text_has_cjk(text)) {
@@ -2468,7 +2476,15 @@ static void show_volume_hint(int volume)
      * the previous drag's fade. Children inherit the panel's opacity. */
     lv_anim_delete(s_volume_hint, volume_hint_opacity);
     lv_obj_set_style_opa(s_volume_hint, LV_OPA_COVER, 0);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (volume <= 0) {
+        lv_label_set_text(s_volume_percent, "MUTE");
+    } else {
+        lv_label_set_text_fmt(s_volume_percent, "%d%%", volume);
+    }
+#else
     lv_label_set_text_fmt(s_volume_percent, "%d%%", volume);
+#endif
     lv_bar_set_value(s_volume_bar, volume, LV_ANIM_OFF);
     lv_obj_remove_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
 }
@@ -2520,8 +2536,13 @@ static void volume_hint_sync(void)
     lv_anim_set_var(&fade, s_volume_hint);
     lv_anim_set_exec_cb(&fade, volume_hint_opacity);
     lv_anim_set_values(&fade, LV_OPA_COVER, LV_OPA_TRANSP);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    lv_anim_set_delay(&fade, 1600);
+    lv_anim_set_duration(&fade, 1);   /* crisp instant hide on e-paper, no gray fade frames */
+#else
     lv_anim_set_delay(&fade, VOLUME_HINT_HOLD_MS);
     lv_anim_set_duration(&fade, VOLUME_HINT_FADE_MS);
+#endif
     lv_anim_set_completed_cb(&fade, volume_hint_faded);
     lv_anim_start(&fade);
 }
@@ -2702,6 +2723,9 @@ static void build_screen(void)
 #if CONFIG_MUSE_BOARD_SPOTPEAR_ESP32_AI_128
     /* The 128 px avatar ends at y=159; Japanese captions start at y=164. */
     s_big_y = -25;
+#elif CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    /* Keep Muse clear of the larger top header (y=0..50) and bottom transcript banner */
+    s_big_y = -10;
 #endif
 
     /* The avatar face's picture: under everything on the face,
@@ -2738,6 +2762,27 @@ static void build_screen(void)
     lv_obj_set_size(status, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(status, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(status, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    lv_obj_set_style_pad_column(status, 8, 0);
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 4);
+    s_mute_icon = muse_board->audio_init ? make_label(status, &lv_font_montserrat_20, 0xffffff) : NULL;
+    s_wifi_icon = make_label(status, &lv_font_montserrat_20, 0xffffff);
+    s_ble_icon  = make_label(status, &lv_font_montserrat_20, 0xffffff);
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    s_listen_icon = make_mic(status, 16);
+    lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
+#endif
+    s_power_lbl = make_label(status, &lv_font_montserrat_16, 0xffffff);
+    lv_obj_set_flag(status, LV_OBJ_FLAG_HIDDEN, false);
+
+    s_state_lbl = make_label(face, &lv_font_montserrat_20, 0xffffff);
+    lv_obj_set_style_text_letter_space(s_state_lbl, 0, 0);
+    lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 28);
+    lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, false);
+
+    s_name_lbl = make_label(face, &lv_font_montserrat_14, 0xffffff);
+    lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, 52);
+#else
     lv_obj_set_style_pad_column(status, s_small ? 4 : 8, 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 40 : s_small ? 1 : 20 + s_dy);
     s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, &lv_font_montserrat_14, COLOR_DIM) : NULL;
@@ -2768,6 +2813,7 @@ static void build_screen(void)
      * letters, the caption font's 16 px (update_status). */
     int state_h = lv_font_get_line_height(muse_lang_label_font(muse_lang_status("READY"), &lv_font_unscii_8));
     lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 88 : s_small ? 24 + state_h : 60 + s_dy);
+#endif
     if (muse_board->rim_controls) {
         /* Safe chord below the round panel's top, not the full 466 px width, and clear of the rim icons on the rows
          * each line's text takes (the state's Montserrat 20 runs below its box). */
@@ -2806,6 +2852,31 @@ static void build_screen(void)
     }
 #endif
     if (s_small) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        static lv_font_t s_note4_cap_font;
+        if (!s_note4_cap_font.get_glyph_dsc) {
+            s_note4_cap_font = lv_font_montserrat_16;
+#if CONFIG_MUSE_CJK_FONT
+            s_note4_cap_font.fallback = &CJK_FONT;
+#endif
+        }
+        const int note4_lines = (s_h > s_w) ? 3 : 2;
+        const int note4_lh = lv_font_get_line_height(&s_note4_cap_font);
+        lv_obj_set_style_text_font(s_caption_lbl, &s_note4_cap_font, 0);
+        lv_obj_set_size(s_caption_lbl, s_w - 16, note4_lines * (note4_lh + 2) + 8);
+        lv_obj_set_style_pad_hor(s_caption_lbl, 6, 0);
+        lv_obj_set_style_pad_ver(s_caption_lbl, 4, 0);
+        lv_obj_set_style_text_line_space(s_caption_lbl, 2, 0);
+        lv_obj_set_style_bg_color(s_caption_lbl, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(s_caption_lbl, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(s_caption_lbl, lv_color_black(), 0);
+        lv_obj_set_style_border_width(s_caption_lbl, 1, 0);
+        lv_obj_set_style_radius(s_caption_lbl, 6, 0);
+        lv_obj_set_style_text_color(s_caption_lbl, lv_color_black(), 0);
+        lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, -4);
+        lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+#else
         /* Two lines over the bottom of the face, on a dark band so they stay
          * legible. A tall screen has room to keep them above the mic icon. */
         lv_obj_set_size(s_caption_lbl, SMALL_BAND_W, caption_band_h());
@@ -2816,6 +2887,7 @@ static void build_screen(void)
         lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
         /* Touch screens need the caption above the navigation dots too. */
         lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
+#endif
 #if CONFIG_MUSE_CJK_FONT
         /* CJK doesn't fit unscii-8's cell, so a reply with CJK in it fills the
          * band in the 16 px caption font instead: one line at a time, or two
@@ -2933,6 +3005,7 @@ static void on_cover_event(lv_event_t *e)
 static void image_hide_locked(void)
 {
     atomic_store(&s_image_hide_ms, 0);
+    bool was_up = false;
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
     if (s_image_buf) {
         lv_obj_add_flag(s_image, LV_OBJ_FLAG_HIDDEN);
@@ -2941,8 +3014,17 @@ static void image_hide_locked(void)
         s_image_buf = NULL;
         s_image_dsc.data = NULL;
         s_image_dirty = false;
+        was_up = true;
     }
     xSemaphoreGive(s_image_mutex);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (was_up) {
+        lv_obj_invalidate(lv_screen_active());
+        note4_companion_notify_muse_image(false, 0);
+    }
+#else
+    (void)was_up;
+#endif
 }
 
 /* Each frame: takes the image down when its time on screen is up
@@ -3453,6 +3535,50 @@ static void update_control_hints(muse_mode_t mode)
  * not on the v1.0 home (build_screen). */
 static void build_volume_hint(void)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (!muse_board->audio_init) {
+        return;
+    }
+    const int bar_height = 112;
+    const int pad = 8;
+    const lv_font_t *font = &lv_font_montserrat_16;
+    s_volume_hint = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_volume_hint);
+    lv_obj_set_size(s_volume_hint, 68,
+                    bar_height + lv_font_get_line_height(font) + pad * 3);
+    lv_obj_set_style_bg_color(s_volume_hint, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(s_volume_hint, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_volume_hint, lv_color_black(), 0);
+    lv_obj_set_style_border_width(s_volume_hint, 2, 0);
+    lv_obj_set_style_pad_all(s_volume_hint, pad, 0);
+    lv_obj_set_style_radius(s_volume_hint, 10, 0);
+    lv_obj_align(s_volume_hint, LV_ALIGN_RIGHT_MID, -8, 0);
+    lv_obj_remove_flag(s_volume_hint, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    s_volume_percent = lv_label_create(s_volume_hint);
+    lv_obj_set_style_text_font(s_volume_percent, font, 0);
+    lv_obj_set_style_text_color(s_volume_percent, lv_color_black(), 0);
+    lv_obj_set_style_text_align(s_volume_percent, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_volume_percent, "");
+    lv_obj_align(s_volume_percent, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_remove_flag(s_volume_percent, LV_OBJ_FLAG_CLICKABLE);
+
+    s_volume_bar = lv_bar_create(s_volume_hint);
+    lv_obj_set_size(s_volume_bar, 20, bar_height);
+    lv_obj_align(s_volume_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_bar_set_orientation(s_volume_bar, LV_BAR_ORIENTATION_VERTICAL);
+    lv_bar_set_range(s_volume_bar, 0, 100);
+    lv_obj_set_style_bg_color(s_volume_bar, lv_color_white(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_volume_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_volume_bar, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_volume_bar, 2, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_volume_bar, lv_color_black(), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_volume_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_volume_bar, 5, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_volume_bar, 3, LV_PART_INDICATOR);
+    lv_obj_remove_flag(s_volume_bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
+#else
     if (!muse_board->touch || !muse_board->audio_init || s_home) {
         return;
     }
@@ -3485,6 +3611,7 @@ static void build_volume_hint(void)
     lv_obj_set_style_radius(s_volume_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
     lv_obj_remove_flag(s_volume_bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
+#endif
 }
 
 #if CONFIG_MUSE_WIFI_PORTAL
@@ -3951,7 +4078,11 @@ static void update_chrome(float now)
     const char *ble = b.state != MUSE_BLE_OFF ? LV_SYMBOL_BLUETOOTH : "";
     if (strcmp(ble, lv_label_get_text(s_ble_icon)) != 0) {
         lv_label_set_text(s_ble_icon, ble);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        muse_theme_set_style_text_color(s_ble_icon, lv_color_hex(0xffffff), 0);
+#else
         muse_theme_set_style_text_color(s_ble_icon, lv_color_hex(b.state == MUSE_BLE_CONNECTED ? COLOR_ACCENT : COLOR_DIM), 0);
+#endif
     }
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -3977,7 +4108,11 @@ static void update_chrome(float now)
      * read layout unhides it on the way out. A narrow screen gets the hex tail
      * on its own, which is the part that differs between two of them, rather
      * than a head that ends in dots before it gets there. */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    const lv_font_t *name_font = &lv_font_montserrat_14;
+#else
     const lv_font_t *name_font = s_small ? &lv_font_unscii_8 : &lv_font_unscii_16;
+#endif
     int name_cw = lv_font_get_glyph_width(name_font, 'M', ' ');
     const char *shown = paired ? "" : b.name;
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
@@ -4284,7 +4419,11 @@ static void update_power(float now)
         snprintf(buf, sizeof(buf), muse_lang_status("Battery %d%%"), p.battery_pct);
     }
     if (strcmp(buf, lv_label_get_text(s_power_lbl)) != 0) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        lv_obj_set_style_text_font(s_power_lbl, &lv_font_montserrat_16, 0);
+#else
         lv_obj_set_style_text_font(s_power_lbl, muse_lang_label_font(buf, &lv_font_unscii_8), 0);
+#endif
         lv_label_set_text(s_power_lbl, buf);
     }
 }
@@ -4298,7 +4437,7 @@ __attribute__((weak)) uint32_t muse_pixel_working_accent(void)
 #if CONFIG_MUSE_SMALL_FULL_REPLY
 /* While Muse thinks or answers, the caption takes the screen and Muse steps
  * aside; otherwise it's the usual two-line band over the bottom of the face. */
-static void set_full_reply(bool on)
+__attribute__((unused)) static void set_full_reply(bool on)
 {
     if (on == s_full_reply) {
         return;
@@ -4374,7 +4513,11 @@ static void update_status(muse_mode_t mode, float now)
     if (name != s_shown_name || (server_text && s_presence_version != s_shown_presence_version)) {
         const char *shown = server_text ? name : muse_lang_status(name);   /* the server's is translated already */
         /* The state in the UI font (Montserrat 20), the compact layout in its 8 px cell. */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        const lv_font_t *font = muse_lang_label_font(shown, &lv_font_montserrat_20);
+#else
         const lv_font_t *font = muse_lang_label_font(shown, s_small ? &lv_font_unscii_8 : &lv_font_montserrat_20);
+#endif
         lv_obj_set_style_text_font(s_state_lbl, font, 0);
         static bool s_label_cut;   /* sized for a server label: one line, cut with dots */
         if ((server_text || s_label_cut) && !muse_board->rim_controls) {
@@ -4397,6 +4540,7 @@ static void update_status(muse_mode_t mode, float now)
             lv_obj_set_style_text_align(s_state_lbl, LV_TEXT_ALIGN_CENTER, 0);
             s_label_cut = server_text;
         }
+#if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
         if (s_small) {
             /* The compact cell's 1 px letter gap, unless it would make the
              * label wider than the screen ("Can't reach Muse" on 135 px). */
@@ -4404,18 +4548,27 @@ static void update_status(muse_mode_t mode, float now)
             lv_text_get_size(&sz, shown, font, 1, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
             lv_obj_set_style_text_letter_space(s_state_lbl, sz.x <= s_w ? 1 : 0, 0);
         }
+#endif
         lv_label_set_text(s_state_lbl, shown);
         s_shown_name = name;
         s_shown_presence_version = s_presence_version;
     }
     if ((int)mode != s_shown_state || accent != s_shown_status_accent) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        muse_theme_set_style_text_color(s_state_lbl, lv_color_hex(0xffffff), 0);
+#else
         muse_theme_set_style_text_color(s_state_lbl, lv_color_hex(accent), 0);
+#endif
         if (s_ring) {
             muse_theme_set_style_arc_color(s_ring, lv_color_hex(accent), LV_PART_INDICATOR);
         } else if (s_bar) {
             muse_theme_set_style_bg_color(s_bar, lv_color_hex(accent), 0);
         }
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        set_mic_color(0xffffff);   /* crisp solid black ink on white e-paper */
+#else
         set_mic_color(mode == MUSE_MODE_LISTENING ? accent : COLOR_DIM);   /* legacy face icon */
+#endif
         s_shown_state = (int)mode;
         s_shown_status_accent = accent;
         s_shown_lit = -1;
@@ -4560,6 +4713,9 @@ static void update_status(muse_mode_t mode, float now)
     }
     if (fresh) {
         lv_obj_t *lbl = answer >= 0 ? s_reply_lbl : s_caption_lbl;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+#else
         muse_theme_set_style_text_color(lbl, lv_color_hex(activity ? accent : COLOR_CAPTION), 0);
         if (answer >= 0) lv_obj_set_style_text_font(lbl, s_answers[answer].font, 0);
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT
@@ -4571,6 +4727,7 @@ static void update_status(muse_mode_t mode, float now)
         if (lbl == s_caption_lbl ? !s_small : !s_answers[answer].own_font) {
             lv_obj_set_style_text_font(lbl, caption_font_for(shown), 0);
         }
+#endif
 #endif
         if (lbl == s_caption_lbl && shown == caption) {
             muse_text_sentence_case(caption);   /* captions in sentence case; a reply's own text stays as written */
@@ -4591,7 +4748,7 @@ static void update_status(muse_mode_t mode, float now)
             lv_obj_set_style_transform_pivot_y(lbl, height / 2, 0);
             lv_obj_align(lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
         }
-#if CONFIG_MUSE_SMALL_FULL_REPLY
+#if CONFIG_MUSE_SMALL_FULL_REPLY && !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
         if (s_full_reply) {
             set_full_font();
         }
@@ -4601,15 +4758,27 @@ static void update_status(muse_mode_t mode, float now)
             move_muse(s_canvas_px, s_muse_up ? LONG_MUSE_TOP + s_canvas_px / 2 - s_h / 2 : s_big_y);
         }
         /* The home shows captions in its state line (muse_home.c). */
-        lv_obj_set_flag(lbl, LV_OBJ_FLAG_HIDDEN, !shown[0] || (s_home && lbl == s_caption_lbl));
+        bool hide_cap = !shown[0] || (s_home && lbl == s_caption_lbl);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        if (!hide_cap) {
+            const bool is_user_line = strncmp(shown, "You:", 4) == 0 || strncmp(shown, "you:", 4) == 0;
+            if (is_user_line && !note4_companion_should_show_user_transcript()) {
+                hide_cap = true;
+            } else if (!is_user_line && (mode == MUSE_MODE_SPEAKING || mode == MUSE_MODE_IDLE) &&
+                       !activity && !note4_companion_should_show_agent_transcript()) {
+                hide_cap = true;
+            }
+        }
+#endif
+        lv_obj_set_flag(lbl, LV_OBJ_FLAG_HIDDEN, hide_cap);
         if (s_reply_lbl) {
             lv_obj_add_flag(answer >= 0 ? s_caption_lbl : s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
         }
 #if CONFIG_MUSE_SMALL_FULL_REPLY
-        s_caption_shown = shown[0] != '\0';
+        s_caption_shown = !hide_cap;
 #endif
     }
-#if CONFIG_MUSE_SMALL_FULL_REPLY
+#if CONFIG_MUSE_SMALL_FULL_REPLY && !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     if (s_small && !s_long) {
         apply_text_size();
         set_full_reply(s_caption_shown && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING));
@@ -5415,7 +5584,7 @@ int muse_ui_image_bits(void)
 /* Floyd-Steinberg to four grays, in place: each pixel becomes black, 85, 170
  * or white, so a panel that rounds every pixel to its nearest gray (the
  * Sticky's) shows shading instead of bands. err holds 2 * (w + 2) values. */
-static void dither_gray4_565(uint16_t *px, int w, int h, int16_t *err)
+__attribute__((unused)) static void dither_gray4_565(uint16_t *px, int w, int h, int16_t *err)
 {
     static const uint16_t grays[4] = { 0x0000, 0x52AA, 0xAD55, 0xFFFF };
     int16_t *cur = err, *next = err + w + 2;
@@ -5441,6 +5610,34 @@ static void dither_gray4_565(uint16_t *px, int w, int h, int16_t *err)
     }
 }
 
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+/* True 1-bit Floyd-Steinberg error diffusion directly to black (0x0000) and
+ * white (0xFFFF) so monochrome SSD2683 avoids double-dithering artifacts. */
+static void dither_mono1_565(uint16_t *px, int w, int h, int16_t *err)
+{
+    int16_t *cur = err, *next = err + w + 2;
+    memset(err, 0, 2 * (size_t)(w + 2) * sizeof(*err));
+    for (int y = 0; y < h; y++) {
+        memset(next, 0, (size_t)(w + 2) * sizeof(*next));
+        for (int x = 0; x < w; x++) {
+            uint16_t p = px[(size_t)y * w + x];
+            int r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+            int v = ((77 * (r * 255 / 31) + 150 * (g * 255 / 63) + 29 * (b * 255 / 31)) >> 8) + cur[x + 1];
+            int out_v = v >= 128 ? 255 : 0;
+            int e = v - out_v;
+            cur[x + 2]  += (int16_t)(e * 7 / 16);
+            next[x]     += (int16_t)(e * 3 / 16);
+            next[x + 1] += (int16_t)(e * 5 / 16);
+            next[x + 2] += (int16_t)(e / 16);
+            px[(size_t)y * w + x] = out_v ? 0xFFFF : 0x0000;
+        }
+        int16_t *t = cur;
+        cur = next;
+        next = t;
+    }
+}
+#endif
+
 void muse_ui_image_done(void)
 {
     if (!s_ready) {
@@ -5456,7 +5653,11 @@ void muse_ui_image_done(void)
     }
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
     if (s_image_buf) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        dither_mono1_565(s_image_buf, s_w, s_h, err);
+#else
         dither_gray4_565(s_image_buf, s_w, s_h, err);
+#endif
         s_image_area = (lv_area_t){ 0, 0, s_w - 1, s_h - 1 };
         s_image_dirty = true;
     }

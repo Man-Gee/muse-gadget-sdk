@@ -73,7 +73,11 @@ static const char *TAG = "link.image";
 
 // Task stacks: for a file from the VM, and for a URL, whose TLS handshake
 // runs on it.
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#define FETCH_STACK_BYTES   8192
+#else
 #define FETCH_STACK_BYTES   6144
+#endif
 #define FETCH_TLS_STACK     8192
 // Free byte-addressable RAM a URL's download needs before it may start, beyond
 // its stack: the decoder pool, HTTP client and socket buffers, and mbedTLS's

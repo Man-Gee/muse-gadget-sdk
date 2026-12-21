@@ -2272,7 +2272,11 @@ static char *build_register_json(void) {
                  "picture until display.show_animation.",
                  disp_w, disp_h, disp_w * 2, disp_w, disp_h);
 #else
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        bool mono = true;
+#else
         bool mono = bits == 1;
+#endif
         bool epaper = bits == 1 || bits == 2 || bits == 4;
         restore = epaper ? "Clear the image and bring back the status screen "
                            "and the agent's name."
@@ -2291,7 +2295,12 @@ static char *build_register_json(void) {
                  "device if needed and centred across, or raw RGB565 (high "
                  "byte first, %d bytes per row).%s Replies when the image "
                  "is drawn. Hides the "
-#if CONFIG_HOMEHUB_LED_BACKEND_MUSE
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+                 "avatar until display.show_animation or the Front OK button. "
+                 "For displaying text, notes, lists, or written answers "
+                 "(English or Chinese), call display.show_text instead of "
+                 "drawing an image.",
+#elif CONFIG_HOMEHUB_LED_BACKEND_MUSE
                  "avatar until display.show_animation, a tap or the talk button. "
                  "Some Muse screens are round and cut off the corners, so keep "
                  "the subject in the middle. A JPEG as large as the screen "

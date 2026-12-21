@@ -283,6 +283,24 @@ uint32_t note4_utf8_next(const char *s, size_t rem, size_t *out_consumed)
     return (uint32_t)'?';
 }
 
+static inline bool is_mid_dot_codepoint(uint32_t cp)
+{
+    return cp == 0x00B7U || cp == 0x2022U || cp == 0x2027U || cp == 0x2219U;
+}
+
+static inline uint32_t fallback_ascii_codepoint(uint32_t cp)
+{
+    switch (cp) {
+        case 0x00A0U: case 0x2009U: case 0x200AU: case 0x202FU: return ' ';
+        case 0x2018U: case 0x2019U: case 0x201AU: case 0x2032U: return '\'';
+        case 0x201CU: case 0x201DU: case 0x201EU: case 0x2033U: return '"';
+        case 0x2010U: case 0x2011U: case 0x2012U: case 0x2013U:
+        case 0x2014U: case 0x2015U: case 0x2212U:               return '-';
+        case 0x2026U:                                           return '.';
+        default:                                                return '?';
+    }
+}
+
 static inline int glyph_index_for_ascii(uint32_t cp)
 {
     if (cp >= 0x20U && cp <= 0x7EU) {
@@ -318,6 +336,9 @@ int note4_font_codepoint_width(uint32_t cp, int scale)
     if (cp <= 0x7EU) {
         return (int)raw_glyph_width(glyph_index_for_ascii(cp)) * scale;
     }
+    if (is_mid_dot_codepoint(cp)) {
+        return 6 * scale;
+    }
 
 #ifdef NOTE4_CJK_LV_FONT
     lv_font_glyph_dsc_t gdsc;
@@ -336,7 +357,8 @@ int note4_font_codepoint_width(uint32_t cp, int scale)
         return 16 * scale;
     }
 #endif
-    return (int)raw_glyph_width(glyph_index_for_ascii('?')) * scale;
+    const uint32_t fb = fallback_ascii_codepoint(cp);
+    return (int)raw_glyph_width(glyph_index_for_ascii(fb)) * scale;
 }
 
 int note4_font_char_width(char ch, int scale)
@@ -408,6 +430,14 @@ int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
     if (cp <= 0x7EU) {
         return draw_ascii_glyph(c, x, y, cp, scale, inverted);
     }
+    if (is_mid_dot_codepoint(cp)) {
+        if (inverted) {
+            note4_canvas_fill_rect(c, x, y, 6 * scale, 16 * scale, true);
+        }
+        note4_canvas_fill_rect(c, x + 2 * scale, y + 7 * scale,
+                               2 * scale, 2 * scale, !inverted);
+        return 6 * scale;
+    }
 
 #ifdef NOTE4_CJK_LV_FONT
     const lv_font_t *font = NOTE4_CJK_LV_FONT;
@@ -462,7 +492,7 @@ int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
     }
 #endif
 
-    return draw_ascii_glyph(c, x, y, (uint32_t)'?', scale, inverted);
+    return draw_ascii_glyph(c, x, y, fallback_ascii_codepoint(cp), scale, inverted);
 }
 
 void note4_canvas_draw_char(note4_canvas_t *c, int x, int y, char ch,

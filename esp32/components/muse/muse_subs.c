@@ -44,6 +44,11 @@ LV_FONT_DECLARE(muse_font_cjk_16)
 #define CJK_FONT muse_font_cjk_16
 #endif
 
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+extern void note4_companion_on_agent_transcript(const char *utf8_text);
+extern bool note4_companion_should_show_agent_transcript(void);
+#endif
+
 static const char *TAG = "muse_subs";
 /* Mode and band transitions, on a tag the Nordic UART mirror carries (mg*):
  * a Mac client sees when the band shows and goes.
@@ -224,6 +229,10 @@ static void geometry(const muse_board_t *b)
     int w = b->width, h = b->height;
     int s = w < h ? w : h;
     int ring = muse_mic_ring_width(w, h);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 && CONFIG_LV_FONT_MONTSERRAT_16
+    (void)s;
+    s_font = &lv_font_montserrat_16;
+#else
 #if CONFIG_LV_FONT_MONTSERRAT_28
     s_font = s >= 360 ? &lv_font_montserrat_28 : NULL;
 #endif
@@ -231,6 +240,7 @@ static void geometry(const muse_board_t *b)
     if (!s_font && s >= 240) {
         s_font = &lv_font_montserrat_20;
     }
+#endif
 #endif
     if (!s_font) {
         s_font = LV_FONT_DEFAULT;
@@ -268,6 +278,11 @@ static void place_tall(bool clock)
     const muse_board_t *b = muse_board ? muse_board : muse_board_get();
     muse_subs_place_tall(b->width, b->height, b->round, b->corner_px, muse_mic_ring_width(b->width, b->height),
                          s_line_h, tall_top(b, clock), &s_tall);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (s_tall.lines > 3) {
+        s_tall.lines = 3;   /* keep bottom transcript card clear of Muse's face */
+    }
+#endif
     s_tall_placed = true;
     s_tall_clock = clock;
 }
@@ -400,6 +415,9 @@ static bool setup_geometry(void)
     int avg = measure(NULL, "abcdefghijklmnopqrstuvwxyz ", 27) / 27;
     s_caps = (mg_subs_caps_t){
         .flags = (1u << 3)   /* ms timing */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+                 | (1u << 1) /* wants_audio_too: stream BLE subtitles even when speaker is unmuted */
+#endif
 #if CONFIG_MUSE_VIDEO
                  | (1u << 2) /* frame timing */
 #endif
@@ -424,6 +442,17 @@ static void build_tall(void)
     lv_obj_remove_style_all(s_obj);
     lv_obj_set_pos(s_obj, s_bx, s_by);
     lv_obj_set_size(s_obj, s_bw, s_bh);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    lv_obj_set_style_bg_color(s_obj, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(s_obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_obj, lv_color_black(), 0);
+    lv_obj_set_style_border_width(s_obj, 1, 0);
+    lv_obj_set_style_radius(s_obj, 6, 0);
+    lv_obj_remove_flag(s_obj, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    s_tall_lbl = lv_label_create(s_obj);
+    lv_obj_set_style_text_font(s_tall_lbl, s_font, 0);
+    lv_obj_set_style_text_color(s_tall_lbl, lv_color_black(), 0);
+#else
     lv_obj_set_style_bg_color(s_obj, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_obj, (lv_opa_t)MUSE_SUBS_SCRIM_GUI, 0);   /* GUI screens: 1/8 */
     lv_obj_set_style_radius(s_obj, RADIUS, 0);
@@ -431,6 +460,7 @@ static void build_tall(void)
     s_tall_lbl = lv_label_create(s_obj);
     lv_obj_set_style_text_font(s_tall_lbl, s_font, 0);
     lv_obj_set_style_text_color(s_tall_lbl, lv_color_white(), 0);   /* pure white */
+#endif
     lv_obj_set_style_text_align(s_tall_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(s_tall_lbl, 0, 0);
     /* The lines come wrapped (muse_subs_layout_joined, the band's width less
@@ -739,6 +769,11 @@ static void tall_tick(int f)
     lv_obj_set_pos(s_obj, r.x, r.y);
     lv_obj_set_size(s_obj, r.w, r.h);
     lv_label_set_text(s_tall_lbl, txt);   /* (copied) */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (txt[0] != '\0') {
+        note4_companion_on_agent_transcript(txt);
+    }
+#endif
     free(txt);
     /* Newest at the bottom: fewer lines than the band holds (a rewrite) sit low. */
     lv_obj_set_pos(s_tall_lbl, 0, PAD_Y + (s_tall_n - (n > 0 ? n : 0)) * s_line_h);
@@ -754,6 +789,11 @@ void muse_subs_tick(void)
     }
     int f = s_front;
     bool show = muse_subs_band_shows(f, s_video, muse_passcode_locked()) && !s_card;   /* never over a card */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (show && !note4_companion_should_show_agent_transcript()) {
+        show = false;
+    }
+#endif
     if (show) {
         tall_tick(f);
     } else {

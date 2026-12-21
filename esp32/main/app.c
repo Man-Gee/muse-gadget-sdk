@@ -5100,9 +5100,12 @@ static cJSON *on_ws_command(
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     if (strcmp(command, "display.show_text") == 0) {
         const char *text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "text"));
+        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "content"));
+        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "message"));
+        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "body"));
         const char *title_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "title"));
         const bool save_m = cJSON_IsTrue(cJSON_GetObjectItem(params, "save_memo"));
-        if (!text_v) {
+        if (!text_v || !text_v[0]) {
             return command_error("invalid_args", "missing required parameter: text");
         }
         note4_agent_show_text(title_v, text_v, save_m);
