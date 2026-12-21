@@ -262,6 +262,9 @@ if [ "$cmd" = build ]; then
     clean() { for _ in 1 2 3; do rm -rf managed_components dependencies.lock 2>/dev/null && return; sleep 1; done; }
     clean
     mkdir -p $B
+    if [ -f "$B/sdkconfig" ] && [ "devices/sdkconfig.muse-$profile" -nt "$B/sdkconfig" ]; then
+        rm -f "$B/sdkconfig" "$B/sdkconfig.old"
+    fi
     [ -n "$token_file" ] && { defaults="$defaults;$token_file"; echo ">> SDK token from $token_file"; }
     # A build directory keeps the token it was configured with: drop one that
     # isn't the file's (with the "# default:" mark ESP-IDF writes above a

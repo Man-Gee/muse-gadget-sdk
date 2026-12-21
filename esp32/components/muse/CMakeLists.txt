@@ -329,7 +329,7 @@ if(CONFIG_MUSE_ENABLED)
     elseif(CONFIG_MUSE_BOARD_OPENGND_SKU01)
         list(APPEND srcs "boards/board_opengnd_sku01.c")
     elseif(CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
-        list(APPEND srcs
+        set(note4_srcs
             "boards/board_zectrix_note4.c"
             "boards/note4/note4_epd_ssd2683.c"
             "boards/note4/note4_canvas_rot.c"
@@ -340,6 +340,9 @@ if(CONFIG_MUSE_ENABLED)
             "boards/note4/note4_http_server.cpp"
             "boards/note4/note4_companion.cpp"
         )
+        list(APPEND srcs ${note4_srcs})
+        set_source_files_properties(${note4_srcs} PROPERTIES
+            COMPILE_OPTIONS "-Os;-Wno-error=maybe-uninitialized")
     endif()
     if(CONFIG_MUSE_VIDEO OR CONFIG_MUSE_AVATAR_ANIMATIONS)
         list(APPEND srcs "muse_vdec.c")
@@ -517,6 +520,10 @@ elseif(CONFIG_MUSE_ENABLED)
         if(espressif__esp_lvgl_adapter IN_LIST _muse_components)
             idf_component_get_property(_muse_adapter_lib espressif__esp_lvgl_adapter COMPONENT_LIB)
             target_compile_options(${_muse_adapter_lib} PRIVATE -Wno-error=cpp)
+        endif()
+        if(CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
+            # Keep 1.2 MB CJK Unifont + EPUB reader well inside the 4 MB OTA slot
+            target_compile_options(${lvgl_lib} PRIVATE -Os -Wno-error=maybe-uninitialized)
         endif()
     endif()
 endif()
