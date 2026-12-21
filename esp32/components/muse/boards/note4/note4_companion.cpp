@@ -1110,12 +1110,17 @@ void RenderMuseTranscriptView(note4_canvas_t *c)
 
         if (has_ip) {
             char portal[64];
-            std::snprintf(portal, sizeof(portal), "Book Portal: http://%s/", ip);
+            if (CONFIG_NOTE4_UPLOAD_SERVER_PORT == 80) {
+                std::snprintf(portal, sizeof(portal), "Book Portal: http://%s/", ip);
+            } else {
+                std::snprintf(portal, sizeof(portal), "Portal: http://%s:%d/",
+                              ip, CONFIG_NOTE4_UPLOAD_SERVER_PORT);
+            }
             note4_canvas_draw_text_clipped(c, 10, y, portal, cw - 20, 1, false);
             y += 22;
         } else if (s_pomo_running) {
             char pline[48];
-            const uint32_t rem = PomodoroRemainingSec();
+            const uint32_t rem = static_cast<uint32_t>(std::max(0, s_pomo_seconds_left));
             std::snprintf(pline, sizeof(pline), "Pomodoro Focus: %02u:%02u remaining",
                           static_cast<unsigned>(rem / 60U),
                           static_cast<unsigned>(rem % 60U));
