@@ -328,6 +328,18 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "boards/board_waveshare_s3_lcd_35.c")
     elseif(CONFIG_MUSE_BOARD_OPENGND_SKU01)
         list(APPEND srcs "boards/board_opengnd_sku01.c")
+    elseif(CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
+        list(APPEND srcs
+            "boards/board_zectrix_note4.c"
+            "boards/note4/note4_epd_ssd2683.c"
+            "boards/note4/note4_canvas_rot.c"
+            "boards/note4/note4_rtc_pcf8563.c"
+            "boards/note4/note4_nfc_nt3h.c"
+            "boards/note4/note4_text_layout.cpp"
+            "boards/note4/note4_epub.cpp"
+            "boards/note4/note4_http_server.cpp"
+            "boards/note4/note4_companion.cpp"
+        )
     endif()
     if(CONFIG_MUSE_VIDEO OR CONFIG_MUSE_AVATAR_ANIMATIONS)
         list(APPEND srcs "muse_vdec.c")
@@ -431,7 +443,7 @@ idf_component_register(
     LDFRAGMENTS "linker.lf"   # CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM
     WHOLE_ARCHIVE   # muse_lv_mem.c provides symbols only LVGL references
     REQUIRES esp_driver_gpio esp_driver_i2c
-    PRIV_REQUIRES ${muse_priv_requires}
+    PRIV_REQUIRES  esp_http_server nvs_flash esp_netif esp_wifi esp_event esp_rom ${muse_priv_requires}
 )
 
 if(CONFIG_MUSE_BOARD_WXM_WG1200)

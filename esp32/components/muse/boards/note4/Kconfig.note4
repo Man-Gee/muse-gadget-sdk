@@ -1,0 +1,87 @@
+menu "ZecTrix NOTE4 Companion & EPUB Reader"
+    depends on MUSE_BOARD_ZECTRIX_NOTE4
+
+    config NOTE4_COMPANION_ENABLED
+        bool "Enable NOTE4 EPUB Reader & Desk Companion Mode (UP button)"
+        default y
+        help
+            Enables the offline LittleFS EPUB/TXT/MD e-book reader, 4-way
+            screen rotation, bookmarks, desk clock/memo card, and focus timer
+            alongside Meta's Muse Gadget voice/UI mode.
+
+    config NOTE4_UPLOAD_SERVER_ENABLED
+        bool "Enable LAN HTTP Book Upload & Desk Portal Server"
+        default y
+        depends on NOTE4_COMPANION_ENABLED
+        help
+            Starts a lightweight LAN HTTP server when Wi-Fi connects so you
+            can upload EPUB/TXT/MD books (`PUT /book` or browser drag-and-drop),
+            push sticky desk memos, and capture live BMP screenshots.
+            Disable this option when operating on untrusted public networks.
+
+    config NOTE4_UPLOAD_SERVER_PORT
+        int "LAN HTTP upload server TCP port"
+        default 80
+        range 1 65535
+        depends on NOTE4_UPLOAD_SERVER_ENABLED
+
+    config NOTE4_UPLOAD_SERVER_PIN
+        string "Optional LAN upload PIN (empty = unauthenticated LAN access)"
+        default ""
+        depends on NOTE4_UPLOAD_SERVER_ENABLED
+        help
+            When non-empty, mutating HTTP endpoints (`PUT /book`, `/api/books`,
+            `/api/memo`, `DELETE`) require header `X-Note4-Pin: <PIN>` or query
+            parameter `?pin=<PIN>`. Leave empty for friction-free home LAN use.
+
+    config NOTE4_PARTIAL_REFRESH_LIMIT
+        int "Partial refreshes before automatic full anti-ghosting refresh"
+        default 12
+        range 1 50
+        help
+            Performs a clean full 1bpp OTP refresh after this many windowed
+            partial refreshes to clear accumulated e-paper ghosting.
+
+    config NOTE4_MUSE_COALESCE_MS
+        int "Muse LVGL frame coalescing window (ms)"
+        default 450
+        range 100 2000
+        help
+            Coalesces rapid LVGL animation frames into crisp e-paper updates
+            so SSD2683 refreshes never block audio, BLE, or button polling.
+
+    config NOTE4_UTF8_TRANSLITERATE
+        bool "Transliterate typographic UTF-8 punctuation & Latin accents to ASCII"
+        default y
+        depends on NOTE4_COMPANION_ENABLED
+        help
+            Converts curly quotes, em/en-dashes, ellipses, NBSP, and common
+            Latin-1 umlauts/accents (e.g. German/Swedish) to readable ASCII.
+            All unmapped non-ASCII codepoints (such as CJK without a CJK bitmap
+            font) still render visibly as '?' per specification.
+
+    config NOTE4_FEATURE_BOOKMARKS
+        bool "Enable multi-bookmark & per-book progress persistence"
+        default y
+        depends on NOTE4_COMPANION_ENABLED
+
+    config NOTE4_FEATURE_MEMO
+        bool "Enable LAN-pushed Desk Sticky Memo card"
+        default y
+        depends on NOTE4_COMPANION_ENABLED
+
+    config NOTE4_FEATURE_POMODORO
+        bool "Enable E-Paper Deep-Work Pomodoro Focus Timer"
+        default y
+        depends on NOTE4_COMPANION_ENABLED
+
+    config NOTE4_FEATURE_NFC_PORTAL
+        bool "Write LAN upload URL to onboard NT3H2111 NFC tag on Wi-Fi connect"
+        default y
+        depends on NOTE4_UPLOAD_SERVER_ENABLED
+        help
+            Programs an NDEF URI record (`http://<device-ip>/`) into the
+            NOTE4's onboard NT3H2111/2211 NFC tag at I2C 0x55 so tapping a
+            phone against the back/side opens the book upload page.
+
+endmenu

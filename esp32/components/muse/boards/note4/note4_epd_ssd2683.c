@@ -1,0 +1,561 @@
+/*
+ * SSD2683 4.2" 400x300 Monochrome E-Paper Driver for ZecTrix NOTE4 (PCB 1.0)
+ *
+ * Command sequences, OTP temperature compensation, 2bpp expansion, and partial
+ * transition framing derived from Zectrix Lab's MIT-licensed reference driver
+ * (https://github.com/itopinion/zectrix-note4-epd-demo).
+ */
+#include "note4_epd_ssd2683.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+static const char *TAG = "note4_epd";
+
+#define EPD_MAX_XFER_BYTES      1024
+#define EPD_BUSY_TIMEOUT_MS     3500
+#define EPD_LINE_2BPP_BYTES     (NOTE4_EPD_WIDTH / 4) /* 100 bytes per 400px row */
+
+struct note4_epd_s {
+    spi_device_handle_t spi;
+    SemaphoreHandle_t lock;
+    uint8_t *shadow;      /* 15,000-byte committed 1bpp frame (1=white, 0=black) */
+    uint8_t *dma_buf;     /* 1,024-byte internal DMA transfer buffer */
+    bool powered;
+    bool internal_power_on;
+    bool has_base_frame;
+    int partial_since_full;
+    volatile uint32_t refresh_count;
+};
+
+static void pin_hold_level(gpio_num_t pin, int level)
+{
+    gpio_hold_dis(pin);
+    gpio_set_level(pin, level);
+    gpio_hold_en(pin);
+}
+
+static esp_err_t wait_busy(uint32_t timeout_ms)
+{
+    /* SSD2683 BUSY on NOTE4 is active LOW (0 = busy, 1 = ready). */
+    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+    while (gpio_get_level(NOTE4_EPD_PIN_BUSY) == 0) {
+        if (esp_timer_get_time() >= deadline) {
+            ESP_LOGE(TAG, "SSD2683 BUSY timeout after %u ms", (unsigned)timeout_ms);
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return ESP_OK;
+}
+
+static esp_err_t spi_send_chunk(note4_epd_handle_t h, int dc_level,
+                                const uint8_t *data, size_t len)
+{
+    size_t offset = 0;
+    while (offset < len) {
+        const size_t chunk = (len - offset > EPD_MAX_XFER_BYTES)
+                                 ? EPD_MAX_XFER_BYTES
+                                 : (len - offset);
+        memcpy(h->dma_buf, data + offset, chunk);
+
+        spi_transaction_t t;
+        memset(&t, 0, sizeof(t));
+        t.length = chunk * 8;
+        t.tx_buffer = h->dma_buf;
+
+        gpio_set_level(NOTE4_EPD_PIN_DC, dc_level);
+        gpio_set_level(NOTE4_EPD_PIN_CS, 0);
+        esp_err_t err = spi_device_polling_transmit(h->spi, &t);
+        gpio_set_level(NOTE4_EPD_PIN_CS, 1);
+        if (err != ESP_OK) {
+            return err;
+        }
+        offset += chunk;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t send_cmd(note4_epd_handle_t h, uint8_t cmd)
+{
+    return spi_send_chunk(h, 0, &cmd, 1);
+}
+
+static esp_err_t send_data(note4_epd_handle_t h, const uint8_t *data, size_t len)
+{
+    if (len == 0) {
+        return ESP_OK;
+    }
+    return spi_send_chunk(h, 1, data, len);
+}
+
+static esp_err_t send_cmd_data(note4_epd_handle_t h, uint8_t cmd,
+                               const uint8_t *data, size_t len)
+{
+    ESP_RETURN_ON_ERROR(send_cmd(h, cmd), TAG, "cmd 0x%02X", cmd);
+    return send_data(h, data, len);
+}
+
+static esp_err_t send_cmd_u8(note4_epd_handle_t h, uint8_t cmd, uint8_t val)
+{
+    return send_cmd_data(h, cmd, &val, 1);
+}
+
+static esp_err_t hardware_reset(void)
+{
+    gpio_set_level(NOTE4_EPD_PIN_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(NOTE4_EPD_PIN_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(NOTE4_EPD_PIN_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return wait_busy(EPD_BUSY_TIMEOUT_MS);
+}
+
+static esp_err_t select_otp(note4_epd_handle_t h)
+{
+    static const uint8_t psr[] = { 0x2F, 0x0E };
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x00, psr, sizeof(psr)), TAG, "PSR 0x00");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0xE9, 0x01), TAG, "0xE9");
+    return wait_busy(EPD_BUSY_TIMEOUT_MS);
+}
+
+static esp_err_t prepare_otp_refresh(note4_epd_handle_t h)
+{
+    /* SSD2683 requires a fresh hardware reset + OTP selection after 0x02 power-off. */
+    ESP_RETURN_ON_ERROR(hardware_reset(), TAG, "hw reset");
+    return select_otp(h);
+}
+
+static uint8_t encode_otp_temperature(int temp_c)
+{
+    if (temp_c <= 5)  return 232;
+    if (temp_c <= 10) return 235;
+    if (temp_c <= 20) return 238;
+    if (temp_c <= 30) return 241;
+    return 244;
+}
+
+static esp_err_t set_temperature_for_otp(note4_epd_handle_t h)
+{
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0x40), TAG, "temp sense 0x40");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "temp busy");
+    /* 4-wire TX-only SPI uses calibrated room-temperature OTP bucket (25 C -> 241). */
+    const uint8_t encoded = encode_otp_temperature(25);
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0xE0, 0x02), TAG, "0xE0");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0xE6, encoded), TAG, "0xE6");
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0xA5), TAG, "0xA5");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "0xA5 busy");
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return ESP_OK;
+}
+
+static esp_err_t trigger_otp_refresh(note4_epd_handle_t h)
+{
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0x04), TAG, "PON 0x04");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "PON busy");
+    h->internal_power_on = true;
+
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x12, 0x00), TAG, "DRF 0x12");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "DRF busy");
+
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x02, 0x00), TAG, "POF 0x02");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "POF busy");
+    h->internal_power_on = false;
+    return ESP_OK;
+}
+
+static esp_err_t power_on_locked(note4_epd_handle_t h)
+{
+    if (h->powered) {
+        return ESP_OK;
+    }
+    pin_hold_level(NOTE4_EPD_PIN_POWER, 1);
+    gpio_set_level(NOTE4_EPD_PIN_CS, 1);
+    gpio_set_level(NOTE4_EPD_PIN_DC, 1);
+    vTaskDelay(pdMS_TO_TICKS(15));
+
+    esp_err_t err = prepare_otp_refresh(h);
+    if (err != ESP_OK) {
+        pin_hold_level(NOTE4_EPD_PIN_POWER, 0);
+        return err;
+    }
+    h->powered = true;
+    return ESP_OK;
+}
+
+static esp_err_t power_off_locked(note4_epd_handle_t h)
+{
+    if (!h->powered) {
+        return ESP_OK;
+    }
+    if (h->internal_power_on) {
+        (void)send_cmd_u8(h, 0x02, 0x00);
+        (void)wait_busy(EPD_BUSY_TIMEOUT_MS);
+        h->internal_power_on = false;
+    }
+    gpio_set_level(NOTE4_EPD_PIN_RST, 0);
+    gpio_set_level(NOTE4_EPD_PIN_CS, 0);
+    gpio_set_level(NOTE4_EPD_PIN_DC, 0);
+    pin_hold_level(NOTE4_EPD_PIN_POWER, 0);
+    h->powered = false;
+    return ESP_OK;
+}
+
+static esp_err_t refresh_full_locked(note4_epd_handle_t h, const uint8_t *fb)
+{
+    ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "power on");
+    ESP_RETURN_ON_ERROR(prepare_otp_refresh(h), TAG, "prepare otp");
+    ESP_RETURN_ON_ERROR(set_temperature_for_otp(h), TAG, "set temp");
+
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0x10), TAG, "DTM 0x10");
+
+    uint8_t row_2bpp[EPD_LINE_2BPP_BYTES];
+    const int src_stride = NOTE4_EPD_WIDTH / 8; /* 50 bytes */
+
+    for (int y = 0; y < NOTE4_EPD_HEIGHT; ++y) {
+        const uint8_t *src_row = fb + y * src_stride;
+        for (int b = 0; b < src_stride; ++b) {
+            const uint8_t in_byte = src_row[b];
+            uint8_t first = 0;
+            uint8_t second = 0;
+            /* Expand 8 1bpp pixels (MSB first, 1=white, 0=black) into two 2bpp bytes. */
+            for (int bit = 0; bit < 4; ++bit) {
+                const uint8_t p0 = (in_byte >> (7 - bit)) & 1U;
+                const uint8_t p1 = (in_byte >> (3 - bit)) & 1U;
+                first  |= (uint8_t)(p0 << (6 - bit * 2));
+                second |= (uint8_t)(p1 << (6 - bit * 2));
+            }
+            row_2bpp[b * 2]     = first;
+            row_2bpp[b * 2 + 1] = second;
+        }
+        ESP_RETURN_ON_ERROR(send_data(h, row_2bpp, sizeof(row_2bpp)), TAG, "full row %d", y);
+    }
+
+    ESP_RETURN_ON_ERROR(trigger_otp_refresh(h), TAG, "trigger full");
+    memcpy(h->shadow, fb, NOTE4_EPD_1BPP_BYTES);
+    h->has_base_frame = true;
+    h->partial_since_full = 0;
+    h->refresh_count++;
+    return ESP_OK;
+}
+
+static esp_err_t set_partial_window(note4_epd_handle_t h,
+                                    int x0, int y0, int x1, int y1)
+{
+    const uint8_t win[9] = {
+        (uint8_t)((x0 >> 8) & 0xFF),
+        (uint8_t)(x0 & 0xFF),
+        (uint8_t)((x1 >> 8) & 0xFF),
+        (uint8_t)(x1 & 0xFF),
+        (uint8_t)((y0 >> 8) & 0xFF),
+        (uint8_t)(y0 & 0xFF),
+        (uint8_t)((y1 >> 8) & 0xFF),
+        (uint8_t)(y1 & 0xFF),
+        0x01,
+    };
+    return send_cmd_data(h, 0x83, win, sizeof(win));
+}
+
+static esp_err_t refresh_region_locked(note4_epd_handle_t h,
+                                       const note4_epd_rect_t *rect,
+                                       const uint8_t *fb)
+{
+    if (!h->has_base_frame) {
+        return refresh_full_locked(h, fb);
+    }
+
+    /* Clamp and align X outward to 8-pixel boundaries required by SSD2683 0x83. */
+    int x0 = rect->x < 0 ? 0 : rect->x;
+    int y0 = rect->y < 0 ? 0 : rect->y;
+    int x1_excl = rect->x + rect->width;
+    int y1_excl = rect->y + rect->height;
+    if (x1_excl > NOTE4_EPD_WIDTH)  x1_excl = NOTE4_EPD_WIDTH;
+    if (y1_excl > NOTE4_EPD_HEIGHT) y1_excl = NOTE4_EPD_HEIGHT;
+    if (x0 >= x1_excl || y0 >= y1_excl) {
+        return ESP_OK;
+    }
+
+    x0 &= ~7;
+    x1_excl = (x1_excl + 7) & ~7;
+    if (x1_excl > NOTE4_EPD_WIDTH) {
+        x1_excl = NOTE4_EPD_WIDTH;
+    }
+
+    const int win_w = x1_excl - x0;
+    const int x1_incl = x1_excl - 1;
+    const int y1_incl = y1_excl - 1;
+
+    ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "power on");
+    ESP_RETURN_ON_ERROR(prepare_otp_refresh(h), TAG, "prepare partial");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x50, 0x77), TAG, "CDI 0x50");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0xE0, 0x00), TAG, "0xE0 0");
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0xA5), TAG, "0xA5");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "0xA5 partial busy");
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    ESP_RETURN_ON_ERROR(set_partial_window(h, x0, y0, x1_incl, y1_incl), TAG, "win 0x83");
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0x10), TAG, "partial 0x10");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "partial 0x10 busy");
+
+    uint8_t row_2bpp[EPD_LINE_2BPP_BYTES];
+    const int src_stride = NOTE4_EPD_WIDTH / 8;
+    const int byte_start = x0 / 8;
+    const int byte_count = win_w / 8;
+
+    for (int y = y0; y <= y1_incl; ++y) {
+        const uint8_t *old_row = h->shadow + y * src_stride + byte_start;
+        const uint8_t *new_row = fb + y * src_stride + byte_start;
+        for (int b = 0; b < byte_count; ++b) {
+            const uint8_t old_b = old_row[b];
+            const uint8_t new_b = new_row[b];
+            uint8_t first = 0;
+            uint8_t second = 0;
+            for (int bit = 0; bit < 4; ++bit) {
+                const uint8_t old0 = (old_b >> (7 - bit)) & 1U;
+                const uint8_t new0 = (new_b >> (7 - bit)) & 1U;
+                const uint8_t code0 = (uint8_t)((old0 << 1) | new0);
+
+                const uint8_t old1 = (old_b >> (3 - bit)) & 1U;
+                const uint8_t new1 = (new_b >> (3 - bit)) & 1U;
+                const uint8_t code1 = (uint8_t)((old1 << 1) | new1);
+
+                first  |= (uint8_t)(code0 << (6 - bit * 2));
+                second |= (uint8_t)(code1 << (6 - bit * 2));
+            }
+            row_2bpp[b * 2]     = first;
+            row_2bpp[b * 2 + 1] = second;
+        }
+        ESP_RETURN_ON_ERROR(send_data(h, row_2bpp, (size_t)(byte_count * 2)),
+                            TAG, "partial row %d", y);
+    }
+
+    ESP_RETURN_ON_ERROR(trigger_otp_refresh(h), TAG, "trigger partial");
+
+    /* Commit updated sub-window into shadow buffer. */
+    for (int y = y0; y <= y1_incl; ++y) {
+        memcpy(h->shadow + y * src_stride + byte_start,
+               fb + y * src_stride + byte_start,
+               (size_t)byte_count);
+    }
+    h->partial_since_full++;
+    h->refresh_count++;
+    return ESP_OK;
+}
+
+esp_err_t note4_epd_init(note4_epd_handle_t *out_handle)
+{
+    ESP_RETURN_ON_FALSE(out_handle != NULL, ESP_ERR_INVALID_ARG, TAG, "null out_handle");
+
+    note4_epd_handle_t h = (note4_epd_handle_t)calloc(1, sizeof(*h));
+    ESP_RETURN_ON_FALSE(h != NULL, ESP_ERR_NO_MEM, TAG, "alloc handle");
+
+    h->lock = xSemaphoreCreateMutex();
+    h->shadow = (uint8_t *)heap_caps_malloc(NOTE4_EPD_1BPP_BYTES, MALLOC_CAP_8BIT);
+    h->dma_buf = (uint8_t *)heap_caps_malloc(EPD_MAX_XFER_BYTES,
+                                             MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!h->lock || !h->shadow || !h->dma_buf) {
+        if (h->lock) vSemaphoreDelete(h->lock);
+        free(h->shadow);
+        free(h->dma_buf);
+        free(h);
+        return ESP_ERR_NO_MEM;
+    }
+    memset(h->shadow, 0xFF, NOTE4_EPD_1BPP_BYTES);
+
+    const gpio_config_t out_cfg = {
+        .pin_bit_mask = (1ULL << NOTE4_EPD_PIN_POWER) |
+                        (1ULL << NOTE4_EPD_PIN_RST)   |
+                        (1ULL << NOTE4_EPD_PIN_DC)    |
+                        (1ULL << NOTE4_EPD_PIN_CS),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&out_cfg), TAG, "epd out gpio");
+
+    const gpio_config_t busy_cfg = {
+        .pin_bit_mask = (1ULL << NOTE4_EPD_PIN_BUSY),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&busy_cfg), TAG, "epd busy gpio");
+
+    gpio_set_level(NOTE4_EPD_PIN_CS, 1);
+    gpio_set_level(NOTE4_EPD_PIN_DC, 1);
+    gpio_set_level(NOTE4_EPD_PIN_RST, 1);
+
+    const spi_bus_config_t bus_cfg = {
+        .mosi_io_num = NOTE4_EPD_PIN_MOSI,
+        .miso_io_num = -1,
+        .sclk_io_num = NOTE4_EPD_PIN_SCLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = EPD_MAX_XFER_BYTES,
+    };
+    esp_err_t err = spi_bus_initialize(NOTE4_EPD_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+
+    const spi_device_interface_config_t dev_cfg = {
+        .clock_speed_hz = NOTE4_EPD_SPI_HZ,
+        .mode = 0,
+        .spics_io_num = -1, /* Manual CS toggling around chunks */
+        .queue_size = 1,
+    };
+    ESP_RETURN_ON_ERROR(spi_bus_add_device(NOTE4_EPD_SPI_HOST, &dev_cfg, &h->spi),
+                        TAG, "spi add device");
+
+    ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "initial power on");
+    *out_handle = h;
+    ESP_LOGI(TAG, "SSD2683 400x300 monochrome e-paper initialized on SPI3");
+    return ESP_OK;
+}
+
+esp_err_t note4_epd_power_on(note4_epd_handle_t handle)
+{
+    ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "null handle");
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_err_t err = power_on_locked(handle);
+    xSemaphoreGive(handle->lock);
+    return err;
+}
+
+esp_err_t note4_epd_power_off(note4_epd_handle_t handle)
+{
+    ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "null handle");
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_err_t err = power_off_locked(handle);
+    xSemaphoreGive(handle->lock);
+    return err;
+}
+
+esp_err_t note4_epd_refresh_full_1bpp(note4_epd_handle_t handle,
+                                      const uint8_t *physical_fb,
+                                      size_t fb_size)
+{
+    ESP_RETURN_ON_FALSE(handle && physical_fb && fb_size == NOTE4_EPD_1BPP_BYTES,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid full refresh args");
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_err_t err = refresh_full_locked(handle, physical_fb);
+    xSemaphoreGive(handle->lock);
+    return err;
+}
+
+esp_err_t note4_epd_refresh_region_from_fb(note4_epd_handle_t handle,
+                                           const note4_epd_rect_t *dirty_rect,
+                                           const uint8_t *physical_fb,
+                                           size_t fb_size)
+{
+    ESP_RETURN_ON_FALSE(handle && dirty_rect && physical_fb &&
+                        fb_size == NOTE4_EPD_1BPP_BYTES,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid partial args");
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_err_t err = refresh_region_locked(handle, dirty_rect, physical_fb);
+    xSemaphoreGive(handle->lock);
+    return err;
+}
+
+esp_err_t note4_epd_refresh_smart_1bpp(note4_epd_handle_t handle,
+                                       const uint8_t *physical_fb,
+                                       size_t fb_size,
+                                       bool force_full,
+                                       int partial_limit,
+                                       bool *out_refreshed)
+{
+    if (out_refreshed) {
+        *out_refreshed = false;
+    }
+    ESP_RETURN_ON_FALSE(handle && physical_fb && fb_size == NOTE4_EPD_1BPP_BYTES,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid smart refresh args");
+
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+
+    if (force_full || !handle->has_base_frame) {
+        esp_err_t err = refresh_full_locked(handle, physical_fb);
+        if (err == ESP_OK && out_refreshed) *out_refreshed = true;
+        xSemaphoreGive(handle->lock);
+        return err;
+    }
+
+    const int stride = NOTE4_EPD_WIDTH / 8;
+    int min_bx = stride, max_bx = -1;
+    int min_y = NOTE4_EPD_HEIGHT, max_y = -1;
+    size_t changed_bytes = 0;
+
+    for (int y = 0; y < NOTE4_EPD_HEIGHT; ++y) {
+        const uint8_t *s_row = handle->shadow + y * stride;
+        const uint8_t *n_row = physical_fb + y * stride;
+        for (int bx = 0; bx < stride; ++bx) {
+            if (s_row[bx] != n_row[bx]) {
+                changed_bytes++;
+                if (bx < min_bx) min_bx = bx;
+                if (bx > max_bx) max_bx = bx;
+                if (y < min_y)   min_y = y;
+                if (y > max_y)   max_y = y;
+            }
+        }
+    }
+
+    if (changed_bytes == 0) {
+        xSemaphoreGive(handle->lock);
+        return ESP_OK;
+    }
+
+    const int limit = partial_limit > 0 ? partial_limit : 12;
+    const int dirty_area_bytes = (max_bx - min_bx + 1) * (max_y - min_y + 1);
+    const bool large_change = dirty_area_bytes > (NOTE4_EPD_1BPP_BYTES * 70 / 100);
+
+    esp_err_t err;
+    if (handle->partial_since_full >= limit || large_change) {
+        err = refresh_full_locked(handle, physical_fb);
+    } else {
+        const note4_epd_rect_t rect = {
+            .x = min_bx * 8,
+            .y = min_y,
+            .width = (max_bx - min_bx + 1) * 8,
+            .height = (max_y - min_y + 1),
+        };
+        err = refresh_region_locked(handle, &rect, physical_fb);
+    }
+    if (err == ESP_OK && out_refreshed) {
+        *out_refreshed = true;
+    }
+    xSemaphoreGive(handle->lock);
+    return err;
+}
+
+esp_err_t note4_epd_clear_and_power_off(note4_epd_handle_t handle)
+{
+    ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_ARG, TAG, "null handle");
+    uint8_t *white = (uint8_t *)heap_caps_malloc(NOTE4_EPD_1BPP_BYTES, MALLOC_CAP_8BIT);
+    if (!white) {
+        return note4_epd_power_off(handle);
+    }
+    memset(white, 0xFF, NOTE4_EPD_1BPP_BYTES);
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_err_t err = refresh_full_locked(handle, white);
+    esp_err_t off_err = power_off_locked(handle);
+    xSemaphoreGive(handle->lock);
+    free(white);
+    return err != ESP_OK ? err : off_err;
+}
+
+uint32_t note4_epd_get_refresh_count(note4_epd_handle_t handle)
+{
+    return handle ? handle->refresh_count : 0;
+}

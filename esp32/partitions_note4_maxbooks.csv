@@ -1,0 +1,11 @@
+# Optional MaxBooks 16 MB Partition Layout for ZecTrix NOTE4 (No OTA; ~11.2 MB Books)
+# Name,    Type, SubType,  Offset,   Size,     Flags
+nvs,       data, nvs,      0x11000,  0xC000,
+otadata,   data, ota,      0x1D000,  0x2000,
+phy_init,  data, phy,      0x1F000,  0x1000,
+ota_0,     app,  ota_0,    0x20000,  4M,
+prod_data, data, 0x40,     0x420000, 0x1000,
+prod_bak,  data, 0x41,     0x421000, 0x1000,
+apps,      data, littlefs, 0x430000, 0x80000,
+files,     data, littlefs, 0x4B0000, 0x980000,
+mg_queue,  data, 0x4D,     0xE30000, 0x1D0000,

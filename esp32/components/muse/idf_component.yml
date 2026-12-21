@@ -19,7 +19,7 @@ dependencies:
   joltwallet/littlefs:
     version: "^1.23"
     rules:
-      - if: '$CONFIG{MUSE_AVATAR_DEPS} == "y"'
+      - if: '$CONFIG{MUSE_BOARD_ID} == "zectrix_note4"'
   # Optional software echo cancellation on ESP32-S3 voice boards.
   espressif/esp-sr:
     version: "==2.5.2"

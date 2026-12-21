@@ -99,7 +99,15 @@ __attribute__((constructor)) static void reserve_dma_pool(void) {
 }
 #endif
 
+
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+extern void note4_early_power_hold(void);
+#endif
+
 void app_main(void) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    note4_early_power_hold();
+#endif
 #if CONFIG_HOMEHUB_LED_BACKEND_STICKY_SSD1677 || CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     sticky_power_hold();
 #endif

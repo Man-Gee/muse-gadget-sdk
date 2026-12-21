@@ -1,0 +1,5 @@
+# Optional extra overlay expanding `/files` LittleFS from 4 MB to 9.5 MB by
+# dropping the secondary `ota_1` slot (USB reflash required for firmware updates).
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_note4_maxbooks.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions_note4_maxbooks.csv"
+CONFIG_HOMEHUB_OTA_ENABLED=n
