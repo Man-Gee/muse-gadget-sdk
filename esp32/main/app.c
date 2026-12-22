@@ -150,6 +150,15 @@ extern bool note4_agent_show_markdown(const char *title, const char *markdown_ut
 extern bool note4_agent_show_text(const char *title, const char *text, bool save_memo);
 extern void note4_agent_clear_overlay(void);
 extern bool note4_agent_set_mode(const char *mode_str);
+extern bool note4_agent_get_ebook_page(char *out_title, size_t title_cap,
+                                       char *out_chapter, size_t chap_cap,
+                                       int *out_ch_idx, int *out_ch_total,
+                                       int *out_pg_idx, int *out_pg_total,
+                                       char *out_excerpt, size_t excerpt_cap);
+extern bool note4_agent_save_ebook_note(const char *title, const char *markdown_utf8,
+                                        bool open_in_reader, char *out_saved_path, size_t path_cap);
+extern size_t note4_agent_get_memo(char *out_utf8, size_t cap);
+extern bool note4_agent_update_memo(const char *markdown_utf8, bool append, bool show_on_screen);
 #endif
 #if CONFIG_MUSE_ENABLED
 #include "muse_glue.h"
@@ -5129,6 +5138,65 @@ static cJSON *on_ws_command(
         cJSON *res = cJSON_CreateObject();
         cJSON_AddBoolToObject(res, "ok", true);
         cJSON_AddStringToObject(res, "mode", mode_v);
+        return res;
+    }
+    if (strcmp(command, "ebook.get_current_page") == 0) {
+        char title[96] = {0}, chap[128] = {0};
+        char *excerpt = calloc(1, 1536);
+        if (!excerpt) return command_error("out_of_memory", "no memory");
+        int ch_i = 0, ch_tot = 0, pg_i = 0, pg_tot = 0;
+        const bool open = note4_agent_get_ebook_page(
+            title, sizeof(title), chap, sizeof(chap), &ch_i, &ch_tot, &pg_i, &pg_tot, excerpt, 1536);
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "book_open", open);
+        if (open) {
+            cJSON_AddStringToObject(res, "title", title);
+            cJSON_AddStringToObject(res, "chapter_title", chap);
+            cJSON_AddNumberToObject(res, "chapter", ch_i);
+            cJSON_AddNumberToObject(res, "chapter_total", ch_tot);
+            cJSON_AddNumberToObject(res, "page", pg_i);
+            cJSON_AddNumberToObject(res, "page_total", pg_tot);
+            cJSON_AddStringToObject(res, "page_text", excerpt);
+        }
+        free(excerpt);
+        return res;
+    }
+    if (strcmp(command, "ebook.save_note") == 0) {
+        const char *title_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "title"));
+        const char *md_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "markdown"));
+        if (!md_v) md_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "text"));
+        const bool open_now = cJSON_IsTrue(cJSON_GetObjectItem(params, "open_now"));
+        if (!md_v || !md_v[0]) {
+            return command_error("invalid_args", "missing required parameter: markdown");
+        }
+        char saved_path[112] = {0};
+        if (!note4_agent_save_ebook_note(title_v ? title_v : "Muse Note", md_v, open_now, saved_path, sizeof(saved_path))) {
+            return command_error("save_failed", "could not queue note save");
+        }
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", true);
+        cJSON_AddStringToObject(res, "path", saved_path);
+        return res;
+    }
+    if (strcmp(command, "memo.get") == 0) {
+        char *mbuf = calloc(1, 3200);
+        if (!mbuf) return command_error("out_of_memory", "no memory");
+        (void)note4_agent_get_memo(mbuf, 3200);
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", true);
+        cJSON_AddStringToObject(res, "markdown", mbuf);
+        free(mbuf);
+        return res;
+    }
+    if (strcmp(command, "memo.update") == 0) {
+        const char *md_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "markdown"));
+        if (!md_v) md_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "text"));
+        if (!md_v) return command_error("invalid_args", "missing required parameter: markdown");
+        const bool app = cJSON_IsTrue(cJSON_GetObjectItem(params, "append"));
+        const bool shw = cJSON_IsTrue(cJSON_GetObjectItem(params, "show"));
+        note4_agent_update_memo(md_v, app, shw);
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", true);
         return res;
     }
 #endif

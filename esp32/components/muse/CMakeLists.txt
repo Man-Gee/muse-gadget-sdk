@@ -332,6 +332,7 @@ if(CONFIG_MUSE_ENABLED)
         set(note4_srcs
             "boards/board_zectrix_note4.c"
             "boards/note4/note4_epd_ssd2683.c"
+            "boards/note4/note4_waveform_c.cpp"
             "boards/note4/note4_canvas_rot.c"
             "boards/note4/note4_rtc_pcf8563.c"
             "boards/note4/note4_nfc_nt3h.c"

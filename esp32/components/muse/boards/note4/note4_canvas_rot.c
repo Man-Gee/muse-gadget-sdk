@@ -1,6 +1,6 @@
 /*
- * Logical-Coordinate 1bpp Canvas with 0/90/180/270 deg Rotation Transform
- * & UTF-8 + Chinese (CJK 16x16 LVGL Unifont) Glyph Renderer
+ * Logical-Coordinate 1bpp & 2bpp (4-Gray) Canvas with 0/90/180/270 deg Rotation,
+ * Proportional LVGL Montserrat Typography + CJK Fallback, and Vector UI Primitives
  */
 #include "note4_canvas_rot.h"
 
@@ -9,8 +9,8 @@
 
 #ifndef NOTE4_HOST_TEST
 #include "sdkconfig.h"
-#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_CJK_FONT_NOTO
 #include "lvgl.h"
+#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_CJK_FONT_NOTO
 #if CONFIG_MUSE_CJK_FONT_NOTO
 extern const lv_font_t muse_font_cjk_noto_16;
 #define NOTE4_CJK_LV_FONT (&muse_font_cjk_noto_16)
@@ -19,7 +19,11 @@ extern const lv_font_t muse_font_cjk_16;
 #define NOTE4_CJK_LV_FONT (&muse_font_cjk_16)
 #endif
 #endif
+#if CONFIG_MUSE_LATIN_FONT
+extern const lv_font_t muse_font_latin_16;
+#define NOTE4_LATIN_LV_FONT (&muse_font_latin_16)
 #endif
+#endif /* !NOTE4_HOST_TEST */
 
 #if defined(__has_include)
 #if __has_include("zectrix_ascii_font_8x16.h")
@@ -54,7 +58,6 @@ static inline bool map_logical_to_phys(note4_rotation_t rot,
             *py = ly;
             return true;
         case NOTE4_ROT_90:
-            /* Logical 300x400 -> Physical 400x300 (side buttons on top edge) */
             if (lx < 0 || lx >= NOTE4_PHYS_H || ly < 0 || ly >= NOTE4_PHYS_W) return false;
             *px = NOTE4_PHYS_W - 1 - ly;
             *py = lx;
@@ -65,7 +68,6 @@ static inline bool map_logical_to_phys(note4_rotation_t rot,
             *py = NOTE4_PHYS_H - 1 - ly;
             return true;
         case NOTE4_ROT_270:
-            /* Logical 300x400 -> Physical 400x300 (side buttons on bottom edge) */
             if (lx < 0 || lx >= NOTE4_PHYS_H || ly < 0 || ly >= NOTE4_PHYS_W) return false;
             *px = ly;
             *py = NOTE4_PHYS_H - 1 - lx;
@@ -145,7 +147,7 @@ bool note4_canvas_get_pixel(const note4_canvas_t *c, int lx, int ly)
     }
     const size_t byte_idx = (size_t)py * NOTE4_PHYS_STRIDE + (size_t)(px >> 3);
     const uint8_t mask = (uint8_t)(1U << (7 - (px & 7)));
-    return (c->phys[byte_idx] & mask) == 0; /* true when black */
+    return (c->phys[byte_idx] & mask) == 0;
 }
 
 void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565)
@@ -170,6 +172,73 @@ void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb5
     note4_canvas_set_pixel(c, lx, ly, black);
 }
 
+/* ---------------- 4-Grayscale (2bpp) Physical Canvas ---------------- */
+
+void note4_gray4_init(note4_gray4_canvas_t *g, note4_rotation_t rot)
+{
+    if (!g) return;
+    g->rotation = (note4_rotation_t)(rot & 3);
+    memset(g->phys_2bpp, 0xFF, sizeof(g->phys_2bpp));
+}
+
+void note4_gray4_clear(note4_gray4_canvas_t *g, uint8_t level_0_to_3)
+{
+    if (!g) return;
+    const uint8_t lv = (uint8_t)(level_0_to_3 & 0x03U);
+    const uint8_t packed = (uint8_t)((lv << 6) | (lv << 4) | (lv << 2) | lv);
+    memset(g->phys_2bpp, packed, sizeof(g->phys_2bpp));
+}
+
+void note4_gray4_set_pixel(note4_gray4_canvas_t *g, int lx, int ly, uint8_t level_0_to_3)
+{
+    if (!g) return;
+    int px = 0, py = 0;
+    if (!map_logical_to_phys(g->rotation, lx, ly, &px, &py)) {
+        return;
+    }
+    const size_t byte_idx = (size_t)py * NOTE4_PHYS_2BPP_STRIDE + (size_t)(px >> 2);
+    const int shift = (3 - (px & 3)) * 2;
+    const uint8_t clear_mask = (uint8_t)~(0x03U << shift);
+    g->phys_2bpp[byte_idx] = (uint8_t)((g->phys_2bpp[byte_idx] & clear_mask) |
+                                       ((level_0_to_3 & 0x03U) << shift));
+}
+
+uint8_t note4_gray4_get_pixel(const note4_gray4_canvas_t *g, int lx, int ly)
+{
+    if (!g) return 3;
+    int px = 0, py = 0;
+    if (!map_logical_to_phys(g->rotation, lx, ly, &px, &py)) {
+        return 3;
+    }
+    const size_t byte_idx = (size_t)py * NOTE4_PHYS_2BPP_STRIDE + (size_t)(px >> 2);
+    const int shift = (3 - (px & 3)) * 2;
+    return (uint8_t)((g->phys_2bpp[byte_idx] >> shift) & 0x03U);
+}
+
+void note4_gray4_from_rgb565_buffer(note4_gray4_canvas_t *g,
+                                    note4_rotation_t rot,
+                                    const uint16_t *rgb565,
+                                    int logical_w,
+                                    int logical_h)
+{
+    if (!g || !rgb565 || logical_w <= 0 || logical_h <= 0) return;
+    note4_gray4_init(g, rot);
+    for (int ly = 0; ly < logical_h; ++ly) {
+        const uint16_t *row = rgb565 + (size_t)ly * (size_t)logical_w;
+        for (int lx = 0; lx < logical_w; ++lx) {
+            const uint16_t p = row[lx];
+            const int r8 = (((p >> 11) & 0x1F) * 255) / 31;
+            const int g8 = (((p >> 5)  & 0x3F) * 255) / 63;
+            const int b8 = (( p        & 0x1F) * 255) / 31;
+            const int lum = (r8 * 77 + g8 * 150 + b8 * 29) >> 8;
+            const uint8_t lv = (lum < 43) ? 0U : (lum < 128) ? 1U : (lum < 213) ? 2U : 3U;
+            note4_gray4_set_pixel(g, lx, ly, lv);
+        }
+    }
+}
+
+/* ---------------- Geometric & Vector UI Primitives ---------------- */
+
 void note4_canvas_fill_rect(note4_canvas_t *c, int x, int y, int w, int h, bool black)
 {
     if (!c || w <= 0 || h <= 0) return;
@@ -191,6 +260,15 @@ void note4_canvas_hline(note4_canvas_t *c, int x, int y, int w, bool black)
     note4_canvas_fill_rect(c, x, y, w, 1, black);
 }
 
+void note4_canvas_dotted_hline(note4_canvas_t *c, int x, int y, int w, int step)
+{
+    if (!c || w <= 0) return;
+    if (step < 2) step = 2;
+    for (int xx = x; xx < x + w; xx += step) {
+        note4_canvas_set_pixel(c, xx, y, true);
+    }
+}
+
 void note4_canvas_vline(note4_canvas_t *c, int x, int y, int h, bool black)
 {
     note4_canvas_fill_rect(c, x, y, 1, h, black);
@@ -203,6 +281,66 @@ void note4_canvas_rect(note4_canvas_t *c, int x, int y, int w, int h, bool black
     note4_canvas_hline(c, x, y + h - 1, w, black);
     note4_canvas_vline(c, x, y, h, black);
     note4_canvas_vline(c, x + w - 1, y, h, black);
+}
+
+static int round_inset_for_row(int r, int dist_from_edge)
+{
+    if (r <= 1 || dist_from_edge >= r) return 0;
+    /* Clean integer circle chord inset without floating point */
+    const int dy = r - dist_from_edge;
+    int dx = 0;
+    while ((dx + 1) < r && ((r - dx - 1) * (r - dx - 1) + dy * dy) > r * r + r) {
+        ++dx;
+    }
+    if (dist_from_edge == 0 && dx < 1) dx = 1;
+    return dx;
+}
+
+void note4_canvas_fill_round_rect(note4_canvas_t *c, int x, int y, int w, int h, int r, bool black)
+{
+    if (!c || w <= 0 || h <= 0) return;
+    if (r <= 0) {
+        note4_canvas_fill_rect(c, x, y, w, h, black);
+        return;
+    }
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    for (int row = 0; row < h; ++row) {
+        int dist = row;
+        if (h - 1 - row < dist) dist = h - 1 - row;
+        const int inset = round_inset_for_row(r, dist);
+        if (w - inset * 2 > 0) {
+            note4_canvas_hline(c, x + inset, y + row, w - inset * 2, black);
+        }
+    }
+}
+
+void note4_canvas_round_rect(note4_canvas_t *c, int x, int y, int w, int h, int r, bool black)
+{
+    if (!c || w <= 0 || h <= 0) return;
+    if (r <= 0 || w < 4 || h < 4) {
+        note4_canvas_rect(c, x, y, w, h, black);
+        return;
+    }
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    int prev_inset = w / 2;
+    for (int row = 0; row < h; ++row) {
+        int dist = row;
+        if (h - 1 - row < dist) dist = h - 1 - row;
+        const int inset = round_inset_for_row(r, dist);
+        if (row == 0 || row == h - 1) {
+            if (w - inset * 2 > 0) {
+                note4_canvas_hline(c, x + inset, y + row, w - inset * 2, black);
+            }
+        } else {
+            const int span = (row <= r) ? (prev_inset - inset) : 0;
+            const int draw_n = span > 1 ? span : 1;
+            note4_canvas_hline(c, x + inset, y + row, draw_n, black);
+            note4_canvas_hline(c, x + w - inset - draw_n, y + row, draw_n, black);
+        }
+        prev_inset = inset;
+    }
 }
 
 void note4_canvas_line(note4_canvas_t *c, int x0, int y0, int x1, int y1, bool black)
@@ -225,16 +363,126 @@ void note4_canvas_line(note4_canvas_t *c, int x0, int y0, int x1, int y1, bool b
 void note4_canvas_progress_bar(note4_canvas_t *c, int x, int y, int w, int h,
                                int permille)
 {
-    if (!c || w < 4 || h < 3) return;
+    if (!c || w < 4 || h < 2) return;
     if (permille < 0) permille = 0;
     if (permille > 1000) permille = 1000;
-    note4_canvas_fill_rect(c, x, y, w, h, false);
-    note4_canvas_rect(c, x, y, w, h, true);
-    const int inner_w = ((w - 2) * permille) / 1000;
-    if (inner_w > 0) {
-        note4_canvas_fill_rect(c, x + 1, y + 1, inner_w, h - 2, true);
+    if (h <= 3) {
+        note4_canvas_fill_rect(c, x, y, w, h, false);
+        note4_canvas_hline(c, x, y + h / 2, w, true);
+        const int fw = (w * permille) / 1000;
+        if (fw > 0) {
+            note4_canvas_fill_rect(c, x, y, fw, h, true);
+        }
+        return;
+    }
+    note4_canvas_round_progress_bar(c, x, y, w, h, permille);
+}
+
+void note4_canvas_round_progress_bar(note4_canvas_t *c, int x, int y, int w, int h,
+                                     int permille)
+{
+    if (!c || w < 6 || h < 4) return;
+    if (permille < 0) permille = 0;
+    if (permille > 1000) permille = 1000;
+    const int r = h >= 8 ? (h / 2) : 2;
+    note4_canvas_fill_round_rect(c, x, y, w, h, r, false);
+    note4_canvas_round_rect(c, x, y, w, h, r, true);
+    const int inner_max = w - 4;
+    const int fill_w = (inner_max * permille) / 1000;
+    if (fill_w > 0 && h > 4) {
+        const int ir = (h - 4) >= 6 ? ((h - 4) / 2) : 1;
+        note4_canvas_fill_round_rect(c, x + 2, y + 2, fill_w, h - 4, ir, true);
     }
 }
+
+void note4_canvas_draw_scrollbar(note4_canvas_t *c, int x, int y, int h,
+                                 size_t first_idx, size_t visible_count, size_t total_count)
+{
+    if (!c || h < 16 || total_count <= visible_count || total_count == 0) return;
+    /* Dotted vertical track rail + solid rounded thumb */
+    for (int yy = y + 2; yy < y + h - 2; yy += 3) {
+        note4_canvas_set_pixel(c, x + 1, yy, true);
+    }
+    int thumb_h = (int)((size_t)h * visible_count / total_count);
+    if (thumb_h < 14) thumb_h = 14;
+    if (thumb_h > h) thumb_h = h;
+    const size_t max_first = total_count - visible_count;
+    const int track_avail = h - thumb_h;
+    const int thumb_y = y + (max_first > 0 ? (int)((size_t)track_avail * first_idx / max_first) : 0);
+    note4_canvas_fill_round_rect(c, x, thumb_y, 4, thumb_h, 2, true);
+}
+
+int note4_canvas_draw_battery_icon(note4_canvas_t *c, int x, int y,
+                                   int pct, bool charging, bool inverted)
+{
+    if (!c) return 0;
+    const bool fg = !inverted;
+    const bool bg = inverted;
+    /* Body: 18x10 rounded outline + 2x4 terminal nub -> total width 21 px */
+    note4_canvas_fill_round_rect(c, x, y, 18, 10, 2, bg);
+    note4_canvas_round_rect(c, x, y, 18, 10, 2, fg);
+    note4_canvas_fill_rect(c, x + 18, y + 3, 2, 4, fg);
+
+    int clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    const int fill_w = (14 * clamped + 50) / 100;
+    if (fill_w > 0) {
+        note4_canvas_fill_rect(c, x + 2, y + 2, fill_w, 6, fg);
+    }
+    if (charging) {
+        /* Crisp '+' charging mark next to nub */
+        note4_canvas_hline(c, x + 21, y + 4, 5, fg);
+        note4_canvas_vline(c, x + 23, y + 2, 5, fg);
+        return 27;
+    }
+    return 21;
+}
+
+int note4_canvas_draw_speaker_icon(note4_canvas_t *c, int x, int y,
+                                   bool muted, int vol_pct, bool inverted)
+{
+    if (!c) return 0;
+    const bool fg = !inverted;
+    /* Speaker back + horn cone (height 11 px) */
+    note4_canvas_fill_rect(c, x, y + 3, 3, 5, fg);
+    for (int i = 0; i < 4; ++i) {
+        note4_canvas_vline(c, x + 3 + i, y + 3 - i, 5 + i * 2, fg);
+    }
+    if (muted || vol_pct <= 0) {
+        note4_canvas_line(c, x + 9,  y + 3, x + 13, y + 7, fg);
+        note4_canvas_line(c, x + 13, y + 3, x + 9,  y + 7, fg);
+        return 15;
+    }
+    /* Sound arcs */
+    note4_canvas_vline(c, x + 9, y + 3, 5, fg);
+    if (vol_pct >= 45) {
+        note4_canvas_vline(c, x + 12, y + 1, 9, fg);
+        note4_canvas_set_pixel(c, x + 11, y + 1, fg);
+        note4_canvas_set_pixel(c, x + 11, y + 9, fg);
+        return 14;
+    }
+    return 11;
+}
+
+int note4_canvas_draw_wifi_icon(note4_canvas_t *c, int x, int y,
+                                bool connected, bool inverted)
+{
+    if (!c) return 0;
+    const bool fg = !inverted;
+    /* Base dot + two curved signal arcs (13x10) */
+    note4_canvas_fill_rect(c, x + 5, y + 8, 3, 2, fg);
+    note4_canvas_hline(c, x + 3, y + 5, 7, fg);
+    note4_canvas_set_pixel(c, x + 2, y + 6, fg);
+    note4_canvas_set_pixel(c, x + 10, y + 6, fg);
+    note4_canvas_hline(c, x + 1, y + 2, 11, fg);
+    note4_canvas_set_pixel(c, x, y + 3, fg);
+    note4_canvas_set_pixel(c, x + 12, y + 3, fg);
+    if (!connected) {
+        note4_canvas_line(c, x + 1, y + 9, x + 11, y + 1, fg);
+    }
+    return 14;
+}
+
+/* ---------------- UTF-8 & Proportional LVGL Montserrat Font Engine ---------------- */
 
 uint32_t note4_utf8_next(const char *s, size_t rem, size_t *out_consumed)
 {
@@ -297,6 +545,7 @@ static inline uint32_t fallback_ascii_codepoint(uint32_t cp)
         case 0x2010U: case 0x2011U: case 0x2012U: case 0x2013U:
         case 0x2014U: case 0x2015U: case 0x2212U:               return '-';
         case 0x2026U:                                           return '.';
+        case 0x00B0U:                                           return 'o';
         default:                                                return '?';
     }
 }
@@ -327,128 +576,269 @@ static inline uint16_t raw_glyph_row(int idx, int row)
 #endif
 }
 
-int note4_font_codepoint_width(uint32_t cp, int scale)
+static inline note4_font_role_t role_for_scale(int scale)
 {
-    if (scale < 1) scale = 1;
+    return (scale >= 2) ? NOTE4_FONT_UI_HERO : NOTE4_FONT_UI_BODY;
+}
+
+int note4_font_role_line_height(note4_font_role_t role)
+{
+    switch (role) {
+        case NOTE4_FONT_UI_SMALL: return 17;
+        case NOTE4_FONT_UI_BODY:  return 20;
+        case NOTE4_FONT_UI_TITLE: return 24;
+        case NOTE4_FONT_UI_HERO:  return 32;
+        case NOTE4_FONT_UI_MONO:  return 18;
+        default:                  return 20;
+    }
+}
+
+#ifndef NOTE4_HOST_TEST
+static const lv_font_t *resolve_primary_lv_font(note4_font_role_t role)
+{
+    switch (role) {
+        case NOTE4_FONT_UI_SMALL:
+#if CONFIG_LV_FONT_MONTSERRAT_14
+            return &lv_font_montserrat_14;
+#endif
+            /* fallthrough */
+        case NOTE4_FONT_UI_BODY:
+#if CONFIG_LV_FONT_MONTSERRAT_16
+            return &lv_font_montserrat_16;
+#elif CONFIG_LV_FONT_MONTSERRAT_14
+            return &lv_font_montserrat_14;
+#endif
+            return NULL;
+        case NOTE4_FONT_UI_TITLE:
+#if CONFIG_LV_FONT_MONTSERRAT_20
+            return &lv_font_montserrat_20;
+#elif CONFIG_LV_FONT_MONTSERRAT_16
+            return &lv_font_montserrat_16;
+#endif
+            return NULL;
+        case NOTE4_FONT_UI_HERO:
+#if CONFIG_LV_FONT_MONTSERRAT_28
+            return &lv_font_montserrat_28;
+#elif CONFIG_LV_FONT_MONTSERRAT_20
+            return &lv_font_montserrat_20;
+#endif
+            return NULL;
+        case NOTE4_FONT_UI_MONO:
+        default:
+            return NULL;
+    }
+}
+
+static const lv_font_t *lookup_lv_glyph(note4_font_role_t role,
+                                        uint32_t cp,
+                                        lv_font_glyph_dsc_t *out_gdsc)
+{
+    const lv_font_t *primary = resolve_primary_lv_font(role);
+    if (primary) {
+        memset(out_gdsc, 0, sizeof(*out_gdsc));
+        if (lv_font_get_glyph_dsc(primary, out_gdsc, cp, 0) && !out_gdsc->is_placeholder) {
+            return primary;
+        }
+    }
+#ifdef NOTE4_LATIN_LV_FONT
+    if (role != NOTE4_FONT_UI_MONO && cp >= 0x80U && cp <= 0x024FU) {
+        memset(out_gdsc, 0, sizeof(*out_gdsc));
+        if (lv_font_get_glyph_dsc(NOTE4_LATIN_LV_FONT, out_gdsc, cp, 0) && !out_gdsc->is_placeholder) {
+            return NOTE4_LATIN_LV_FONT;
+        }
+    }
+#endif
+#ifdef NOTE4_CJK_LV_FONT
+    if (cp >= 0x80U) {
+        memset(out_gdsc, 0, sizeof(*out_gdsc));
+        if (lv_font_get_glyph_dsc(NOTE4_CJK_LV_FONT, out_gdsc, cp, 0) && !out_gdsc->is_placeholder) {
+            return NOTE4_CJK_LV_FONT;
+        }
+    }
+#endif
+    return NULL;
+}
+#endif /* !NOTE4_HOST_TEST */
+
+static int mono_ascii_width(uint32_t cp, int mult, bool bold)
+{
+    if (mult < 1) mult = 1;
+    const int base = (role_for_scale(1) == NOTE4_FONT_UI_BODY && cp >= 0x20U && cp <= 0x7EU)
+                         ? 8
+                         : (int)raw_glyph_width(glyph_index_for_ascii(cp));
+    return base * mult + ((bold && cp != ' ') ? 1 : 0);
+}
+
+int note4_font_role_codepoint_width(note4_font_role_t role, uint32_t cp, bool bold)
+{
     if (cp < 0x20U || cp == 0x7FU) {
         return 0;
     }
-    if (cp <= 0x7EU) {
-        return (int)raw_glyph_width(glyph_index_for_ascii(cp)) * scale;
-    }
     if (is_mid_dot_codepoint(cp)) {
-        return 6 * scale;
+        const int base = (role == NOTE4_FONT_UI_HERO) ? 10 : (role == NOTE4_FONT_UI_TITLE ? 8 : 6);
+        return base + (bold ? 1 : 0);
+    }
+    if (role == NOTE4_FONT_UI_MONO && cp <= 0x7EU) {
+        return mono_ascii_width(cp, 1, bold);
     }
 
-#ifdef NOTE4_CJK_LV_FONT
+#ifndef NOTE4_HOST_TEST
     lv_font_glyph_dsc_t gdsc;
-    memset(&gdsc, 0, sizeof(gdsc));
-    if (lv_font_get_glyph_dsc(NOTE4_CJK_LV_FONT, &gdsc, cp, 0) && !gdsc.is_placeholder) {
+    const lv_font_t *f = lookup_lv_glyph(role, cp, &gdsc);
+    if (f) {
         int adv = (int)gdsc.adv_w;
-        if (adv <= 0) adv = (gdsc.box_w > 0) ? (int)gdsc.box_w : 16;
-        return adv * scale;
+        if (adv <= 0) adv = (gdsc.box_w > 0) ? (int)gdsc.box_w : 10;
+        if (role == NOTE4_FONT_UI_HERO && f != resolve_primary_lv_font(NOTE4_FONT_UI_HERO)) {
+            /* CJK 16px fallback inside 28px hero line scales 2x cleanly */
+            adv *= 2;
+        }
+        if (bold && cp != ' ') {
+            adv += 1;
+        }
+        return adv;
     }
 #else
-    /* Host-test fallback width for CJK Unified Ideographs & fullwidth punctuation */
+    /* Host-test proportional metric model matching Montserrat 14/16/20/28 widths */
     if ((cp >= 0x2E80U && cp <= 0x9FFFU) ||
         (cp >= 0x3000U && cp <= 0x303FU) ||
         (cp >= 0xF900U && cp <= 0xFAFFU) ||
         (cp >= 0xFF01U && cp <= 0xFF60U)) {
-        return 16 * scale;
+        const int cjk_w = (role == NOTE4_FONT_UI_HERO) ? 32 : 16;
+        return cjk_w + (bold ? 1 : 0);
+    }
+    if (cp <= 0x7EU) {
+        const int raw_w = (int)raw_glyph_width(glyph_index_for_ascii(cp));
+        int scaled = raw_w;
+        if (role == NOTE4_FONT_UI_SMALL) {
+            scaled = (raw_w * 7 + 4) / 8;
+        } else if (role == NOTE4_FONT_UI_TITLE) {
+            scaled = (raw_w * 5 + 2) / 4;
+        } else if (role == NOTE4_FONT_UI_HERO) {
+            scaled = raw_w * 2 - 1;
+        }
+        if (scaled < 3) scaled = 3;
+        return scaled + ((bold && cp != ' ') ? 1 : 0);
     }
 #endif
+
     const uint32_t fb = fallback_ascii_codepoint(cp);
-    return (int)raw_glyph_width(glyph_index_for_ascii(fb)) * scale;
+    if (fb != cp) {
+        return note4_font_role_codepoint_width(role, fb, bold);
+    }
+    return 8 + (bold ? 1 : 0);
 }
 
-int note4_font_char_width(char ch, int scale)
-{
-    return note4_font_codepoint_width((unsigned char)ch, scale);
-}
-
-int note4_font_text_n_width(const char *text, size_t len, int scale)
+int note4_font_role_text_n_width(note4_font_role_t role, const char *text, size_t len, bool bold)
 {
     if (!text || len == 0) return 0;
-    if (scale < 1) scale = 1;
     int total = 0;
     size_t pos = 0;
     while (pos < len && text[pos] != '\0') {
         size_t consumed = 0;
         const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
         if (consumed == 0) break;
-        total += note4_font_codepoint_width(cp, scale);
+        total += note4_font_role_codepoint_width(role, cp, bold);
         pos += consumed;
     }
     return total;
 }
 
-int note4_font_text_width(const char *text, int scale)
+int note4_font_role_text_width(note4_font_role_t role, const char *text, bool bold)
 {
     if (!text) return 0;
-    return note4_font_text_n_width(text, strlen(text), scale);
+    return note4_font_role_text_n_width(role, text, strlen(text), bold);
 }
 
-int note4_font_line_height(int scale)
+int note4_font_role_text_width_scaled(note4_font_role_t role, int mult, const char *text, bool bold)
 {
-    if (scale < 1) scale = 1;
-    return 18 * scale;
+    if (mult < 1) mult = 1;
+    if (!text) return 0;
+    int total = 0;
+    const size_t len = strlen(text);
+    size_t pos = 0;
+    while (pos < len && text[pos] != '\0') {
+        size_t consumed = 0;
+        const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
+        if (consumed == 0) break;
+        const int base = note4_font_role_codepoint_width(role, cp, false);
+        total += base * mult + ((bold && cp != ' ') ? mult : 0);
+        pos += consumed;
+    }
+    return total;
 }
 
-static int draw_ascii_glyph(note4_canvas_t *c, int x, int y, uint32_t cp,
-                            int scale, bool inverted)
+static int draw_mono_bitmap_glyph(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                  int mult, bool fixed_8px, bool bold, bool inverted)
 {
+    if (mult < 1) mult = 1;
     const int idx = glyph_index_for_ascii(cp);
-    const int gw = (int)raw_glyph_width(idx);
+    const int raw_w = (int)raw_glyph_width(idx);
+    const int cell_w = fixed_8px ? 8 : raw_w;
+    const int x_pad = fixed_8px && (8 > raw_w) ? ((8 - raw_w) / 2) : 0;
+    const int adv = cell_w * mult + ((bold && cp != ' ') ? 1 : 0);
 
     if (inverted) {
-        note4_canvas_fill_rect(c, x, y, gw * scale, 16 * scale, true);
+        note4_canvas_fill_rect(c, x, y, adv, 16 * mult, true);
     }
-
+    const bool pixel_black = !inverted;
     for (int row = 0; row < 16; ++row) {
         const uint16_t bits = raw_glyph_row(idx, row);
-        for (int col = 0; col < gw; ++col) {
-            const bool ink = (bits & (uint16_t)(1U << (15 - col))) != 0;
-            if (!ink) continue;
-            const bool pixel_black = !inverted;
-            if (scale == 1) {
-                note4_canvas_set_pixel(c, x + col, y + row, pixel_black);
+        for (int col = 0; col < raw_w; ++col) {
+            if ((bits & (uint16_t)(1U << (15 - col))) == 0) continue;
+            const int dx = x + (x_pad + col) * mult;
+            const int dy = y + row * mult;
+            if (mult == 1) {
+                note4_canvas_set_pixel(c, dx, dy, pixel_black);
+                if (bold && cp != ' ') {
+                    note4_canvas_set_pixel(c, dx + 1, dy, pixel_black);
+                }
             } else {
-                note4_canvas_fill_rect(c, x + col * scale, y + row * scale,
-                                       scale, scale, pixel_black);
+                note4_canvas_fill_rect(c, dx, dy, mult + (bold && cp != ' ' ? 1 : 0), mult, pixel_black);
             }
         }
     }
-    return gw * scale;
+    return adv;
 }
 
-int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
-                                int scale, bool inverted)
+int note4_canvas_draw_role_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                     note4_font_role_t role, int mult, bool bold, bool inverted)
 {
     if (!c) return 0;
-    if (scale < 1) scale = 1;
+    if (mult < 1) mult = 1;
     if (cp < 0x20U || cp == 0x7FU) return 0;
-    if (cp <= 0x7EU) {
-        return draw_ascii_glyph(c, x, y, cp, scale, inverted);
-    }
+
+    const int role_lh = note4_font_role_line_height(role) * mult;
+
     if (is_mid_dot_codepoint(cp)) {
+        const int adv = note4_font_role_codepoint_width(role, cp, bold) * mult;
         if (inverted) {
-            note4_canvas_fill_rect(c, x, y, 6 * scale, 16 * scale, true);
+            note4_canvas_fill_rect(c, x, y, adv, role_lh, true);
         }
-        note4_canvas_fill_rect(c, x + 2 * scale, y + 7 * scale,
-                               2 * scale, 2 * scale, !inverted);
-        return 6 * scale;
+        const int dot_sz = (role == NOTE4_FONT_UI_HERO ? 4 : 3) * mult;
+        note4_canvas_fill_rect(c, x + (adv - dot_sz) / 2, y + (role_lh - dot_sz) / 2,
+                               dot_sz, dot_sz, !inverted);
+        return adv;
     }
 
-#ifdef NOTE4_CJK_LV_FONT
-    const lv_font_t *font = NOTE4_CJK_LV_FONT;
+    if (role == NOTE4_FONT_UI_MONO && cp <= 0x7EU) {
+        return draw_mono_bitmap_glyph(c, x, y, cp, mult, true, bold, inverted);
+    }
+
+#ifndef NOTE4_HOST_TEST
     lv_font_glyph_dsc_t gdsc;
-    memset(&gdsc, 0, sizeof(gdsc));
-    if (lv_font_get_glyph_dsc(font, &gdsc, cp, 0) && !gdsc.is_placeholder) {
-        int adv = (int)gdsc.adv_w;
-        if (adv <= 0) adv = (gdsc.box_w > 0) ? (int)gdsc.box_w : 16;
+    const lv_font_t *font = lookup_lv_glyph(role, cp, &gdsc);
+    if (font) {
+        int glyph_mult = mult;
+        if (role == NOTE4_FONT_UI_HERO && font != resolve_primary_lv_font(NOTE4_FONT_UI_HERO)) {
+            glyph_mult *= 2;
+        }
+        int base_adv = (int)gdsc.adv_w;
+        if (base_adv <= 0) base_adv = (gdsc.box_w > 0) ? (int)gdsc.box_w : 10;
+        const int extra_bold = (bold && cp != ' ') ? mult : 0;
+        const int adv = base_adv * glyph_mult + extra_bold;
 
         if (inverted) {
-            note4_canvas_fill_rect(c, x, y, adv * scale, 16 * scale, true);
+            note4_canvas_fill_rect(c, x, y, adv, role_lh, true);
         }
 
         int bpp = 0;
@@ -464,11 +854,14 @@ int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
             gdsc.req_raw_bitmap = 1;
             const uint8_t *bm = (const uint8_t *)gdsc.resolved_font->get_glyph_bitmap(&gdsc, NULL);
             if (bm) {
+                const int font_cell_h = (int)font->line_height * glyph_mult;
+                const int v_center_pad = (role_lh > font_cell_h) ? ((role_lh - font_cell_h) / 2) : 0;
                 const int top_off = ((int)font->line_height - (int)font->base_line) -
                                     (int)gdsc.box_h - (int)gdsc.ofs_y;
                 const int stride_bits = gdsc.stride ? ((int)gdsc.stride * 8) : ((int)gdsc.box_w * bpp);
                 const int maxv = (1 << bpp) - 1;
-                const int thresh = (maxv + 1) / 2;
+                /* High-contrast e-paper ink threshold so anti-aliased Montserrat stems stay crisp & solid */
+                const int thresh = (bpp == 4) ? (bold ? 5 : 6) : ((maxv + 1) / 2);
                 const bool pixel_black = !inverted;
 
                 for (int gy = 0; gy < (int)gdsc.box_h; ++gy) {
@@ -476,120 +869,105 @@ int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
                         const int bit = gy * stride_bits + gx * bpp;
                         const int v = (bm[bit >> 3] >> (8 - bpp - (bit & 7))) & maxv;
                         if (v >= thresh) {
-                            const int dx = x + ((int)gdsc.ofs_x + gx) * scale;
-                            const int dy = y + (top_off + gy) * scale;
-                            if (scale == 1) {
+                            const int dx = x + ((int)gdsc.ofs_x + gx) * glyph_mult;
+                            const int dy = y + v_center_pad + (top_off + gy) * glyph_mult;
+                            if (glyph_mult == 1) {
                                 note4_canvas_set_pixel(c, dx, dy, pixel_black);
+                                if (extra_bold > 0) {
+                                    note4_canvas_set_pixel(c, dx + 1, dy, pixel_black);
+                                }
                             } else {
-                                note4_canvas_fill_rect(c, dx, dy, scale, scale, pixel_black);
+                                note4_canvas_fill_rect(c, dx, dy, glyph_mult + extra_bold,
+                                                       glyph_mult, pixel_black);
                             }
                         }
                     }
                 }
             }
         }
-        return adv * scale;
+        return adv;
+    }
+#else
+    if (cp <= 0x7EU) {
+        const int adv = note4_font_role_codepoint_width(role, cp, bold) * mult;
+        const int m = (role == NOTE4_FONT_UI_HERO) ? (2 * mult) : mult;
+        (void)draw_mono_bitmap_glyph(c, x, y, cp, m, false, bold, inverted);
+        return adv;
+    }
+    if ((cp >= 0x2E80U && cp <= 0x9FFFU) ||
+        (cp >= 0x3000U && cp <= 0x303FU) ||
+        (cp >= 0xF900U && cp <= 0xFAFFU) ||
+        (cp >= 0xFF01U && cp <= 0xFF60U)) {
+        const int adv = note4_font_role_codepoint_width(role, cp, bold) * mult;
+        if (inverted) {
+            note4_canvas_fill_rect(c, x, y, adv, role_lh, true);
+        }
+        note4_canvas_rect(c, x + 1, y + 2, adv - 3, role_lh - 4, !inverted);
+        return adv;
     }
 #endif
 
-    return draw_ascii_glyph(c, x, y, fallback_ascii_codepoint(cp), scale, inverted);
+    const uint32_t fb = fallback_ascii_codepoint(cp);
+    if (fb != cp) {
+        return note4_canvas_draw_role_codepoint(c, x, y, fb, role, mult, bold, inverted);
+    }
+    return draw_mono_bitmap_glyph(c, x, y, '?', mult, false, bold, inverted);
 }
 
-void note4_canvas_draw_char(note4_canvas_t *c, int x, int y, char ch,
-                            int scale, bool inverted)
-{
-    (void)note4_canvas_draw_codepoint(c, x, y, (unsigned char)ch, scale, inverted);
-}
-
-int note4_font_codepoint_styled_width(uint32_t cp, int scale, bool bold)
-{
-    const int base = note4_font_codepoint_width(cp, scale);
-    if (!bold || base <= 0 || cp == ' ') {
-        return base;
-    }
-    return base + 1;
-}
-
-int note4_font_text_n_styled_width(const char *text, size_t len, int scale, bool bold)
-{
-    if (!text || len == 0) return 0;
-    if (!bold) return note4_font_text_n_width(text, len, scale);
-    if (scale < 1) scale = 1;
-    int total = 0;
-    size_t pos = 0;
-    while (pos < len && text[pos] != '\0') {
-        size_t consumed = 0;
-        const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
-        if (consumed == 0) break;
-        total += note4_font_codepoint_styled_width(cp, scale, true);
-        pos += consumed;
-    }
-    return total;
-}
-
-int note4_canvas_draw_codepoint_styled(note4_canvas_t *c, int x, int y, uint32_t cp,
-                                       int scale, bool bold, bool inverted)
-{
-    if (!c) return 0;
-    if (!bold || cp == ' ') {
-        return note4_canvas_draw_codepoint(c, x, y, cp, scale, inverted);
-    }
-    if (scale < 1) scale = 1;
-    const int adv = note4_font_codepoint_styled_width(cp, scale, true);
-    if (inverted) {
-        note4_canvas_fill_rect(c, x, y, adv, 16 * scale, true);
-    }
-    (void)note4_canvas_draw_codepoint(c, x, y, cp, scale, inverted);
-    /* Second foreground strike shifted +1 px horizontally without re-filling background */
-    if (!inverted) {
-        (void)note4_canvas_draw_codepoint(c, x + 1, y, cp, scale, false);
-    }
-    return adv;
-}
-
-int note4_canvas_draw_text_n_styled(note4_canvas_t *c, int x, int y, const char *text,
-                                    size_t len, int scale, bool bold, bool inverted)
+int note4_canvas_draw_role_text_n(note4_canvas_t *c, int x, int y,
+                                  const char *text, size_t len,
+                                  note4_font_role_t role, bool bold, bool inverted)
 {
     if (!c || !text || len == 0) return 0;
-    if (scale < 1) scale = 1;
     int cursor_x = x;
     size_t pos = 0;
     while (pos < len && text[pos] != '\0') {
         size_t consumed = 0;
         const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
         if (consumed == 0) break;
-        cursor_x += note4_canvas_draw_codepoint_styled(c, cursor_x, y, cp, scale, bold, inverted);
+        cursor_x += note4_canvas_draw_role_codepoint(c, cursor_x, y, cp, role, 1, bold, inverted);
         pos += consumed;
     }
     return cursor_x - x;
 }
 
-void note4_canvas_draw_text_n(note4_canvas_t *c, int x, int y, const char *text,
-                              size_t len, int scale, bool inverted)
+int note4_canvas_draw_role_text(note4_canvas_t *c, int x, int y, const char *text,
+                                note4_font_role_t role, bool bold, bool inverted)
 {
-    (void)note4_canvas_draw_text_n_styled(c, x, y, text, len, scale, false, inverted);
+    if (!text) return 0;
+    return note4_canvas_draw_role_text_n(c, x, y, text, strlen(text), role, bold, inverted);
 }
 
-void note4_canvas_draw_text(note4_canvas_t *c, int x, int y, const char *text,
-                            int scale, bool inverted)
+int note4_canvas_draw_role_text_scaled(note4_canvas_t *c, int x, int y, const char *text,
+                                       note4_font_role_t role, int mult, bool bold, bool inverted)
 {
-    if (!text) return;
-    note4_canvas_draw_text_n(c, x, y, text, strlen(text), scale, inverted);
+    if (!c || !text) return 0;
+    if (mult < 1) mult = 1;
+    int cursor_x = x;
+    const size_t len = strlen(text);
+    size_t pos = 0;
+    while (pos < len && text[pos] != '\0') {
+        size_t consumed = 0;
+        const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
+        if (consumed == 0) break;
+        cursor_x += note4_canvas_draw_role_codepoint(c, cursor_x, y, cp, role, mult, bold, inverted);
+        pos += consumed;
+    }
+    return cursor_x - x;
 }
 
-void note4_canvas_draw_text_clipped(note4_canvas_t *c, int x, int y,
-                                    const char *text, int max_px,
-                                    int scale, bool inverted)
+void note4_canvas_draw_role_text_clipped(note4_canvas_t *c, int x, int y,
+                                         const char *text, int max_px,
+                                         note4_font_role_t role, bool bold, bool inverted)
 {
     if (!c || !text || max_px <= 0) return;
-    if (scale < 1) scale = 1;
     const size_t len = strlen(text);
-    if (note4_font_text_n_width(text, len, scale) <= max_px) {
-        note4_canvas_draw_text_n(c, x, y, text, len, scale, inverted);
+    if (note4_font_role_text_n_width(role, text, len, bold) <= max_px) {
+        (void)note4_canvas_draw_role_text_n(c, x, y, text, len, role, bold, inverted);
         return;
     }
 
-    const int ell_w = note4_font_text_width("..", scale);
+    const int ell_w = note4_font_role_text_width(role, "..", bold);
     const int budget = max_px > ell_w ? (max_px - ell_w) : 0;
     int cursor_x = x;
     int used = 0;
@@ -598,68 +976,232 @@ void note4_canvas_draw_text_clipped(note4_canvas_t *c, int x, int y,
         size_t consumed = 0;
         const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
         if (consumed == 0) break;
-        const int gw = note4_font_codepoint_width(cp, scale);
+        const int gw = note4_font_role_codepoint_width(role, cp, bold);
         if (used + gw > budget) break;
-        cursor_x += note4_canvas_draw_codepoint(c, cursor_x, y, cp, scale, inverted);
+        cursor_x += note4_canvas_draw_role_codepoint(c, cursor_x, y, cp, role, 1, bold, inverted);
         used += gw;
         pos += consumed;
     }
     if (max_px >= ell_w) {
-        note4_canvas_draw_text(c, cursor_x, y, "..", scale, inverted);
+        (void)note4_canvas_draw_role_text(c, cursor_x, y, "..", role, bold, inverted);
     }
+}
+
+void note4_canvas_draw_role_text_centered(note4_canvas_t *c, int y, const char *text,
+                                          note4_font_role_t role, bool bold, bool inverted)
+{
+    if (!c || !text) return;
+    const int cw = note4_canvas_width(c);
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
+    const int tw = note4_font_role_text_width(role, text, bold);
+    const int lh = note4_font_role_line_height(role);
+    if (tw > safe_w) {
+        if (inverted) {
+            note4_canvas_fill_round_rect(c, NOTE4_SAFE_PAD_X - 4, y - 2,
+                                         safe_w + 8, lh + 4, 5, true);
+        }
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X, y, text, safe_w, role, bold, inverted);
+        return;
+    }
+    int x = (cw - tw) / 2;
+    if (x < NOTE4_SAFE_PAD_X) x = NOTE4_SAFE_PAD_X;
+    if (inverted) {
+        note4_canvas_fill_round_rect(c, x - 8, y - 2, tw + 16, lh + 4, 5, true);
+    }
+    (void)note4_canvas_draw_role_text(c, x, y, text, role, bold, inverted);
+}
+
+int note4_canvas_draw_pill_badge(note4_canvas_t *c, int right_x, int y,
+                                 const char *text, bool filled_active, bool row_selected)
+{
+    if (!c || !text || text[0] == '\0') return 0;
+
+    /* Simple submenu chevron '>' renders as a crisp vector arrow */
+    if (text[0] == '>' && text[1] == '\0') {
+        const bool fg = !row_selected;
+        const int cx = right_x - 8;
+        const int cy = y + 9;
+        for (int i = 0; i < 4; ++i) {
+            note4_canvas_set_pixel(c, cx + i, cy - 3 + i, fg);
+            note4_canvas_set_pixel(c, cx + i + 1, cy - 3 + i, fg);
+            note4_canvas_set_pixel(c, cx + i, cy + 3 - i, fg);
+            note4_canvas_set_pixel(c, cx + i + 1, cy + 3 - i, fg);
+        }
+        return 12;
+    }
+
+    const int tw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, text, true);
+    const int pill_w = tw + 12;
+    const int pill_h = 18;
+    const int px = right_x - pill_w;
+
+    if (row_selected) {
+        if (filled_active) {
+            /* Bright white pill with bold black text inside black selected card */
+            note4_canvas_fill_round_rect(c, px, y, pill_w, pill_h, 5, false);
+            (void)note4_canvas_draw_role_text(c, px + 6, y + 1, text, NOTE4_FONT_UI_SMALL, true, false);
+        } else {
+            /* Outlined white pill with white text inside black selected card */
+            note4_canvas_round_rect(c, px, y, pill_w, pill_h, 5, false);
+            /* Transparent white-on-black text draw without overwriting rounded corners */
+            size_t pos = 0;
+            const size_t len = strlen(text);
+            int tx = px + 6;
+            while (pos < len) {
+                size_t consumed = 0;
+                const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
+                if (!consumed) break;
+                tx += note4_canvas_draw_role_codepoint(c, tx, y + 1, cp, NOTE4_FONT_UI_SMALL, 1, false, true);
+                pos += consumed;
+            }
+            /* Re-stroke white border cleanly over glyph box fill */
+            note4_canvas_round_rect(c, px, y, pill_w, pill_h, 5, false);
+        }
+    } else {
+        if (filled_active) {
+            /* Tactile solid black pill with white text */
+            note4_canvas_fill_round_rect(c, px, y, pill_w, pill_h, 5, true);
+            size_t pos = 0;
+            const size_t len = strlen(text);
+            int tx = px + 6;
+            while (pos < len) {
+                size_t consumed = 0;
+                const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
+                if (!consumed) break;
+                tx += note4_canvas_draw_role_codepoint(c, tx, y + 1, cp, NOTE4_FONT_UI_SMALL, 1, true, true);
+                pos += consumed;
+            }
+            /* Round white outer mask corners */
+            note4_canvas_set_pixel(c, px, y, false);
+            note4_canvas_set_pixel(c, px + pill_w - 1, y, false);
+            note4_canvas_set_pixel(c, px, y + pill_h - 1, false);
+            note4_canvas_set_pixel(c, px + pill_w - 1, y + pill_h - 1, false);
+        } else {
+            /* Clean outlined pill on white background */
+            note4_canvas_fill_round_rect(c, px, y, pill_w, pill_h, 5, false);
+            note4_canvas_round_rect(c, px, y, pill_w, pill_h, 5, true);
+            (void)note4_canvas_draw_role_text(c, px + 6, y + 1, text, NOTE4_FONT_UI_SMALL, false, false);
+        }
+    }
+    return pill_w;
+}
+
+/* ---------------- Scale-Based Compatibility Wrappers ---------------- */
+
+int note4_font_codepoint_width(uint32_t cp, int scale)
+{
+    return note4_font_role_codepoint_width(role_for_scale(scale), cp, false);
+}
+
+int note4_font_codepoint_styled_width(uint32_t cp, int scale, bool bold)
+{
+    return note4_font_role_codepoint_width(role_for_scale(scale), cp, bold);
+}
+
+int note4_font_char_width(char ch, int scale)
+{
+    return note4_font_codepoint_width((unsigned char)ch, scale);
+}
+
+int note4_font_text_n_width(const char *text, size_t len, int scale)
+{
+    return note4_font_role_text_n_width(role_for_scale(scale), text, len, false);
+}
+
+int note4_font_text_n_styled_width(const char *text, size_t len, int scale, bool bold)
+{
+    return note4_font_role_text_n_width(role_for_scale(scale), text, len, bold);
+}
+
+int note4_font_text_width(const char *text, int scale)
+{
+    return note4_font_role_text_width(role_for_scale(scale), text, false);
+}
+
+int note4_font_line_height(int scale)
+{
+    return note4_font_role_line_height(role_for_scale(scale));
+}
+
+int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                int scale, bool inverted)
+{
+    return note4_canvas_draw_role_codepoint(c, x, y, cp, role_for_scale(scale), 1, false, inverted);
+}
+
+int note4_canvas_draw_codepoint_styled(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                       int scale, bool bold, bool inverted)
+{
+    return note4_canvas_draw_role_codepoint(c, x, y, cp, role_for_scale(scale), 1, bold, inverted);
+}
+
+void note4_canvas_draw_char(note4_canvas_t *c, int x, int y, char ch,
+                            int scale, bool inverted)
+{
+    (void)note4_canvas_draw_codepoint(c, x, y, (unsigned char)ch, scale, inverted);
+}
+
+int note4_canvas_draw_text_n_styled(note4_canvas_t *c, int x, int y, const char *text,
+                                    size_t len, int scale, bool bold, bool inverted)
+{
+    return note4_canvas_draw_role_text_n(c, x, y, text, len, role_for_scale(scale), bold, inverted);
+}
+
+void note4_canvas_draw_text_n(note4_canvas_t *c, int x, int y, const char *text,
+                              size_t len, int scale, bool inverted)
+{
+    (void)note4_canvas_draw_role_text_n(c, x, y, text, len, role_for_scale(scale), false, inverted);
+}
+
+void note4_canvas_draw_text(note4_canvas_t *c, int x, int y, const char *text,
+                            int scale, bool inverted)
+{
+    (void)note4_canvas_draw_role_text(c, x, y, text, role_for_scale(scale), false, inverted);
+}
+
+void note4_canvas_draw_text_clipped(note4_canvas_t *c, int x, int y,
+                                    const char *text, int max_px,
+                                    int scale, bool inverted)
+{
+    note4_canvas_draw_role_text_clipped(c, x, y, text, max_px, role_for_scale(scale), false, inverted);
 }
 
 void note4_canvas_draw_text_centered(note4_canvas_t *c, int y, const char *text,
                                      int scale, bool inverted)
 {
-    if (!c || !text) return;
-    const int cw = note4_canvas_width(c);
-    const int tw = note4_font_text_width(text, scale);
-    if (tw > cw - 8) {
-        if (inverted) {
-            note4_canvas_fill_rect(c, 2, y - 1, cw - 4, 16 * (scale < 1 ? 1 : scale) + 2, true);
-        }
-        note4_canvas_draw_text_clipped(c, 4, y, text, cw - 8, scale, inverted);
-        return;
-    }
-    int x = (cw - tw) / 2;
-    if (x < 0) x = 0;
-    if (inverted) {
-        note4_canvas_fill_rect(c, x - 4, y - 1, tw + 8, 16 * (scale < 1 ? 1 : scale) + 2, true);
-    }
-    note4_canvas_draw_text(c, x, y, text, scale, inverted);
+    note4_canvas_draw_role_text_centered(c, y, text, role_for_scale(scale), false, inverted);
 }
 
 const char *note4_orient_menu_hint(note4_rotation_t rot)
 {
     switch (rot & 3) {
-        case NOTE4_ROT_90:  return "Top L/R: Move | Front OK: Sel";
-        case NOTE4_ROT_180: return "Left Up/Dn: Move  |  Front OK: Select";
-        case NOTE4_ROT_270: return "Bot L/R: Move | Front OK: Sel";
+        case NOTE4_ROT_90:  return "Top L/R: Move  ·  OK: Select";
+        case NOTE4_ROT_180: return "Left Up/Dn: Move  ·  OK: Select";
+        case NOTE4_ROT_270: return "Bot L/R: Move  ·  OK: Select";
         case NOTE4_ROT_0:
-        default:            return "Right Up/Dn: Move  |  Front OK: Select";
+        default:            return "Right Up/Dn: Move  ·  OK: Select";
     }
 }
 
 const char *note4_orient_muse_hint(note4_rotation_t rot)
 {
     switch (rot & 3) {
-        case NOTE4_ROT_90:  return "OK:Face/Txt Hold:Talk 2x:Book";
-        case NOTE4_ROT_180: return "OK:Face/Txt | Hold:Talk | 2x:Book";
-        case NOTE4_ROT_270: return "OK:Face/Txt Hold:Talk 2x:Book";
+        case NOTE4_ROT_90:
+        case NOTE4_ROT_270: return "OK: Face/Text · Hold: Talk · 2x: Book";
+        case NOTE4_ROT_180:
         case NOTE4_ROT_0:
-        default:            return "OK:Face/Txt | Hold:Talk | 2x:Book";
+        default:            return "OK: Face/Text  ·  Hold OK: Talk  ·  2xOK: eBook";
     }
 }
 
 const char *note4_orient_reader_hint(note4_rotation_t rot)
 {
     switch (rot & 3) {
-        case NOTE4_ROT_90:  return "Top L/R:Pg | 2xOK:Muse | L+OK:Menu";
-        case NOTE4_ROT_180: return "L-Up/Dn:Page | 2xOK:Muse | L-Up+OK:Menu";
-        case NOTE4_ROT_270: return "Bot L/R:Pg | 2xOK:Muse | L+OK:Menu";
+        case NOTE4_ROT_90:  return "L/R:Pg · Hold OK:Ask · 2xOK:Muse";
+        case NOTE4_ROT_180: return "Up/Dn:Page · Hold OK:Ask · 2xOK:Muse";
+        case NOTE4_ROT_270: return "L/R:Pg · Hold OK:Ask · 2xOK:Muse";
         case NOTE4_ROT_0:
-        default:            return "R-Up/Dn:Page | 2xOK:Muse | R-Up+OK:Menu";
+        default:            return "Up/Dn:Page · Hold OK:Ask · 2xOK:Muse";
     }
 }
 

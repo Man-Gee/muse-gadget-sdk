@@ -303,7 +303,14 @@ static void place_tall(bool clock)
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     const int max_face_lines = (ph > pw) ? 4 : 3;
     if (s_tall.lines > max_face_lines) {
-        s_tall.lines = max_face_lines;   /* keep bottom transcript card clear of Muse's face */
+        s_tall.lines = max_face_lines;
+    }
+    if (s_tall.x < 12) {
+        s_tall.x = 12;
+        s_tall.w = pw - 24;
+    }
+    if (s_tall.bottom > ph - 10) {
+        s_tall.bottom = ph - 10;
     }
 #endif
     s_tall_placed = true;

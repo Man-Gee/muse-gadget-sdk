@@ -1,18 +1,6 @@
 /*
- * ZecTrix NOTE4 Unified Mode, Menu, Multi-Turn Conversation History & EPUB Controller
- *
- * Implements:
- * - Non-blocking event dispatch (`poll_buttons` & `on_ws_command` never block on SPI
- *   e-paper refreshes or flash I/O; all NVS/LittleFS saves and SSD2683 display
- *   refreshes run exclusively on `epd_worker_task`'s 8 KB internal SRAM stack)
- * - Unified UP+OK Menu (consistent across Muse Mode & eBook Mode, Item #1 = Switch Mode,
- *   1-press = 1-item without hold auto-repeat, zero right-edge cutoff in 300x400 vertical
- *   modes, true physical button footer, Clear Chat History, and Menu Power Off)
- * - Default enhanced `FACE` layout (1:1 aspect ratio in 0/90/180/270 deg, vertical Volume Bar,
- *   and 20-second readable bottom CJK/English transcript card)
- * - Scrollable multi-turn `TEXT` white-paper conversation history preserving past turns and
- *   untruncated long structured Markdown responses (headings, numbered lists, bullets, CJK)
- * - `display.show_text` & `device.set_mode` gadget commands + offline LittleFS EPUB reader
+ * ZecTrix NOTE4 Unified Mode, Proportional Companion UI, Rich Markdown Chat,
+ * Context-Aware eBook Reader, Interactive Checklist, Two-Way NFC & Standby Clock
  */
 #include "note4_companion.h"
 
@@ -24,6 +12,7 @@
 #include <dirent.h>
 #include <string>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <vector>
 
 #include "driver/gpio.h"
@@ -37,14 +26,24 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+#ifndef CONFIG_NOTE4_UPLOAD_SERVER_PORT
+#define CONFIG_NOTE4_UPLOAD_SERVER_PORT 80
+#endif
+#ifndef CONFIG_NOTE4_FEATURE_NFC_PORTAL
+#define CONFIG_NOTE4_FEATURE_NFC_PORTAL 1
+#endif
 
 extern "C" {
 #include "muse_audio.h"
 #include "muse_link.h"
 #include "muse_menu.h"
 #include "muse_settings.h"
+#include "muse_spk_dsp.h"
 #include "muse_state.h"
 #include "muse_ui.h"
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+bool muse_subs_band_shown(void);
+#endif
 
 void note4_board_request_native_menu(void);
 void note4_board_notify_epd(void);
@@ -53,6 +52,7 @@ void note4_board_request_lvgl_full_refresh(void);
 
 #include "note4_epub.h"
 #include "note4_http_server.h"
+#include "note4_nfc_nt3h.h"
 #include "note4_pins.h"
 #include "note4_rtc_pcf8563.h"
 #include "note4_text_layout.h"
@@ -77,21 +77,35 @@ const char *kChatHistoryPath = "/files/chat_history.log";
 
 constexpr size_t kMaxBookmarks = 12;
 constexpr size_t kMaxChatMessages = 32;
-constexpr size_t kMaxSingleMsgBytes = 24576;     /* 24 KB per structured response */
-constexpr size_t kMaxTotalChatBytes = 65536;     /* 64 KB in-memory history */
-constexpr size_t kMaxPersistedChatBytes = 16384; /* 16 KB persisted across reboots */
+constexpr size_t kMaxSingleMsgBytes = 24576;
+constexpr size_t kMaxTotalChatBytes = 65536;
+constexpr size_t kMaxPersistedChatBytes = 16384;
+
+constexpr int kHeaderRuleY = 31;
+constexpr int kBodyTopY = 36;
+constexpr int kFooterHeight = 27;
+
+/* Preset UTC timezone offsets in minutes (default +480 = UTC+8 Hong Kong) */
+constexpr int16_t kTzPresetsMin[] = {
+    -720, -600, -540, -480, -420, -360, -300, -240, -180,
+       0,   60,  120,  180,  240,  330,  420,  480,  540,  600,  720
+};
+constexpr size_t kNumTzPresets = sizeof(kTzPresetsMin) / sizeof(kTzPresetsMin[0]);
+
+constexpr uint8_t kStandbyOptionsMin[] = { 0, 3, 5, 15 };
+constexpr size_t kNumStandbyOptions = sizeof(kStandbyOptionsMin) / sizeof(kStandbyOptionsMin[0]);
 
 enum class OverlayView : uint8_t {
-    kNone = 0,          /* Showing primary mode (Muse Face/Transcript OR eBook Reader) */
-    kMainMenu,          /* Unified UP+OK Menu (Item 0 = Switch Mode) */
-    kVolumeAdjust,      /* Inline Volume UP/DOWN slider */
-    kTocPicker,         /* eBook Table of Contents */
-    kBookmarks,         /* eBook Bookmarks */
-    kLibraryPicker,     /* /files eBook Picker */
-    kDeskStatusMemo,    /* Wi-Fi IP, Battery, Clock & Sticky Memo */
-    kPomodoro,          /* 25/5 Focus Timer */
-    kAgentInfoCard,     /* Multi-page text card pushed via `display.show_text` */
-    kPowerOffConfirm,   /* Confirm hardware shutdown */
+    kNone = 0,
+    kMainMenu,
+    kVolumeAdjust,
+    kTocPicker,
+    kBookmarks,
+    kLibraryPicker,
+    kDeskStatusMemo,
+    kPomodoro,
+    kAgentInfoCard,
+    kPowerOffConfirm,
 };
 
 enum class MenuAction : uint8_t {
@@ -102,13 +116,17 @@ enum class MenuAction : uint8_t {
     kFontScale,
     kSpeakerToggle,
     kVolumeAdjust,
+    kVoiceBoostToggle,
+    kMuseScreenStyleToggle,
     kUserTranscriptToggle,
     kAgentTranscriptToggle,
     kMutedAutoTranscriptToggle,
-    kMuseScreenStyleToggle,
+    kSaveReplyToBooks,
     kClearChatHistory,
     kRotateScreen,
     kDeskStatusMemo,
+    kStandbyTimeout,
+    kTimezoneOffset,
     kPomodoro,
     kCleanEink,
     kOpenNativeMuseMenu,
@@ -120,6 +138,7 @@ struct MenuEntry {
     MenuAction action;
     std::string label;
     std::string badge;
+    bool badge_filled = false;
 };
 
 struct SavedBookProgress {
@@ -148,7 +167,6 @@ note4_rotation_apply_cb_t s_rot_cb = nullptr;
 note4_power_off_cb_t s_power_off_cb = nullptr;
 bool s_storage_mounted = false;
 
-/* PSRAM-allocated 15 KB canvases to preserve internal DMA SRAM for image downloads */
 note4_canvas_t *s_comp_canvas = nullptr;
 note4_canvas_t *s_last_muse_canvas = nullptr;
 
@@ -157,13 +175,17 @@ OverlayView s_overlay = OverlayView::kNone;
 note4_rotation_t s_rotation = NOTE4_ROT_0;
 int s_font_scale = 1;
 
-/* Muse Transcript & UI preferences (persisted in NVS & configurable in Menu).
- * Default layout is FACE (`false`): cute Muse Pixel Avatar + larger top/bottom icons
- * + live vertical Volume Bar + bottom CJK/English transcript card. */
 bool s_show_user_tx = true;
 bool s_show_agent_tx = true;
 bool s_auto_tx_when_muted = true;
 bool s_muse_transcript_screen = false;
+bool s_voice_boost_on = true;
+int16_t s_tz_offset_min = 480; /* Default UTC+8 (Hong Kong) */
+uint8_t s_standby_minutes = 5; /* Default 5-min zero-mW Standby Desk Clock */
+bool s_standby_active = false;
+int s_last_standby_min = -1;
+int64_t s_last_user_activity_ms = 0;
+
 bool s_native_muse_menu_active = false;
 int64_t s_native_menu_grace_until_ms = 0;
 
@@ -171,6 +193,7 @@ int64_t s_native_menu_grace_until_ms = 0;
 bool s_comp_needs_render = false;
 bool s_comp_force_full = false;
 bool s_pending_prefs_save = false;
+bool s_pending_spk_dsp_save = false;
 bool s_pending_book_save = false;
 bool s_pending_bookmarks_save = false;
 bool s_pending_memo_save = false;
@@ -182,7 +205,15 @@ bool s_pending_reflow_chapter = false;
 bool s_pending_scan_library = false;
 bool s_pending_hide_lvgl_image = false;
 
-/* Multi-turn Muse conversation history & pagination state */
+/* Deferred Save-to-Books file write (safe from PSRAM-stack gadget commands) */
+bool s_pending_save_note = false;
+bool s_pending_save_note_open = false;
+std::string s_pending_save_note_path;
+std::string s_pending_save_note_body;
+uint32_t s_note_seq = 1;
+int64_t s_saved_badge_until_ms = 0;
+
+/* Multi-turn Muse conversation history & Rich Markdown pagination */
 std::vector<ChatHistoryItem> s_chat_history;
 bool s_listening_turn_open = false;
 bool s_turn_has_user_entry = false;
@@ -190,14 +221,12 @@ uint16_t s_ble_subs_reply_id = 0;
 bool s_ble_subs_have_id = false;
 std::string s_ble_subs_accum;
 
-std::string s_chat_doc;
-std::vector<size_t> s_chat_pages;
+note4::MdDocumentLayout s_chat_md_doc;
 size_t s_chat_page_idx = 0;
-size_t s_latest_turn_start_ofs = 0;
 bool s_chat_doc_dirty = true;
 bool s_chat_user_scrolled = false;
 int s_chat_doc_width_px = 0;
-int s_chat_doc_lines = 0;
+int s_chat_doc_height_px = 0;
 uint32_t s_last_caption_ver = 0;
 int s_last_muse_mode = -1;
 int s_last_vol_drawn = -1;
@@ -207,11 +236,17 @@ int64_t s_vol_toast_until_ms = 0;
 int64_t s_last_muse_draw_ms = 0;
 bool s_muse_dirty = true;
 
+/* Context-Aware eBook Push-to-Talk state */
+bool s_ebook_voice_active = false;
+int64_t s_ebook_voice_hide_ms = 0;
+int64_t s_ebook_audio_allow_until_ms = 0;
+std::string s_ebook_voice_reply;
+
 /* Agent `display.show_image` / `display.draw_file` tracking */
 volatile bool s_muse_image_active = false;
 volatile int64_t s_muse_image_until_ms = 0;
 
-/* Agent `display.show_markdown` / `display.show_text` Full-Screen Rich Markdown state */
+/* Agent `display.show_markdown` / `display.show_text` state */
 std::string s_info_title;
 std::string s_info_raw_md;
 note4::MdDocumentLayout s_md_doc;
@@ -230,8 +265,18 @@ std::vector<std::string> s_library_paths;
 std::vector<MenuEntry> s_menu_entries;
 size_t s_menu_cursor = 0;
 
-/* Sticky Memo & Power cache */
-std::string s_memo_text = "No desk memo yet.\nAsk Muse to show text on screen, or visit http://<NOTE4-IP>/ to post a sticky note.";
+/* Desk Sticky Memo & Interactive Checklist state */
+std::string s_memo_text =
+    "- [ ] Tap phone to NFC or open Web Portal\n"
+    "- [ ] Ask Muse to push Markdown checklists\n"
+    "- [ ] Double-press **OK** for eBook Reader";
+note4::MdDocumentLayout s_memo_md_doc;
+size_t s_memo_cursor = 0;
+size_t s_memo_page_idx = 0;
+std::string s_memo_banner;
+int64_t s_memo_banner_until_ms = 0;
+int64_t s_last_nfc_poll_ms = 0;
+
 int s_bat_pct = -1;
 int s_bat_mv = 0;
 bool s_bat_charging = false;
@@ -272,6 +317,75 @@ void RequestRenderLocked(bool force_full)
     note4_board_notify_epd();
 }
 
+bool GetLocalBrokenTime(struct tm *out_tm, bool *out_synced = nullptr)
+{
+    const time_t now = std::time(nullptr);
+    const bool synced = (now >= 1735689600);
+    if (out_synced) *out_synced = synced;
+    if (!synced) {
+        if (out_tm) std::memset(out_tm, 0, sizeof(*out_tm));
+        return false;
+    }
+    const time_t local_ep = now + static_cast<time_t>(s_tz_offset_min) * 60;
+    gmtime_r(&local_ep, out_tm);
+    return true;
+}
+
+void FormatTzBadge(int tz_min, char *out, size_t cap)
+{
+    const int sign = tz_min < 0 ? -1 : 1;
+    const int abs_m = std::abs(tz_min);
+    const int hh = abs_m / 60;
+    const int mm = abs_m % 60;
+    if (mm == 0) {
+        std::snprintf(out, cap, "UTC%+d", sign * hh);
+    } else {
+        std::snprintf(out, cap, "UTC%+d:%02d", sign * hh, mm);
+    }
+}
+
+const char *WeekdayShort(int wday)
+{
+    static const char *kDays[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    return (wday >= 0 && wday < 7) ? kDays[wday] : "";
+}
+
+std::string StripInjectedEbookContextPrefix(const char *utf8)
+{
+    if (!utf8) return std::string();
+    static const char kTag[] = "[eBook Context:";
+    if (std::strncmp(utf8, kTag, sizeof(kTag) - 1) == 0) {
+        const char *end = std::strstr(utf8, "]\n");
+        if (end) {
+            end += 2;
+            while (*end == '\n' || *end == ' ') ++end;
+            return std::string(end);
+        }
+    }
+    return std::string(utf8);
+}
+
+std::string SanitizeSlug(const char *title)
+{
+    std::string slug;
+    if (title) {
+        for (size_t i = 0; title[i] != '\0' && slug.size() < 28; ++i) {
+            const unsigned char c = static_cast<unsigned char>(title[i]);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                slug.push_back(static_cast<char>(c));
+            } else if (c >= 'A' && c <= 'Z') {
+                slug.push_back(static_cast<char>(c - 'A' + 'a'));
+            } else if ((c == ' ' || c == '-' || c == '_') &&
+                       !slug.empty() && slug.back() != '-') {
+                slug.push_back('-');
+            }
+        }
+    }
+    while (!slug.empty() && slug.back() == '-') slug.pop_back();
+    if (slug.empty()) slug = "muse-note";
+    return slug;
+}
+
 void TrimChatHistoryLocked()
 {
     if (!s_chat_history.empty() && s_chat_history.back().text.size() > kMaxSingleMsgBytes) {
@@ -292,7 +406,6 @@ void TrimChatHistoryLocked()
            (s_chat_history.size() > 2 && total_bytes > kMaxTotalChatBytes)) {
         total_bytes -= s_chat_history.front().text.size();
         s_chat_history.erase(s_chat_history.begin());
-        /* Evict paired assistant reply together if an orphan assistant header sits at index 0 */
         if (!s_chat_history.empty() && !s_chat_history.front().is_user && s_chat_history.size() > 1) {
             total_bytes -= s_chat_history.front().text.size();
             s_chat_history.erase(s_chat_history.begin());
@@ -308,7 +421,6 @@ void SaveChatHistoryToDiskNow()
         return;
     }
 
-    /* Persist most recent complete messages up to kMaxPersistedChatBytes */
     size_t bytes = 0;
     size_t start_idx = s_chat_history.size();
     while (start_idx > 0) {
@@ -395,11 +507,43 @@ void SaveCorePrefsToNvsNow()
     nvs_set_u8(h, "atx", s_show_agent_tx ? 1 : 0);
     nvs_set_u8(h, "mtx", s_auto_tx_when_muted ? 1 : 0);
     nvs_set_u8(h, "mlay", s_muse_transcript_screen ? 1 : 0);
+    nvs_set_u8(h, "stby", s_standby_minutes);
+    nvs_set_i16(h, "tz_min", s_tz_offset_min);
     nvs_set_str(h, "book", s_active_book_path.c_str());
     nvs_set_u32(h, "chap", static_cast<uint32_t>(s_chapter_idx));
     nvs_set_u32(h, "ofs", static_cast<uint32_t>(s_char_offset));
     nvs_commit(h);
     nvs_close(h);
+}
+
+void EnsureNote4SpeakerDspTuning()
+{
+    bool has_saved = false;
+    nvs_handle_t h;
+    if (nvs_open("muse_spk", NVS_READONLY, &h) == ESP_OK) {
+        size_t len = 0;
+        if (nvs_get_blob(h, "dsp", nullptr, &len) == ESP_OK && len == MUSE_SPK_DSP_BLOB_LEN) {
+            has_saved = true;
+        }
+        nvs_close(h);
+    }
+    if (!has_saved) {
+        /* Tuned for ZecTrix NOTE4's compact front speaker chamber:
+         * 320 Hz 4th-order Butterworth HPF removes sub-resonance mud while keeping
+         * warm vocal fundamentals; -28 dBFS 3.5:1 compressor + 14 dB makeup + -1 dBFS limiter. */
+        muse_spk_dsp_cfg_t cfg;
+        muse_spk_dsp_defaults(&cfg);
+        cfg.hpf_hz = 320.0f;
+        cfg.thr_db = -28.0f;
+        cfg.ratio = 3.5f;
+        cfg.makeup_db = 14.0f;
+        cfg.ceil_db = -1.0f;
+        muse_spk_dsp_set(&cfg);
+        muse_spk_dsp_enable(true);
+    }
+    bool dsp_on = true;
+    muse_spk_dsp_config(nullptr, &dsp_on, nullptr);
+    s_voice_boost_on = dsp_on;
 }
 
 void SaveBookProgressToNvsNow()
@@ -499,7 +643,10 @@ void LoadMemoFromDisk()
     std::string raw(static_cast<size_t>(sb.st_size), '\0');
     const size_t got = std::fread(&raw[0], 1, raw.size(), fp);
     std::fclose(fp);
-    s_memo_text = note4::FormatStructuredMarkdown(raw.data(), got, NOTE4_DO_TRANSLIT);
+    std::string norm = note4::NormalizeMarkdownPreservingSyntax(raw.data(), got, NOTE4_DO_TRANSLIT);
+    if (!norm.empty()) {
+        s_memo_text = std::move(norm);
+    }
 }
 
 void ScanLibraryFiles()
@@ -517,6 +664,7 @@ void ScanLibraryFiles()
         if (ent->d_name[0] == '.') continue;
         std::string name(ent->d_name);
         if (name.size() > 4 && name.substr(name.size() - 4) == ".tmp") continue;
+        if (name.size() > 5 && name.substr(name.size() - 5) == ".part") continue;
         s_library_paths.push_back("/files/books/" + name);
     }
     closedir(dir);
@@ -530,11 +678,8 @@ note4::PageMetrics CurrentReaderMetrics()
     const int cw = note4_canvas_width(s_comp_canvas);
     const int ch = note4_canvas_height(s_comp_canvas);
     m.font_scale = s_font_scale;
-    const int pad_x = 8;
-    const int header_h = 21;
-    const int footer_h = 22;
-    m.max_width_px = cw - pad_x * 2;
-    const int usable_h = ch - header_h - footer_h - 4;
+    m.max_width_px = cw - NOTE4_SAFE_PAD_X * 2;
+    const int usable_h = ch - kBodyTopY - kFooterHeight - 4;
     m.max_lines = std::max(1, usable_h / note4_font_line_height(s_font_scale));
     return m;
 }
@@ -544,26 +689,14 @@ void CurrentFullScreenMdArea(int *out_w, int *out_h)
     note4_canvas_set_rotation(s_comp_canvas, s_rotation);
     const int cw = note4_canvas_width(s_comp_canvas);
     const int ch = note4_canvas_height(s_comp_canvas);
-    /* True full-screen Markdown canvas: 6 px top margin down to 18 px micro-footer */
-    *out_w = cw - 16;
-    *out_h = ch - 6 - 19;
-}
-
-note4::PageMetrics CurrentChatMetricsLocked(int top_y, int bottom_limit)
-{
-    note4::PageMetrics m;
-    note4_canvas_set_rotation(s_comp_canvas, s_rotation);
-    const int cw = note4_canvas_width(s_comp_canvas);
-    m.font_scale = 1;
-    m.max_width_px = cw - 16;
-    m.max_lines = std::max(2, (bottom_limit - top_y) / note4_font_line_height(1));
-    return m;
+    *out_w = cw - NOTE4_SAFE_PAD_X * 2;
+    *out_h = ch - NOTE4_SAFE_PAD_Y - 24;
 }
 
 void ReflowInfoCard()
 {
-    int md_w = 384;
-    int md_h = 275;
+    int md_w = 376;
+    int md_h = 268;
     CurrentFullScreenMdArea(&md_w, &md_h);
     note4::LayoutRichMarkdown(s_info_raw_md.data(), s_info_raw_md.size(),
                               md_w, md_h, &s_md_doc);
@@ -652,7 +785,6 @@ bool MusePairedReady()
 {
     const muse_link_state_t st = muse_link_state();
     if (st == MUSE_LINK_PAIRING || st == MUSE_LINK_CONFIRM) {
-        /* Always yield to LVGL during active BLE setup / button confirm prompt */
         return false;
     }
     return muse_link_token_stored() ||
@@ -691,30 +823,97 @@ void SyncMuseCaptionPageSize()
     const int cw = note4_canvas_width(s_comp_canvas);
     const int ch = note4_canvas_height(s_comp_canvas);
     if (s_muse_transcript_screen) {
-        const int latin_cols = std::max(28, (cw - 16) / 7);
-        const int cjk_cols = std::max(14, (cw - 16) / 16);
-        const int lines = std::max(4, (ch - 52) / 18);
+        const int latin_cols = std::max(28, (cw - NOTE4_SAFE_PAD_X * 2) / 8);
+        const int cjk_cols = std::max(14, (cw - NOTE4_SAFE_PAD_X * 2) / 16);
+        const int lines = std::max(4, (ch - 64) / 20);
         muse_state_set_page(latin_cols, lines);
         muse_state_set_latin_page(latin_cols, lines);
         muse_state_set_cjk_page(cjk_cols, lines);
     } else {
         const bool portrait = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270);
         const int lines = portrait ? 5 : 3;
-        const int latin_cols = std::max(24, (cw - 24) / 8);
-        const int cjk_cols = std::max(12, (cw - 24) / 16);
+        const int latin_cols = std::max(24, (cw - 28) / 8);
+        const int cjk_cols = std::max(12, (cw - 28) / 16);
         muse_state_set_page(latin_cols, lines);
         muse_state_set_latin_page(latin_cols, lines);
         muse_state_set_cjk_page(cjk_cols, lines);
     }
 }
 
-void RebuildChatDocumentLocked(const note4::PageMetrics &pm, muse_mode_t mm)
+bool HasSavableAssistantReplyLocked(std::string *out_title, std::string *out_md)
+{
+    if (s_overlay == OverlayView::kAgentInfoCard && !s_info_raw_md.empty()) {
+        if (out_title) *out_title = s_info_title.empty() ? "Muse Note" : s_info_title;
+        if (out_md) *out_md = s_info_raw_md;
+        return true;
+    }
+    for (size_t i = s_chat_history.size(); i > 0; --i) {
+        const auto &it = s_chat_history[i - 1];
+        if (!it.is_user && !it.text.empty()) {
+            if (out_title) {
+                std::string t = "Muse Reply";
+                if (i >= 2 && s_chat_history[i - 2].is_user && !s_chat_history[i - 2].text.empty()) {
+                    t = s_chat_history[i - 2].text.substr(0, 32);
+                }
+                *out_title = t;
+            }
+            if (out_md) *out_md = it.text;
+            return true;
+        }
+    }
+    return false;
+}
+
+void QueueSaveNoteLocked(const char *title,
+                         const char *markdown_utf8,
+                         bool open_in_reader,
+                         char *out_saved_path,
+                         size_t path_cap)
+{
+    struct tm tmv;
+    bool synced = false;
+    GetLocalBrokenTime(&tmv, &synced);
+
+    const std::string slug = SanitizeSlug(title);
+    char fname[96];
+    if (synced) {
+        std::snprintf(fname, sizeof(fname), "/files/books/%04d%02d%02d-%02d%02d-%s.md",
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                      tmv.tm_hour, tmv.tm_min, slug.c_str());
+    } else {
+        std::snprintf(fname, sizeof(fname), "/files/books/note-%03u-%s.md",
+                      static_cast<unsigned>(s_note_seq++), slug.c_str());
+    }
+
+    std::string full_md;
+    const char *lead = markdown_utf8 ? markdown_utf8 : "";
+    while (*lead == ' ' || *lead == '\n' || *lead == '\r') ++lead;
+    if (title && title[0] != '\0' && *lead != '#') {
+        full_md.append("# ");
+        full_md.append(title);
+        full_md.append("\n\n");
+    }
+    if (markdown_utf8) {
+        full_md.append(markdown_utf8);
+    }
+    full_md.push_back('\n');
+
+    s_pending_save_note_path = fname;
+    s_pending_save_note_body = std::move(full_md);
+    s_pending_save_note_open = open_in_reader;
+    s_pending_save_note = true;
+    if (out_saved_path && path_cap > 0) {
+        std::snprintf(out_saved_path, path_cap, "%s", fname);
+    }
+    note4_board_notify_epd();
+}
+
+void RebuildChatMarkdownLocked(int avail_w, int avail_h, muse_mode_t mm)
 {
     const bool eff_agent = IsEffectiveAgentTranscriptOn();
-    s_chat_doc.clear();
-    s_latest_turn_start_ofs = 0;
+    std::string md;
+    std::string prefix_before_latest;
 
-    /* Locate start index of the most recent visible turn */
     size_t latest_turn_idx = s_chat_history.size();
     for (size_t i = s_chat_history.size(); i > 0; --i) {
         const auto &it = s_chat_history[i - 1];
@@ -724,7 +923,6 @@ void RebuildChatDocumentLocked(const note4::PageMetrics &pm, muse_mode_t mm)
         }
         if (!it.is_user && eff_agent && !it.text.empty()) {
             latest_turn_idx = i - 1;
-            /* Keep scanning one slot earlier in case its paired `You:` precedes it */
             if (i >= 2 && s_chat_history[i - 2].is_user &&
                 s_show_user_tx && !s_chat_history[i - 2].text.empty()) {
                 latest_turn_idx = i - 2;
@@ -741,62 +939,87 @@ void RebuildChatDocumentLocked(const note4::PageMetrics &pm, muse_mode_t mm)
         if (it.is_user && !s_show_user_tx) continue;
         if (!it.is_user && !eff_agent) continue;
 
+        if (i == latest_turn_idx) {
+            prefix_before_latest = md;
+        }
+
         if (any_written) {
             if (it.is_user || !prev_was_user) {
-                s_chat_doc.append("\n------------------------\n");
+                md.append("\n\n---\n\n");
             } else {
-                s_chat_doc.push_back('\n');
+                md.append("\n\n");
             }
         }
 
-        if (i == latest_turn_idx) {
-            s_latest_turn_start_ofs = s_chat_doc.size();
-        }
-
         if (it.is_user) {
-            s_chat_doc.append(it.is_final ? "> You: " : "> You...: ");
-            s_chat_doc.append(it.text);
+            md.append(it.is_final ? "> **You:** " : "> **You...:** ");
+            /* Keep user prompt inside blockquote lines cleanly */
+            for (char ch : it.text) {
+                md.push_back(ch);
+                if (ch == '\n') md.append("> ");
+            }
             prev_was_user = true;
         } else {
-            const bool multi_line =
-                (it.text.find('\n') != std::string::npos) || (it.text.size() > 52);
-            s_chat_doc.append(multi_line ? "Muse:\n" : "Muse: ");
-            s_chat_doc.append(it.text);
+            const bool starts_block =
+                (!it.text.empty() &&
+                 (it.text[0] == '#' || it.text[0] == '-' ||
+                  it.text[0] == '*' || it.text[0] == '|' ||
+                  it.text[0] == '`' || it.text[0] == '>')) ||
+                (it.text.find('\n') != std::string::npos);
+            if (starts_block) {
+                md.append("**Muse:**\n\n");
+            } else {
+                md.append("**Muse:** ");
+            }
+            md.append(it.text);
             prev_was_user = false;
         }
         any_written = true;
     }
 
     if (mm == MUSE_MODE_LISTENING && s_show_user_tx && !s_turn_has_user_entry) {
-        if (any_written) {
-            s_chat_doc.append("\n------------------------\n");
-        }
-        s_latest_turn_start_ofs = s_chat_doc.size();
-        s_chat_doc.append("> You...: (Listening... release OK to send)");
+        prefix_before_latest = md;
+        if (any_written) md.append("\n\n---\n\n");
+        md.append("> **You...:** Listening — release OK to send");
         any_written = true;
     } else if (mm == MUSE_MODE_THINKING && eff_agent &&
                !s_chat_history.empty() && s_chat_history.back().is_user) {
-        if (any_written) {
-            s_chat_doc.push_back('\n');
-        }
-        s_chat_doc.append("Muse: (Thinking...)");
+        if (any_written) md.append("\n\n");
+        md.append("**Muse:** Thinking...");
         any_written = true;
     }
 
-    note4::PaginateChapter(s_chat_doc, pm, &s_chat_pages);
-    s_chat_doc_width_px = pm.max_width_px;
-    s_chat_doc_lines = pm.max_lines;
+    s_chat_doc_width_px = avail_w;
+    s_chat_doc_height_px = avail_h;
     s_chat_doc_dirty = false;
 
-    const size_t total_pages = std::max<size_t>(1, s_chat_pages.size());
+    if (!any_written || md.empty()) {
+        s_chat_md_doc.lines.clear();
+        s_chat_md_doc.pages.clear();
+        s_chat_page_idx = 0;
+        return;
+    }
+
+    note4::LayoutRichMarkdown(md.data(), md.size(), avail_w, avail_h, &s_chat_md_doc);
+    const size_t total_pages = std::max<size_t>(1, s_chat_md_doc.pages.size());
+
     if (!s_chat_user_scrolled) {
         const size_t last_pg = total_pages - 1;
-        const size_t turn_pg = note4::FindPageForOffset(s_chat_pages, s_latest_turn_start_ofs);
-        /* If the latest turn fits on the final page, show the final page (which includes
-         * previous conversation turns above it). If the latest turn is a long multi-page
-         * structured response, anchor at the start of the latest turn so its opening
-         * headings/steps are never cut off, while DOWN scrolls forward and UP scrolls to
-         * past conversations! */
+        size_t turn_pg = 0;
+        if (!prefix_before_latest.empty()) {
+            note4::MdDocumentLayout prefix_doc;
+            note4::LayoutRichMarkdown(prefix_before_latest.data(), prefix_before_latest.size(),
+                                      avail_w, avail_h, &prefix_doc);
+            const size_t target_line = prefix_doc.lines.size();
+            for (size_t p = 0; p < s_chat_md_doc.pages.size(); ++p) {
+                const auto &sl = s_chat_md_doc.pages[p];
+                if (sl.first_line + sl.line_count > target_line) {
+                    turn_pg = p;
+                    break;
+                }
+                turn_pg = p;
+            }
+        }
         s_chat_page_idx = (last_pg > turn_pg) ? turn_pg : last_pg;
     } else if (s_chat_page_idx >= total_pages) {
         s_chat_page_idx = total_pages - 1;
@@ -815,52 +1038,90 @@ bool IsTextModeMultiPageScrollActiveLocked()
     }
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
     if (s_vol_toast_until_ms > 0 && now_ms < s_vol_toast_until_ms) {
-        return false; /* Volume toast active: UP/DOWN adjusts volume */
+        return false;
     }
-    return s_chat_pages.size() > 1;
+    return s_chat_md_doc.pages.size() > 1;
 }
 
-void FormatBatteryBadge(char *out, size_t cap)
-{
-    if (s_bat_pct >= 0) {
-        const char *tag = s_bat_full ? "F" : (s_bat_charging ? "+" : "");
-        std::snprintf(out, cap, "%s%d%%", tag, s_bat_pct);
-    } else if (s_bat_charging || s_bat_full) {
-        std::snprintf(out, cap, "USB");
-    } else {
-        std::snprintf(out, cap, "--%%");
-    }
-}
+/* ---------------- Bezel-Safe Proportional UI Chrome ---------------- */
 
 void DrawTopHeader(note4_canvas_t *c, const char *left_title, const char *right_override = nullptr)
 {
     const int cw = note4_canvas_width(c);
-    note4_canvas_fill_rect(c, 0, 0, cw, 20, false);
+    note4_canvas_fill_rect(c, 0, 0, cw, kHeaderRuleY + 1, false);
 
-    char right_stat[48];
-    if (right_override) {
-        std::snprintf(right_stat, sizeof(right_stat), "%s", right_override);
+    int right_cursor = cw - NOTE4_SAFE_PAD_X;
+
+    if (right_override && right_override[0] != '\0') {
+        const int rw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, right_override, true);
+        right_cursor -= rw;
+        (void)note4_canvas_draw_role_text(c, right_cursor, NOTE4_SAFE_PAD_Y + 2,
+                                          right_override, NOTE4_FONT_UI_SMALL, true, false);
     } else {
-        char bat[16];
-        FormatBatteryBadge(bat, sizeof(bat));
-        if (s_primary_mode == NOTE4_MODE_EBOOK) {
-            std::snprintf(right_stat, sizeof(right_stat), "%dx  %s", s_font_scale, bat);
+        /* 1. Battery % + Vector Battery Icon */
+        char bat_txt[12];
+        if (s_bat_pct >= 0) {
+            std::snprintf(bat_txt, sizeof(bat_txt), "%d%%", s_bat_pct);
+        } else if (s_bat_charging || s_bat_full) {
+            std::snprintf(bat_txt, sizeof(bat_txt), "USB");
+        } else {
+            std::snprintf(bat_txt, sizeof(bat_txt), "--%%");
+        }
+        const int btw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, bat_txt, false);
+        right_cursor -= btw;
+        (void)note4_canvas_draw_role_text(c, right_cursor, NOTE4_SAFE_PAD_Y + 2,
+                                          bat_txt, NOTE4_FONT_UI_SMALL, false, false);
+        const int bicon_w = s_bat_charging ? 27 : 21;
+        right_cursor -= (bicon_w + 3);
+        (void)note4_canvas_draw_battery_icon(c, right_cursor, NOTE4_SAFE_PAD_Y + 4,
+                                             s_bat_pct >= 0 ? s_bat_pct : 0,
+                                             s_bat_charging, false);
+
+        /* 2. Speaker Icon + Volume (or Reader Font Scale) */
+        if (s_primary_mode == NOTE4_MODE_EBOOK && s_overlay == OverlayView::kNone) {
+            const char *fstr = (s_font_scale >= 2) ? "2x" : "1x";
+            right_cursor -= 6;
+            const int pw = note4_canvas_draw_pill_badge(c, right_cursor, NOTE4_SAFE_PAD_Y + 1,
+                                                        fstr, false, false);
+            right_cursor -= pw;
         } else {
             const int vol = muse_settings_volume();
-            if (IsSpeakerEffectivelyMuted()) {
-                std::snprintf(right_stat, sizeof(right_stat), "MUTE %s", bat);
+            const bool muted = IsSpeakerEffectivelyMuted();
+            char vstr[12];
+            if (muted) {
+                std::snprintf(vstr, sizeof(vstr), "Mute");
             } else {
-                std::snprintf(right_stat, sizeof(right_stat), "V%d%% %s", vol, bat);
+                std::snprintf(vstr, sizeof(vstr), "%d%%", vol);
+            }
+            const int vtw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, vstr, false);
+            right_cursor -= (vtw + 8);
+            (void)note4_canvas_draw_role_text(c, right_cursor, NOTE4_SAFE_PAD_Y + 2,
+                                              vstr, NOTE4_FONT_UI_SMALL, false, false);
+            const int spk_w = (muted || vol >= 45) ? 15 : 12;
+            right_cursor -= (spk_w + 2);
+            (void)note4_canvas_draw_speaker_icon(c, right_cursor, NOTE4_SAFE_PAD_Y + 3,
+                                                 muted, vol, false);
+        }
+
+        /* 3. Live Local HH:MM Clock when synced and header has space */
+        struct tm tmv;
+        if (GetLocalBrokenTime(&tmv, nullptr)) {
+            char clk[12];
+            std::snprintf(clk, sizeof(clk), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+            const int clkw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, clk, true);
+            if (right_cursor - clkw - 16 >= NOTE4_SAFE_PAD_X + 108) {
+                right_cursor -= (clkw + 10);
+                (void)note4_canvas_draw_role_text(c, right_cursor, NOTE4_SAFE_PAD_Y + 2,
+                                                  clk, NOTE4_FONT_UI_SMALL, true, false);
             }
         }
     }
 
-    const int rw = note4_font_text_width(right_stat, 1);
-    const int rx = std::max(4, cw - rw - 6);
-    note4_canvas_draw_text(c, rx, 2, right_stat, 1, false);
-    const int max_title_w = std::max(40, rx - 12);
-    note4_canvas_draw_text_clipped(c, 6, 2, left_title ? left_title : "", max_title_w, 1, false);
-    note4_canvas_hline(c, 0, 20, cw, true);
+    const int max_title_w = std::max(44, right_cursor - NOTE4_SAFE_PAD_X - 10);
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X, NOTE4_SAFE_PAD_Y + 1,
+                                        left_title ? left_title : "",
+                                        max_title_w, NOTE4_FONT_UI_BODY, true, false);
+    note4_canvas_hline(c, NOTE4_SAFE_PAD_X, kHeaderRuleY, cw - NOTE4_SAFE_PAD_X * 2, true);
 }
 
 void DrawBottomFooter(note4_canvas_t *c, const char *left_text,
@@ -868,94 +1129,137 @@ void DrawBottomFooter(note4_canvas_t *c, const char *left_text,
 {
     const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
-    const int fy = ch - 22;
+    const int fy = ch - kFooterHeight;
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
 
-    note4_canvas_fill_rect(c, 0, fy, cw, 22, false);
+    note4_canvas_fill_rect(c, 0, fy, cw, kFooterHeight, false);
     if (permille >= 0) {
-        note4_canvas_progress_bar(c, 0, fy, cw, 3, permille);
+        note4_canvas_progress_bar(c, NOTE4_SAFE_PAD_X, fy, safe_w, 3, permille);
     } else {
-        note4_canvas_hline(c, 0, fy, cw, true);
+        note4_canvas_hline(c, NOTE4_SAFE_PAD_X, fy, safe_w, true);
     }
 
+    const int ty = fy + 5;
     if (right_hint && right_hint[0] != '\0' && (!left_text || left_text[0] == '\0')) {
-        note4_canvas_draw_text_clipped(c, 6, fy + 4, right_hint, cw - 12, 1, false);
+        const int hw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, right_hint, false);
+        if (hw <= safe_w) {
+            (void)note4_canvas_draw_role_text(c, NOTE4_SAFE_PAD_X + (safe_w - hw) / 2, ty,
+                                              right_hint, NOTE4_FONT_UI_SMALL, false, false);
+        } else {
+            note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X, ty,
+                                                right_hint, safe_w, NOTE4_FONT_UI_SMALL, false, false);
+        }
         return;
     }
 
     int rw = 0;
     if (right_hint && right_hint[0] != '\0') {
-        rw = note4_font_text_width(right_hint, 1);
-        const int max_rw = (cw * 7) / 10;
-        if (rw > max_rw) {
-            rw = max_rw;
-        }
-        note4_canvas_draw_text_clipped(c, cw - rw - 6, fy + 4, right_hint, rw, 1, false);
+        rw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, right_hint, false);
+        const int max_rw = (safe_w * 70) / 100;
+        if (rw > max_rw) rw = max_rw;
+        note4_canvas_draw_role_text_clipped(c, cw - NOTE4_SAFE_PAD_X - rw, ty,
+                                            right_hint, rw, NOTE4_FONT_UI_SMALL, false, false);
     }
     if (left_text && left_text[0] != '\0') {
-        const int max_lw = std::max(32, cw - rw - 16);
-        note4_canvas_draw_text_clipped(c, 6, fy + 4, left_text, max_lw, 1, false);
+        const int max_lw = std::max(32, safe_w - rw - 10);
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X, ty,
+                                            left_text, max_lw, NOTE4_FONT_UI_SMALL, true, false);
     }
 }
 
 void BuildMainMenuEntries()
 {
     s_menu_entries.clear();
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+
     if (s_primary_mode == NOTE4_MODE_MUSE) {
-        s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to eBook Mode", "2xOK"});
+        s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to eBook Mode", "2xOK", false});
     } else {
-        s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to Muse Mode", "2xOK"});
+        s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to Muse Mode", "2xOK", false});
     }
 
     if (s_primary_mode == NOTE4_MODE_EBOOK) {
         char ch_badge[24];
         std::snprintf(ch_badge, sizeof(ch_badge), "%u",
                       static_cast<unsigned>(s_book.ChapterCount()));
-        s_menu_entries.push_back({MenuAction::kToc, "Table of Contents", ch_badge});
+        s_menu_entries.push_back({MenuAction::kToc, "Table of Contents", ch_badge, false});
         char bm_badge[24];
         std::snprintf(bm_badge, sizeof(bm_badge), "%u",
                       static_cast<unsigned>(s_bookmarks.size()));
-        s_menu_entries.push_back({MenuAction::kBookmarks, "Bookmarks", bm_badge});
-        s_menu_entries.push_back({MenuAction::kLibrary, "Book Library (/files)", ">"});
+        s_menu_entries.push_back({MenuAction::kBookmarks, "Bookmarks", bm_badge, false});
+        s_menu_entries.push_back({MenuAction::kLibrary, "Book Library", ">", false});
         s_menu_entries.push_back({MenuAction::kFontScale, "Reader Font Size",
-                                  s_font_scale == 2 ? "2x" : "1x"});
+                                  s_font_scale == 2 ? "2x" : "1x", s_font_scale == 2});
     }
 
+    const bool spk_on = muse_settings_speaker_on();
     s_menu_entries.push_back({MenuAction::kSpeakerToggle, "Speaker Audio",
-                              muse_settings_speaker_on() ? "ON" : "MUTED"});
+                              spk_on ? "ON" : "MUTED", spk_on});
     char vol_badge[16];
     std::snprintf(vol_badge, sizeof(vol_badge), "%d%%", muse_settings_volume());
-    s_menu_entries.push_back({MenuAction::kVolumeAdjust, "Speaker Volume", vol_badge});
+    s_menu_entries.push_back({MenuAction::kVolumeAdjust, "Speaker Volume", vol_badge, false});
+
+    s_menu_entries.push_back({MenuAction::kVoiceBoostToggle, "Speaker Voice Boost",
+                              s_voice_boost_on ? "ON" : "OFF", s_voice_boost_on});
+
+    s_menu_entries.push_back({MenuAction::kMuseScreenStyleToggle, "Muse Screen Layout",
+                              s_muse_transcript_screen ? "TEXT" : "FACE", true});
 
     s_menu_entries.push_back({MenuAction::kUserTranscriptToggle, "My Transcript",
-                              s_show_user_tx ? "ON" : "OFF"});
+                              s_show_user_tx ? "ON" : "OFF", s_show_user_tx});
     s_menu_entries.push_back({MenuAction::kAgentTranscriptToggle, "Agent Transcript",
-                              s_show_agent_tx ? "ON" : "OFF"});
+                              s_show_agent_tx ? "ON" : "OFF", s_show_agent_tx});
     s_menu_entries.push_back({MenuAction::kMutedAutoTranscriptToggle, "Transcript When Muted",
-                              s_auto_tx_when_muted ? "ON" : "OFF"});
-    s_menu_entries.push_back({MenuAction::kMuseScreenStyleToggle, "Muse Screen Layout",
-                              s_muse_transcript_screen ? "TEXT" : "FACE"});
+                              s_auto_tx_when_muted ? "ON" : "OFF", s_auto_tx_when_muted});
+
+    if (HasSavableAssistantReplyLocked(nullptr, nullptr)) {
+        const bool just_saved = (now_ms < s_saved_badge_until_ms);
+        s_menu_entries.push_back({MenuAction::kSaveReplyToBooks, "Save Reply to Books",
+                                  just_saved ? "SAVED" : "SAVE", just_saved});
+    }
     if (!s_chat_history.empty()) {
         char hist_badge[16];
         std::snprintf(hist_badge, sizeof(hist_badge), "%u",
                       static_cast<unsigned>(s_chat_history.size()));
-        s_menu_entries.push_back({MenuAction::kClearChatHistory, "Clear Chat History", hist_badge});
+        s_menu_entries.push_back({MenuAction::kClearChatHistory, "Clear Chat History", hist_badge, false});
     }
 
     char rot_badge[16];
     std::snprintf(rot_badge, sizeof(rot_badge), "%d deg", note4_rotation_degrees(s_rotation));
-    s_menu_entries.push_back({MenuAction::kRotateScreen, "Screen Orientation", rot_badge});
+    s_menu_entries.push_back({MenuAction::kRotateScreen, "Screen Orientation", rot_badge, false});
 
-    s_menu_entries.push_back({MenuAction::kDeskStatusMemo, "Desk Memo & Wi-Fi IP", ">"});
+    const size_t tasks = note4::CountMarkdownCheckboxes(s_memo_text);
+    char memo_badge[16];
+    if (tasks > 0) {
+        std::snprintf(memo_badge, sizeof(memo_badge), "%u", static_cast<unsigned>(tasks));
+    } else {
+        std::snprintf(memo_badge, sizeof(memo_badge), ">");
+    }
+    s_menu_entries.push_back({MenuAction::kDeskStatusMemo, "Desk Memo & Checklist", memo_badge, false});
+
+    char stby_badge[16];
+    if (s_standby_minutes == 0) {
+        std::snprintf(stby_badge, sizeof(stby_badge), "OFF");
+    } else {
+        std::snprintf(stby_badge, sizeof(stby_badge), "%um", static_cast<unsigned>(s_standby_minutes));
+    }
+    s_menu_entries.push_back({MenuAction::kStandbyTimeout, "Standby Desk Clock",
+                              stby_badge, s_standby_minutes > 0});
+
+    char tz_badge[16];
+    FormatTzBadge(s_tz_offset_min, tz_badge, sizeof(tz_badge));
+    s_menu_entries.push_back({MenuAction::kTimezoneOffset, "Clock Timezone", tz_badge, false});
+
 #if CONFIG_NOTE4_FEATURE_POMODORO
     s_menu_entries.push_back({MenuAction::kPomodoro, "Pomodoro Focus Timer",
-                              s_pomo_running ? "RUN" : ">"});
+                              s_pomo_running ? "RUN" : ">", s_pomo_running});
 #endif
-    s_menu_entries.push_back({MenuAction::kCleanEink, "Clean E-Ink Screen", "NOW"});
+    s_menu_entries.push_back({MenuAction::kCleanEink, "Clean E-Ink Screen", "NOW", false});
     if (s_primary_mode == NOTE4_MODE_MUSE) {
-        s_menu_entries.push_back({MenuAction::kOpenNativeMuseMenu, "Muse Pairing / System", ">"});
+        s_menu_entries.push_back({MenuAction::kOpenNativeMuseMenu, "Muse Pairing / System", ">", false});
     }
-    s_menu_entries.push_back({MenuAction::kPowerOff, "Power Off Device", "OFF"});
-    s_menu_entries.push_back({MenuAction::kCloseMenu, "Close Menu", ""});
+    s_menu_entries.push_back({MenuAction::kPowerOff, "Power Off Device", "OFF", false});
+    s_menu_entries.push_back({MenuAction::kCloseMenu, "Close Menu", "", false});
 
     if (s_menu_cursor >= s_menu_entries.size()) {
         s_menu_cursor = 0;
@@ -972,41 +1276,65 @@ void RenderTwoColMenu(note4_canvas_t *c,
 
     const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
-    const int row_h = 21;
-    const int avail_rows = std::max(1, (ch - 22 - 24) / row_h);
+    const int list_top = kBodyTopY;
+    const int list_bot = ch - kFooterHeight - 3;
+    const int row_h = 28;
+    const size_t avail_rows = static_cast<size_t>(std::max(1, (list_bot - list_top) / row_h));
+    const bool has_scroll = entries.size() > avail_rows;
 
     size_t start = 0;
-    if (selected >= static_cast<size_t>(avail_rows)) {
-        start = selected - static_cast<size_t>(avail_rows) + 1;
+    if (has_scroll) {
+        const size_t half = avail_rows / 2;
+        if (selected > half) {
+            start = selected - half;
+        }
+        if (start + avail_rows > entries.size()) {
+            start = entries.size() - avail_rows;
+        }
     }
 
-    int y = 24;
-    for (int r = 0; r < avail_rows && (start + static_cast<size_t>(r)) < entries.size(); ++r) {
-        const size_t idx = start + static_cast<size_t>(r);
+    const int box_x = NOTE4_SAFE_PAD_X;
+    const int box_w = cw - NOTE4_SAFE_PAD_X * 2 - (has_scroll ? 9 : 0);
+
+    int y = list_top;
+    for (size_t r = 0; r < avail_rows && (start + r) < entries.size(); ++r) {
+        const size_t idx = start + r;
         const bool sel = (idx == selected);
-        const int box_x = 6;
-        const int box_w = cw - 12;
 
         if (sel) {
-            note4_canvas_fill_rect(c, box_x, y - 1, box_w, row_h - 1, true);
+            note4_canvas_fill_round_rect(c, box_x, y, box_w, 26, 6, true);
+        } else if (r + 1 < avail_rows && (start + r + 1) < entries.size() && (idx + 1) != selected) {
+            note4_canvas_dotted_hline(c, box_x + 8, y + 26, box_w - 16, 4);
         }
 
         int badge_w = 0;
         if (!entries[idx].badge.empty()) {
-            badge_w = note4_font_text_width(entries[idx].badge.c_str(), 1);
-            const int bx = box_x + box_w - badge_w - 6;
-            note4_canvas_draw_text(c, bx, y + 1, entries[idx].badge.c_str(), 1, sel);
+            badge_w = note4_canvas_draw_pill_badge(
+                c, box_x + box_w - 7, y + 4,
+                entries[idx].badge.c_str(),
+                entries[idx].badge_filled, sel);
         }
 
-        const int max_label_w = std::max(40, box_w - badge_w - (badge_w > 0 ? 18 : 12));
-        note4_canvas_draw_text_clipped(c, box_x + 6, y + 1,
-                                       entries[idx].label.c_str(),
-                                       max_label_w, 1, sel);
+        const int max_label_w = std::max(40, box_w - badge_w - (badge_w > 0 ? 22 : 16));
+        note4_canvas_draw_role_text_clipped(c, box_x + 10, y + 3,
+                                            entries[idx].label.c_str(),
+                                            max_label_w,
+                                            NOTE4_FONT_UI_BODY, sel, sel);
         y += row_h;
     }
 
-    /* Show real physical button locations on ZecTrix NOTE4 for current orientation */
-    DrawBottomFooter(c, nullptr, note4_orient_menu_hint(s_rotation), -1);
+    if (has_scroll) {
+        note4_canvas_draw_scrollbar(c, cw - NOTE4_SAFE_PAD_X - 4,
+                                    list_top + 2,
+                                    static_cast<int>(avail_rows) * row_h - 6,
+                                    start, avail_rows, entries.size());
+    }
+
+    char pos_lbl[20];
+    std::snprintf(pos_lbl, sizeof(pos_lbl), "%u/%u",
+                  static_cast<unsigned>(entries.empty() ? 0 : (selected + 1)),
+                  static_cast<unsigned>(entries.size()));
+    DrawBottomFooter(c, pos_lbl, note4_orient_menu_hint(s_rotation), -1);
 }
 
 void RenderSimpleList(note4_canvas_t *c,
@@ -1017,7 +1345,9 @@ void RenderSimpleList(note4_canvas_t *c,
     std::vector<MenuEntry> entries;
     entries.reserve(items.size());
     for (const auto &s : items) {
-        entries.push_back({MenuAction::kCloseMenu, s, ""});
+        bool active_row = (s.size() >= 2 && s[0] == '*' && s[1] == ' ');
+        std::string clean = active_row ? s.substr(2) : s;
+        entries.push_back({MenuAction::kCloseMenu, clean, active_row ? "ACTIVE" : "", active_row});
     }
     RenderTwoColMenu(c, title, entries, selected);
 }
@@ -1025,10 +1355,10 @@ void RenderSimpleList(note4_canvas_t *c,
 const char *MuseModeLabel(muse_mode_t mode)
 {
     switch (mode) {
-        case MUSE_MODE_LISTENING: return "LISTENING...";
-        case MUSE_MODE_THINKING:  return "THINKING...";
-        case MUSE_MODE_SPEAKING:  return "SPEAKING";
-        default:                  return MusePairedReady() ? "READY" : "SETUP / BLE";
+        case MUSE_MODE_LISTENING: return "Listening";
+        case MUSE_MODE_THINKING:  return "Thinking";
+        case MUSE_MODE_SPEAKING:  return "Speaking";
+        default:                  return MusePairedReady() ? "Ready" : "Setup";
     }
 }
 
@@ -1037,140 +1367,113 @@ void RenderMuseTranscriptView(note4_canvas_t *c)
     note4_canvas_clear(c, true);
     const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
 
     float secs = 0.0f;
     const muse_mode_t mm = muse_state_mode(&secs);
     char hdr[64];
-    std::snprintf(hdr, sizeof(hdr), "Muse \xC2\xB7 %s", MuseModeLabel(mm));
+    std::snprintf(hdr, sizeof(hdr), "Muse · %s", MuseModeLabel(mm));
     DrawTopHeader(c, hdr);
 
-    int y = 24;
-    const int bottom_limit = ch - 24;
+    int y = kBodyTopY;
+    const int bottom_limit = ch - kFooterHeight - 3;
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
-    const bool vol_toast = (now_ms < s_vol_toast_until_ms);
 
-    /* Live Volume Bar Toast when adjusting UP/DOWN (or toggled via single OK click) */
-    if (vol_toast) {
+    /* Live Volume Bar Toast when adjusting UP/DOWN */
+    if (now_ms < s_vol_toast_until_ms) {
         const int vol = muse_settings_volume();
         const bool muted = IsSpeakerEffectivelyMuted();
-        note4_canvas_rect(c, 8, y, cw - 16, 26, true);
+        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, 28, 6, true);
         char vtxt[32];
         if (muted) {
-            std::snprintf(vtxt, sizeof(vtxt), "Speaker Muted (%d%%)", vol);
+            std::snprintf(vtxt, sizeof(vtxt), "Muted (%d%%)", vol);
         } else {
-            std::snprintf(vtxt, sizeof(vtxt), "Volume: %d%%", vol);
+            std::snprintf(vtxt, sizeof(vtxt), "Volume %d%%", vol);
         }
-        note4_canvas_draw_text(c, 14, y + 5, vtxt, 1, false);
-        const int bar_x = std::min(cw - 40, 14 + note4_font_text_width(vtxt, 1) + 10);
-        const int bar_w = cw - 16 - bar_x;
+        (void)note4_canvas_draw_role_text(c, NOTE4_SAFE_PAD_X + 10, y + 4,
+                                          vtxt, NOTE4_FONT_UI_BODY, true, false);
+        const int bar_x = std::min(cw - 48,
+                                   NOTE4_SAFE_PAD_X + 18 +
+                                   note4_font_role_text_width(NOTE4_FONT_UI_BODY, vtxt, true));
+        const int bar_w = cw - NOTE4_SAFE_PAD_X - 10 - bar_x;
         if (bar_w >= 36) {
-            note4_canvas_progress_bar(c, bar_x, y + 8, bar_w, 10, muted ? 0 : vol * 10);
+            note4_canvas_round_progress_bar(c, bar_x, y + 8, bar_w, 12, muted ? 0 : vol * 10);
         }
-        y += 30;
+        y += 33;
     }
 
-    const note4::PageMetrics pm = CurrentChatMetricsLocked(y, bottom_limit);
+    const int avail_h = std::max(44, bottom_limit - y);
     if (s_chat_doc_dirty ||
-        pm.max_width_px != s_chat_doc_width_px ||
-        pm.max_lines != s_chat_doc_lines ||
+        safe_w != s_chat_doc_width_px ||
+        avail_h != s_chat_doc_height_px ||
         mm == MUSE_MODE_LISTENING ||
         mm == MUSE_MODE_THINKING) {
-        RebuildChatDocumentLocked(pm, mm);
+        RebuildChatMarkdownLocked(safe_w, avail_h, mm);
     }
 
-    if (s_chat_doc.empty()) {
-        /* Clean Desk Ready Card on white e-paper before any conversation exists */
+    if (s_chat_md_doc.lines.empty()) {
+        /* Polished Companion Desk Home Card before conversation begins */
         char ip[24] = {0};
         const bool has_ip = note4_http_get_lan_ip(ip, static_cast<int>(sizeof(ip)));
 
+        const int hero_h = has_ip ? 68 : 50;
+        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, hero_h, 7, true);
         const char *talk_line = (mm == MUSE_MODE_LISTENING)
-            ? "Listening... release OK when done speaking."
-            : "Hold front OK button to talk to Muse.";
-        note4_canvas_draw_text_clipped(c, 10, y + 2, talk_line,
-                                       cw - 20, 1, false);
-        y += 23;
+            ? "Listening — release OK to send"
+            : "Hold Front OK to Talk to Muse";
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 10, y + 6,
+                                            talk_line, safe_w - 20,
+                                            NOTE4_FONT_UI_BODY, true, false);
 
-        if (!s_show_user_tx && !IsEffectiveAgentTranscriptOn()) {
-            note4_canvas_draw_text_clipped(c, 10, y,
-                                           "Transcripts hidden in Menu (Hold UP+OK).",
-                                           cw - 20, 1, false);
-            y += 20;
-        } else if (IsSpeakerEffectivelyMuted()) {
-            note4_canvas_draw_text_clipped(c, 10, y,
-                                           "Speaker Muted: Agent transcript is ON.",
-                                           cw - 20, 1, false);
-            y += 20;
-        } else {
-            const char *vol_hint = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270)
-                ? "OK:FACE/TEXT | 2xOK:Book | Hold OK:Talk"
-                : "OK: FACE/TEXT | 2xOK: eBook | Hold OK: Talk";
-            note4_canvas_draw_text_clipped(c, 10, y, vol_hint, cw - 20, 1, false);
-            y += 20;
-        }
+        const char *sub_line = IsSpeakerEffectivelyMuted()
+            ? "Speaker muted · Live text replies ON"
+            : "1x OK: Face/Text  ·  2x OK: eBook  ·  UP+OK: Menu";
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 10, y + 27,
+                                            sub_line, safe_w - 20,
+                                            NOTE4_FONT_UI_SMALL, false, false);
 
         if (has_ip) {
-            char portal[64];
+            char portal[72];
             if (CONFIG_NOTE4_UPLOAD_SERVER_PORT == 80) {
-                std::snprintf(portal, sizeof(portal), "Book Portal: http://%s/", ip);
+                std::snprintf(portal, sizeof(portal), "Portal & NFC Tap: http://%s/", ip);
             } else {
                 std::snprintf(portal, sizeof(portal), "Portal: http://%s:%d/",
                               ip, CONFIG_NOTE4_UPLOAD_SERVER_PORT);
             }
-            note4_canvas_draw_text_clipped(c, 10, y, portal, cw - 20, 1, false);
-            y += 22;
-        } else if (s_pomo_running) {
-            char pline[48];
-            const uint32_t rem = static_cast<uint32_t>(std::max(0, s_pomo_seconds_left));
-            std::snprintf(pline, sizeof(pline), "Pomodoro Focus: %02u:%02u remaining",
-                          static_cast<unsigned>(rem / 60U),
-                          static_cast<unsigned>(rem % 60U));
-            note4_canvas_draw_text_clipped(c, 10, y, pline, cw - 20, 1, false);
-            y += 22;
+            (void)note4_canvas_draw_wifi_icon(c, NOTE4_SAFE_PAD_X + 10, y + 48, true, false);
+            note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 28, y + 46,
+                                                portal, safe_w - 38,
+                                                NOTE4_FONT_UI_SMALL, true, false);
         }
+        y += hero_h + 8;
 
-        if (y + 48 < bottom_limit && !s_memo_text.empty()) {
-            note4_canvas_hline(c, 10, y, cw - 20, true);
-            y += 6;
-            note4_canvas_draw_text(c, 10, y, "[Desk Memo]", 1, false);
-            y += 18;
-            note4::PageMetrics mm_cfg;
-            mm_cfg.max_width_px = cw - 20;
-            mm_cfg.max_lines = std::max(1, (bottom_limit - y) / 18);
-            mm_cfg.font_scale = 1;
-            std::vector<note4::TextLineSpan> mlines;
-            note4::WrapSinglePage(s_memo_text, 0, mm_cfg, &mlines);
-            for (const auto &ln : mlines) {
-                if (y + 16 > bottom_limit) break;
-                if (ln.length > 0) {
-                    note4_canvas_draw_text_n(c, 10, y,
-                                             s_memo_text.data() + ln.start_offset,
-                                             ln.length, 1, false);
-                }
-                y += 18;
-            }
+        /* Render Desk Sticky Memo as rich Markdown card below */
+        const int memo_box_h = bottom_limit - y;
+        if (memo_box_h >= 54 && !s_memo_text.empty()) {
+            note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, memo_box_h, 7, true);
+            (void)note4_canvas_draw_role_text(c, NOTE4_SAFE_PAD_X + 10, y + 5,
+                                              "Desk Memo", NOTE4_FONT_UI_SMALL, true, false);
+            note4_canvas_dotted_hline(c, NOTE4_SAFE_PAD_X + 10, y + 23, safe_w - 20, 3);
+
+            note4::MdDocumentLayout home_memo_doc;
+            note4::LayoutRichMarkdown(s_memo_text.data(), s_memo_text.size(),
+                                      safe_w - 20, std::max(40, memo_box_h - 30),
+                                      &home_memo_doc);
+            note4::RenderRichMarkdownPage(c, home_memo_doc, 0,
+                                          NOTE4_SAFE_PAD_X + 10, y + 27, safe_w - 20, -1);
         }
 
         DrawBottomFooter(c, nullptr, note4_orient_muse_hint(s_rotation), -1);
         return;
     }
 
-    const size_t total_pages = std::max<size_t>(1, s_chat_pages.size());
+    const size_t total_pages = std::max<size_t>(1, s_chat_md_doc.pages.size());
     if (s_chat_page_idx >= total_pages) {
         s_chat_page_idx = total_pages - 1;
     }
 
-    std::vector<note4::TextLineSpan> lines;
-    note4::WrapSinglePage(s_chat_doc, s_chat_pages[s_chat_page_idx], pm, &lines);
-    const int lh = note4_font_line_height(1);
-    for (const auto &ln : lines) {
-        if (y + 16 > bottom_limit) break;
-        if (ln.length > 0) {
-            note4_canvas_draw_text_n(c, 8, y,
-                                     s_chat_doc.data() + ln.start_offset,
-                                     ln.length, 1, false);
-        }
-        y += lh;
-    }
+    note4::RenderRichMarkdownPage(c, s_chat_md_doc, s_chat_page_idx,
+                                  NOTE4_SAFE_PAD_X, y, safe_w, -1);
 
     if (total_pages > 1) {
         char pg_lbl[24];
@@ -1179,21 +1482,23 @@ void RenderMuseTranscriptView(note4_canvas_t *c)
                       static_cast<unsigned>(total_pages));
         const bool portrait = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270);
         const char *hint = portrait
-            ? "L/R:Pg OK:Face 2x:Bk"
-            : "Up/Dn:Page | OK:Face | 2x:Book";
+            ? "L/R:Pg · OK:Face · 2x:Book"
+            : "Up/Dn:Page · OK:Face · 2x:Book";
         const int permille = static_cast<int>(((s_chat_page_idx + 1) * 1000) / total_pages);
         DrawBottomFooter(c, pg_lbl, hint, permille);
     } else {
         DrawBottomFooter(c, nullptr, note4_orient_muse_hint(s_rotation), -1);
     }
 }
+
 void RenderAgentInfoCard(note4_canvas_t *c)
 {
     note4_canvas_clear(c, true);
     const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
-    const int md_w = cw - 16;
-    const int md_h = ch - 6 - 19;
+    int md_w = cw - NOTE4_SAFE_PAD_X * 2;
+    int md_h = ch - NOTE4_SAFE_PAD_Y - 24;
+    CurrentFullScreenMdArea(&md_w, &md_h);
 
     if (s_md_doc.pages.empty() ||
         s_md_doc.layout_width_px != md_w ||
@@ -1207,34 +1512,89 @@ void RenderAgentInfoCard(note4_canvas_t *c)
         s_info_page_idx = total_pages - 1;
     }
 
-    /* Full-screen Markdown body starting right at y=6 with zero wasted top header bar */
-    note4::RenderRichMarkdownPage(c, s_md_doc, s_info_page_idx, 8, 6, md_w);
+    note4::RenderRichMarkdownPage(c, s_md_doc, s_info_page_idx,
+                                  NOTE4_SAFE_PAD_X, NOTE4_SAFE_PAD_Y, md_w, -1);
 
-    /* Sleek 18 px bottom status micro-bar */
-    const int fy = ch - 18;
-    note4_canvas_hline(c, 0, fy, cw, true);
     const bool portrait = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270);
     if (total_pages > 1) {
         char pg_lbl[24];
         std::snprintf(pg_lbl, sizeof(pg_lbl), "Pg %u/%u",
                       static_cast<unsigned>(s_info_page_idx + 1),
                       static_cast<unsigned>(total_pages));
-        note4_canvas_draw_text(c, 6, fy + 1, pg_lbl, 1, false);
-        const char *hint = portrait ? "L/R:Page OK:Exit" : "Up/Dn:Page | OK:Exit";
-        const int hw = note4_font_text_width(hint, 1);
-        const int hx = std::max(72, cw - hw - 6);
-        note4_canvas_draw_text_clipped(c, hx, fy + 1, hint, cw - hx - 4, 1, false);
-        const int bx = 6 + note4_font_text_width(pg_lbl, 1) + 8;
-        const int bw = hx - bx - 8;
-        if (bw >= 24) {
-            const int permille = static_cast<int>(((s_info_page_idx + 1) * 1000) / total_pages);
-            note4_canvas_progress_bar(c, bx, fy + 6, bw, 6, permille);
-        }
+        const char *hint = portrait ? "L/R:Page · OK:Exit" : "Up/Dn:Page · OK:Exit · Hold:Talk";
+        const int permille = static_cast<int>(((s_info_page_idx + 1) * 1000) / total_pages);
+        DrawBottomFooter(c, pg_lbl, hint, permille);
     } else {
-        const char *hint = portrait ? "OK:Exit | Hold OK:Talk" : "OK: Exit  |  Hold OK: Talk";
-        const int hw = note4_font_text_width(hint, 1);
-        note4_canvas_draw_text(c, std::max(6, cw - hw - 6), fy + 1, hint, 1, false);
+        const char *hint = portrait ? "OK:Exit · Hold OK:Talk" : "OK: Exit  ·  Hold OK: Talk";
+        DrawBottomFooter(c, nullptr, hint, -1);
     }
+}
+
+void RenderStandbyClock(note4_canvas_t *c)
+{
+    note4_canvas_clear(c, true);
+    const int cw = note4_canvas_width(c);
+    const int ch = note4_canvas_height(c);
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
+    const bool portrait = (ch > cw);
+
+    /* Top quiet status strip: Standby pill on left, Battery on right */
+    (void)note4_canvas_draw_role_text(c, NOTE4_SAFE_PAD_X, NOTE4_SAFE_PAD_Y + 2,
+                                      "STANDBY · 0 mW", NOTE4_FONT_UI_SMALL, true, false);
+    char bat_txt[16];
+    if (s_bat_pct >= 0) {
+        std::snprintf(bat_txt, sizeof(bat_txt), "%d%%", s_bat_pct);
+    } else {
+        std::snprintf(bat_txt, sizeof(bat_txt), "USB");
+    }
+    const int btw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, bat_txt, false);
+    int rx = cw - NOTE4_SAFE_PAD_X - btw;
+    (void)note4_canvas_draw_role_text(c, rx, NOTE4_SAFE_PAD_Y + 2,
+                                      bat_txt, NOTE4_FONT_UI_SMALL, false, false);
+    rx -= (s_bat_charging ? 30 : 24);
+    (void)note4_canvas_draw_battery_icon(c, rx, NOTE4_SAFE_PAD_Y + 4,
+                                         s_bat_pct >= 0 ? s_bat_pct : 0,
+                                         s_bat_charging, false);
+
+    struct tm tmv;
+    bool synced = false;
+    GetLocalBrokenTime(&tmv, &synced);
+
+    char hero_clock[16];
+    char date_sub[64];
+    if (synced) {
+        std::snprintf(hero_clock, sizeof(hero_clock), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+        char tzb[16];
+        FormatTzBadge(s_tz_offset_min, tzb, sizeof(tzb));
+        std::snprintf(date_sub, sizeof(date_sub), "%s, %04d-%02d-%02d · %s",
+                      WeekdayShort(tmv.tm_wday),
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tzb);
+    } else {
+        std::snprintf(hero_clock, sizeof(hero_clock), "NOTE4");
+        std::snprintf(date_sub, sizeof(date_sub), "Connect Wi-Fi or Web Portal to sync clock");
+    }
+
+    const int clock_y = portrait ? 42 : 34;
+    const int clock_w = note4_font_role_text_width_scaled(NOTE4_FONT_UI_HERO, 2, hero_clock, true);
+    const int clock_x = std::max(NOTE4_SAFE_PAD_X, (cw - clock_w) / 2);
+    (void)note4_canvas_draw_role_text_scaled(c, clock_x, clock_y, hero_clock,
+                                             NOTE4_FONT_UI_HERO, 2, true, false);
+
+    const int date_y = clock_y + 64;
+    note4_canvas_draw_role_text_centered(c, date_y, date_sub, NOTE4_FONT_UI_BODY, false, false);
+
+    const int memo_y = date_y + 28;
+    const int memo_h = ch - kFooterHeight - 6 - memo_y;
+    if (memo_h >= 48 && !s_memo_text.empty()) {
+        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, memo_y, safe_w, memo_h, 8, true);
+        note4::MdDocumentLayout stby_doc;
+        note4::LayoutRichMarkdown(s_memo_text.data(), s_memo_text.size(),
+                                  safe_w - 20, std::max(40, memo_h - 14), &stby_doc);
+        note4::RenderRichMarkdownPage(c, stby_doc, 0,
+                                      NOTE4_SAFE_PAD_X + 10, memo_y + 7, safe_w - 20, -1);
+    }
+
+    DrawBottomFooter(c, nullptr, "Press any button to wake", -1);
 }
 
 void RenderVolumeAdjustOverlay(note4_canvas_t *c)
@@ -1247,20 +1607,27 @@ void RenderVolumeAdjustOverlay(note4_canvas_t *c)
     const int vol = muse_settings_volume();
     const bool muted = IsSpeakerEffectivelyMuted();
 
+    const int card_w = cw - NOTE4_SAFE_PAD_X * 2 - 12;
+    const int card_h = 136;
+    const int card_x = (cw - card_w) / 2;
+    const int card_y = kBodyTopY + (ch - kBodyTopY - kFooterHeight - card_h) / 2;
+
+    note4_canvas_round_rect(c, card_x, card_y, card_w, card_h, 10, true);
+
     char big[32];
     if (muted) {
-        std::snprintf(big, sizeof(big), "%d%% (MUTED)", vol);
+        std::snprintf(big, sizeof(big), "MUTED");
     } else {
         std::snprintf(big, sizeof(big), "%d%%", vol);
     }
-    const int cy = ch / 2 - 36;
-    note4_canvas_draw_text_centered(c, cy, big, 2, false);
-    note4_canvas_progress_bar(c, 20, cy + 44, cw - 40, 16, vol * 10);
+    note4_canvas_draw_role_text_centered(c, card_y + 18, big, NOTE4_FONT_UI_HERO, true, false);
+    note4_canvas_round_progress_bar(c, card_x + 18, card_y + 62, card_w - 36, 16,
+                                    muted ? 0 : vol * 10);
 
     const char *sub = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270)
-        ? "Left / Right: -5% / +5% (Hold to ramp)"
-        : "Up / Down: +5% / -5% (Hold to ramp)";
-    note4_canvas_draw_text_centered(c, cy + 72, sub, 1, false);
+        ? "Left / Right: -5% / +5%"
+        : "Up / Down: +5% / -5%";
+    note4_canvas_draw_role_text_centered(c, card_y + 94, sub, NOTE4_FONT_UI_SMALL, false, false);
     DrawBottomFooter(c, nullptr, "Front OK: Done", -1);
 }
 
@@ -1268,35 +1635,50 @@ void RenderPowerOffConfirm(note4_canvas_t *c)
 {
     note4_canvas_clear(c, true);
     DrawTopHeader(c, "Power Off Device");
+    const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
-    const int cy = ch / 2 - 36;
-    note4_canvas_draw_text_centered(c, cy, "Shut down ZecTrix NOTE4?", 1, false);
-    note4_canvas_draw_text_centered(c, cy + 26, "Front OK = Power Off Now", 1, true);
-    note4_canvas_draw_text_centered(c, cy + 52, "Side Up/Down = Cancel", 1, false);
-    DrawBottomFooter(c, nullptr, "Wake again anytime with Front OK", -1);
+    const int card_w = cw - NOTE4_SAFE_PAD_X * 2 - 8;
+    const int card_h = 132;
+    const int card_x = (cw - card_w) / 2;
+    const int card_y = kBodyTopY + (ch - kBodyTopY - kFooterHeight - card_h) / 2;
+
+    note4_canvas_round_rect(c, card_x, card_y, card_w, card_h, 10, true);
+    note4_canvas_draw_role_text_centered(c, card_y + 16, "Shut down ZecTrix NOTE4?",
+                                         NOTE4_FONT_UI_TITLE, true, false);
+    note4_canvas_draw_role_text_centered(c, card_y + 54, "Front OK · Power Off Now",
+                                         NOTE4_FONT_UI_BODY, true, true);
+    note4_canvas_draw_role_text_centered(c, card_y + 92, "Side Up / Down · Cancel",
+                                         NOTE4_FONT_UI_SMALL, false, false);
+    DrawBottomFooter(c, nullptr, "Wake anytime with Front OK", -1);
 }
 
 void RenderEmptyLibraryCard(note4_canvas_t *c)
 {
     const int cw = note4_canvas_width(c);
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
     DrawTopHeader(c, "NOTE4 eBook Reader");
 
-    int y = 30;
-    note4_canvas_draw_text_clipped(c, 10, y, "No EPUB / TXT / MD book found.", cw - 20, 1, false);
-    y += 24;
+    int y = kBodyTopY + 8;
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X, y,
+                                        "No EPUB, TXT, or Markdown book yet.",
+                                        safe_w, NOTE4_FONT_UI_TITLE, true, false);
+    y += 30;
 
     if (!s_book_error.empty()) {
         std::string err_line = "Note: " + s_book_error;
-        note4_canvas_draw_text_clipped(c, 10, y, err_line.c_str(), cw - 20, 1, false);
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X, y,
+                                            err_line.c_str(), safe_w,
+                                            NOTE4_FONT_UI_SMALL, false, false);
         y += 22;
     }
 
     char ip[24] = {0};
     if (note4_http_get_lan_ip(ip, static_cast<int>(sizeof(ip)))) {
-        note4_canvas_rect(c, 8, y, cw - 16, 70, true);
-        y += 8;
-        note4_canvas_draw_text_clipped(c, 14, y, "Upload Books over Wi-Fi:", cw - 28, 1, false);
-        y += 20;
+        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, 86, 8, true);
+        (void)note4_canvas_draw_wifi_icon(c, NOTE4_SAFE_PAD_X + 10, y + 10, true, false);
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 28, y + 8,
+                                            "Upload Books via Wi-Fi or NFC Tap",
+                                            safe_w - 38, NOTE4_FONT_UI_BODY, true, false);
         char url_line[64];
         if (CONFIG_NOTE4_UPLOAD_SERVER_PORT == 80) {
             std::snprintf(url_line, sizeof(url_line), "1. Open http://%s/", ip);
@@ -1304,14 +1686,16 @@ void RenderEmptyLibraryCard(note4_canvas_t *c)
             std::snprintf(url_line, sizeof(url_line), "1. Open http://%s:%d/",
                           ip, CONFIG_NOTE4_UPLOAD_SERVER_PORT);
         }
-        note4_canvas_draw_text_clipped(c, 14, y, url_line, cw - 28, 1, false);
-        y += 19;
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 12, y + 34,
+                                            url_line, safe_w - 24, NOTE4_FONT_UI_BODY, false, false);
         char curl_line[80];
-        std::snprintf(curl_line, sizeof(curl_line), "2. curl -T book.epub http://%s/book", ip);
-        note4_canvas_draw_text_clipped(c, 14, y, curl_line, cw - 28, 1, false);
+        std::snprintf(curl_line, sizeof(curl_line), "2. Drop .epub / .md or ask Muse to save a note");
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 12, y + 58,
+                                            curl_line, safe_w - 24, NOTE4_FONT_UI_SMALL, false, false);
     } else {
-        note4_canvas_draw_text_clipped(c, 10, y, "Connect Wi-Fi in Muse to enable LAN upload.",
-                                       cw - 20, 1, false);
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X, y,
+                                            "Connect Wi-Fi in Muse to enable LAN book upload.",
+                                            safe_w, NOTE4_FONT_UI_BODY, false, false);
     }
 
     DrawBottomFooter(c, nullptr, note4_orient_reader_hint(s_rotation), -1);
@@ -1324,6 +1708,10 @@ void RenderReaderPage(note4_canvas_t *c)
         RenderEmptyLibraryCard(c);
         return;
     }
+
+    const int cw = note4_canvas_width(c);
+    const int ch = note4_canvas_height(c);
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
 
     const note4::EpubChapterInfo &ch_meta = s_book.ChapterMeta(s_chapter_idx);
     const std::string header = ch_meta.display_title.empty()
@@ -1346,11 +1734,11 @@ void RenderReaderPage(note4_canvas_t *c)
     note4::WrapSinglePage(s_book.CachedChapterText(), start_ofs, m, &lines);
 
     const int lh = note4_font_line_height(s_font_scale);
-    int y = 24;
+    int y = kBodyTopY;
     const std::string &txt = s_book.CachedChapterText();
     for (const auto &span : lines) {
         if (span.length > 0) {
-            note4_canvas_draw_text_n(c, 8, y,
+            note4_canvas_draw_text_n(c, NOTE4_SAFE_PAD_X, y,
                                      txt.data() + span.start_offset,
                                      span.length,
                                      s_font_scale,
@@ -1359,9 +1747,34 @@ void RenderReaderPage(note4_canvas_t *c)
         y += lh;
     }
 
+    /* Non-intrusive bottom voice-companion overlay card when Hold OK is used in eBook mode */
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    float secs = 0.0f;
+    const muse_mode_t mm = muse_state_mode(&secs);
+    if (s_ebook_voice_active &&
+        (mm != MUSE_MODE_IDLE || now_ms < s_ebook_voice_hide_ms)) {
+        const int pill_h = 56;
+        const int pill_y = ch - kFooterHeight - pill_h - 4;
+        note4_canvas_fill_round_rect(c, NOTE4_SAFE_PAD_X, pill_y, safe_w, pill_h, 7, false);
+        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, pill_y, safe_w, pill_h, 7, true);
+        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X + 1, pill_y + 1, safe_w - 2, pill_h - 2, 6, true);
+
+        const char *vstat = (mm == MUSE_MODE_LISTENING) ? "Muse · Listening about this page..."
+                          : (mm == MUSE_MODE_THINKING)  ? "Muse · Thinking about this page..."
+                          : (mm == MUSE_MODE_SPEAKING)  ? "Muse · Speaking (OK to dismiss)"
+                                                        : "Muse · Book Note (OK to dismiss)";
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 10, pill_y + 5,
+                                            vstat, safe_w - 20, NOTE4_FONT_UI_SMALL, true, false);
+        const char *vbody = !s_ebook_voice_reply.empty()
+            ? s_ebook_voice_reply.c_str()
+            : (mm == MUSE_MODE_LISTENING ? "Ask to explain, translate, or summarize this page." : "...");
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 10, pill_y + 27,
+                                            vbody, safe_w - 20, NOTE4_FONT_UI_BODY, false, false);
+    }
+
     const size_t total_pages = std::max<size_t>(1, s_page_offsets.size());
     char left_foot[48];
-    std::snprintf(left_foot, sizeof(left_foot), "Ch %u/%u Pg %u/%u",
+    std::snprintf(left_foot, sizeof(left_foot), "Ch %u/%u · Pg %u/%u",
                   static_cast<unsigned>(s_chapter_idx + 1),
                   static_cast<unsigned>(s_book.ChapterCount()),
                   static_cast<unsigned>(s_page_idx + 1),
@@ -1379,8 +1792,8 @@ void RenderReaderPage(note4_canvas_t *c)
     }
 
     const char *short_hint = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270)
-        ? "2xOK:Muse L+OK:Menu"
-        : "2xOK:Muse Up+OK:Menu";
+        ? "Hold:Ask · 2xOK:Muse"
+        : "Hold OK:Ask · 2xOK:Muse · Up+OK:Menu";
     DrawBottomFooter(c, left_foot, short_hint, permille);
 }
 
@@ -1389,104 +1802,154 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
     note4_canvas_clear(c, true);
     const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
-    DrawTopHeader(c, "Desk Memo & Status");
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
+    DrawTopHeader(c, "Desk Memo & Checklist");
 
-    int y = 25;
-    time_t now = std::time(nullptr);
+    int y = kBodyTopY;
+    /* Compact rounded System Status card */
+    note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, 44, 6, true);
+
     struct tm tmv;
-    gmtime_r(&now, &tmv);
-    char clock_buf[64];
-    if (now >= 1735689600) {
-        std::snprintf(clock_buf, sizeof(clock_buf), "%04d-%02d-%02d %02d:%02d UTC%s",
+    bool synced = false;
+    GetLocalBrokenTime(&tmv, &synced);
+    char tzb[16];
+    FormatTzBadge(s_tz_offset_min, tzb, sizeof(tzb));
+    char line1[80];
+    if (synced) {
+        std::snprintf(line1, sizeof(line1), "%04d-%02d-%02d %02d:%02d (%s)%s",
                       tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                      tmv.tm_hour, tmv.tm_min,
-                      note4_rtc_is_ready() ? " (RTC)" : "");
+                      tmv.tm_hour, tmv.tm_min, tzb,
+                      note4_rtc_is_ready() ? " · RTC" : "");
     } else {
-        std::snprintf(clock_buf, sizeof(clock_buf), "Clock waiting for Wi-Fi sync");
+        std::snprintf(line1, sizeof(line1), "Clock awaiting Wi-Fi / Portal sync (%s)", tzb);
     }
-    note4_canvas_draw_text_clipped(c, 8, y, clock_buf, cw - 16, 1, false);
-    y += 19;
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 4,
+                                        line1, safe_w - 18, NOTE4_FONT_UI_SMALL, true, false);
 
     char ip[24] = {0};
-    char net_line[72];
-    if (note4_http_get_lan_ip(ip, static_cast<int>(sizeof(ip)))) {
-        std::snprintf(net_line, sizeof(net_line), "LAN Portal: http://%s/", ip);
-    } else {
-        std::snprintf(net_line, sizeof(net_line), "Wi-Fi: Disconnected");
-    }
-    note4_canvas_draw_text_clipped(c, 8, y, net_line, cw - 16, 1, false);
-    y += 19;
-
     size_t fs_tot = 0, fs_used = 0;
     (void)esp_littlefs_info("files", &fs_tot, &fs_used);
-    char pwr_line[80];
-    std::snprintf(pwr_line, sizeof(pwr_line),
-                  "Bat: %d%% (%dmV)%s | FS: %.1f/%.1fMB",
-                  s_bat_pct >= 0 ? s_bat_pct : 0, s_bat_mv,
-                  s_bat_full ? " FULL" : (s_bat_charging ? " CHG" : ""),
-                  static_cast<double>(fs_used) / 1048576.0,
-                  static_cast<double>(fs_tot) / 1048576.0);
-    note4_canvas_draw_text_clipped(c, 8, y, pwr_line, cw - 16, 1, false);
-    y += 22;
+    char line2[96];
+    if (note4_http_get_lan_ip(ip, static_cast<int>(sizeof(ip)))) {
+        std::snprintf(line2, sizeof(line2), "http://%s/ · %dmV · FS %.1f/%.1fMB",
+                      ip, s_bat_mv,
+                      static_cast<double>(fs_used) / 1048576.0,
+                      static_cast<double>(fs_tot) / 1048576.0);
+    } else {
+        std::snprintf(line2, sizeof(line2), "Wi-Fi Offline · %dmV · FS %.1f/%.1fMB",
+                      s_bat_mv,
+                      static_cast<double>(fs_used) / 1048576.0,
+                      static_cast<double>(fs_tot) / 1048576.0);
+    }
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 23,
+                                        line2, safe_w - 18, NOTE4_FONT_UI_SMALL, false, false);
+    y += 50;
 
-    const int box_h = ch - y - 26;
-    if (box_h > 30) {
-        note4_canvas_rect(c, 6, y, cw - 12, box_h, true);
-        note4_canvas_draw_text(c, 12, y + 4, "[Sticky Memo]", 1, false);
-
-        note4::PageMetrics mm;
-        mm.max_width_px = cw - 24;
-        mm.max_lines = std::max(1, (box_h - 24) / 18);
-        mm.font_scale = 1;
-        std::vector<note4::TextLineSpan> mlines;
-        note4::WrapSinglePage(s_memo_text, 0, mm, &mlines);
-
-        int my = y + 23;
-        for (const auto &sp : mlines) {
-            if (sp.length > 0) {
-                note4_canvas_draw_text_n(c, 12, my,
-                                         s_memo_text.data() + sp.start_offset,
-                                         sp.length, 1, false);
-            }
-            my += 18;
-        }
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    const size_t cb_count = note4::CountMarkdownCheckboxes(s_memo_text);
+    if (cb_count > 0 && s_memo_cursor > cb_count) {
+        s_memo_cursor = 0;
     }
 
-    DrawBottomFooter(c, nullptr, "Front OK: Back", -1);
+    const int box_h = ch - kFooterHeight - 4 - y;
+    if (box_h > 44) {
+        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, box_h, 7, true);
+        const char *hdr_lbl = (now_ms < s_memo_banner_until_ms && !s_memo_banner.empty())
+                                  ? s_memo_banner.c_str()
+                                  : "Sticky Memo (NFC / Agent / Web)";
+        note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 10, y + 5,
+                                            hdr_lbl, safe_w - 20, NOTE4_FONT_UI_SMALL, true, false);
+        note4_canvas_dotted_hline(c, NOTE4_SAFE_PAD_X + 10, y + 23, safe_w - 20, 3);
+
+        const int inner_w = safe_w - 20;
+        const int inner_h = std::max(40, box_h - 30);
+        note4::LayoutRichMarkdown(s_memo_text.data(), s_memo_text.size(),
+                                  inner_w, inner_h, &s_memo_md_doc);
+
+        const int focused_cb = (cb_count > 0 && s_memo_cursor < cb_count)
+                                   ? static_cast<int>(s_memo_cursor)
+                                   : -1;
+        /* Auto-follow the page containing the focused checkbox */
+        if (focused_cb >= 0) {
+            for (size_t p = 0; p < s_memo_md_doc.pages.size(); ++p) {
+                const auto &sl = s_memo_md_doc.pages[p];
+                for (size_t k = 0; k < sl.line_count; ++k) {
+                    if (s_memo_md_doc.lines[sl.first_line + k].checkbox_index == focused_cb) {
+                        s_memo_page_idx = p;
+                        break;
+                    }
+                }
+            }
+        }
+        if (s_memo_page_idx >= s_memo_md_doc.pages.size()) {
+            s_memo_page_idx = 0;
+        }
+        note4::RenderRichMarkdownPage(c, s_memo_md_doc, s_memo_page_idx,
+                                      NOTE4_SAFE_PAD_X + 10, y + 27, inner_w, focused_cb);
+    }
+
+    if (cb_count > 0) {
+        if (s_memo_cursor < cb_count) {
+            char left_stat[24];
+            std::snprintf(left_stat, sizeof(left_stat), "Task %u/%u",
+                          static_cast<unsigned>(s_memo_cursor + 1),
+                          static_cast<unsigned>(cb_count));
+            DrawBottomFooter(c, left_stat, "Up/Dn:Move · OK:Check", -1);
+        } else {
+            DrawBottomFooter(c, "< Back", "Front OK: Return to Menu", -1);
+        }
+    } else {
+        DrawBottomFooter(c, nullptr, "Front OK: Back to Menu", -1);
+    }
 }
 
 void RenderPomodoro(note4_canvas_t *c)
 {
     note4_canvas_clear(c, true);
     const int cw = note4_canvas_width(c);
+    const int ch = note4_canvas_height(c);
     DrawTopHeader(c, "Pomodoro Focus Timer");
 
-    const char *phase = s_pomo_break_phase ? "SHORT BREAK (5m)" : "DEEP FOCUS (25m)";
-    note4_canvas_draw_text_centered(c, 42, phase, 1, false);
+    const int card_w = cw - NOTE4_SAFE_PAD_X * 2;
+    const int card_h = ch - kBodyTopY - kFooterHeight - 8;
+    note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, kBodyTopY + 2, card_w, card_h, 10, true);
+
+    const char *phase = s_pomo_break_phase ? "SHORT BREAK · 5 MIN" : "DEEP FOCUS · 25 MIN";
+    note4_canvas_draw_role_text_centered(c, kBodyTopY + 14, phase, NOTE4_FONT_UI_SMALL, true, false);
 
     const int mins = s_pomo_seconds_left / 60;
     const int secs = s_pomo_seconds_left % 60;
     char big_time[24];
     std::snprintf(big_time, sizeof(big_time), "%02d:%02d", mins, secs);
-    note4_canvas_draw_text_centered(c, 76, big_time, 2, false);
+    const int tw = note4_font_role_text_width_scaled(NOTE4_FONT_UI_HERO, 2, big_time, true);
+    (void)note4_canvas_draw_role_text_scaled(c, std::max(NOTE4_SAFE_PAD_X, (cw - tw) / 2),
+                                             kBodyTopY + 38, big_time,
+                                             NOTE4_FONT_UI_HERO, 2, true, false);
 
     const int total_sec = s_pomo_break_phase ? (5 * 60) : (25 * 60);
     const int elapsed_permille = ((total_sec - s_pomo_seconds_left) * 1000) / total_sec;
-    note4_canvas_progress_bar(c, 24, 124, cw - 48, 14, elapsed_permille);
+    note4_canvas_round_progress_bar(c, NOTE4_SAFE_PAD_X + 20, kBodyTopY + 110,
+                                    card_w - 40, 14, elapsed_permille);
 
     char sess[64];
-    std::snprintf(sess, sizeof(sess), "%s  |  Done: %d",
+    std::snprintf(sess, sizeof(sess), "%s  ·  Completed: %d",
                   s_pomo_running ? "RUNNING" : "PAUSED", s_pomo_completed);
-    note4_canvas_draw_text_centered(c, 152, sess, 1, false);
-    note4_canvas_draw_text_centered(c, 184, "Up: Start/Pause | Dn: Reset", 1, false);
+    note4_canvas_draw_role_text_centered(c, kBodyTopY + 134, sess, NOTE4_FONT_UI_BODY, true, false);
+    note4_canvas_draw_role_text_centered(c, kBodyTopY + 160, "Up: Start/Pause  ·  Down: Switch/Reset",
+                                         NOTE4_FONT_UI_SMALL, false, false);
 
-    DrawBottomFooter(c, nullptr, "Front OK: Back", -1);
+    DrawBottomFooter(c, nullptr, "Front OK: Back to Menu", -1);
 }
 
 void RenderCanvasLocked()
 {
     if (!s_comp_canvas) return;
     note4_canvas_set_rotation(s_comp_canvas, s_rotation);
+
+    if (s_standby_active) {
+        RenderStandbyClock(s_comp_canvas);
+        return;
+    }
 
     switch (s_overlay) {
         case OverlayView::kMainMenu:
@@ -1515,7 +1978,7 @@ void RenderCanvasLocked()
             for (size_t i = 0; i < s_book.ChapterCount(); ++i) {
                 char buf[112];
                 std::snprintf(buf, sizeof(buf), "%s%u. %s",
-                              (i == s_chapter_idx) ? "* " : "  ",
+                              (i == s_chapter_idx) ? "* " : "",
                               static_cast<unsigned>(i + 1),
                               s_book.ChapterMeta(i).display_title.c_str());
                 items.emplace_back(buf);
@@ -1549,7 +2012,7 @@ void RenderCanvasLocked()
                 const bool act = (p == s_active_book_path);
                 const size_t slash = p.find_last_of('/');
                 const std::string fname = (slash == std::string::npos) ? p : p.substr(slash + 1);
-                items.push_back(std::string(act ? "* " : "  ") + fname);
+                items.push_back(std::string(act ? "* " : "") + fname);
             }
             if (s_library_paths.empty()) {
                 items.emplace_back("(No books in /files yet)");
@@ -1587,7 +2050,15 @@ void OnPeriodicTimer(void *arg)
     (void)note4_rtc_sync_from_system_time();
 
     Lock();
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
     bool need_redraw = false;
+    bool force_full = false;
+
+    float secs = 0.0f;
+    const muse_mode_t mm = muse_state_mode(&secs);
+    if (mm != MUSE_MODE_IDLE || !MusePairedReady() || s_pomo_running || CheckMuseImageShown()) {
+        s_last_user_activity_ms = now_ms;
+    }
 
     if (s_pomo_running) {
         const int64_t now_us = esp_timer_get_time();
@@ -1616,18 +2087,44 @@ void OnPeriodicTimer(void *arg)
         }
     }
 
-    static int s_last_clock_min = -1;
-    if (s_overlay == OverlayView::kDeskStatusMemo) {
-        time_t now = std::time(nullptr);
-        const int cur_min = static_cast<int>((now / 60) % 60);
-        if (cur_min != s_last_clock_min) {
-            s_last_clock_min = cur_min;
+    /* Check Zero-mW Standby Desk Clock entry or minute tick */
+    if (!s_standby_active && s_standby_minutes > 0 &&
+        s_last_user_activity_ms > 0 &&
+        (now_ms - s_last_user_activity_ms) >= static_cast<int64_t>(s_standby_minutes) * 60000LL) {
+        s_standby_active = true;
+        struct tm tmv;
+        s_last_standby_min = GetLocalBrokenTime(&tmv, nullptr) ? tmv.tm_min : -1;
+        need_redraw = true;
+        force_full = true;
+    } else if (s_standby_active) {
+        struct tm tmv;
+        if (GetLocalBrokenTime(&tmv, nullptr) && tmv.tm_min != s_last_standby_min) {
+            s_last_standby_min = tmv.tm_min;
+            need_redraw = true;
+        }
+    } else {
+        static int s_last_hdr_min = -1;
+        struct tm tmv;
+        if (GetLocalBrokenTime(&tmv, nullptr) && tmv.tm_min != s_last_hdr_min) {
+            s_last_hdr_min = tmv.tm_min;
+            if (s_overlay == OverlayView::kDeskStatusMemo ||
+                (s_primary_mode == NOTE4_MODE_MUSE && s_muse_transcript_screen && s_overlay == OverlayView::kNone)) {
+                need_redraw = true;
+            }
+        }
+    }
+
+    if (s_ebook_voice_active && mm == MUSE_MODE_IDLE &&
+        s_ebook_voice_hide_ms > 0 && now_ms >= s_ebook_voice_hide_ms) {
+        s_ebook_voice_active = false;
+        s_ebook_voice_hide_ms = 0;
+        if (s_primary_mode == NOTE4_MODE_EBOOK && s_overlay == OverlayView::kNone && !s_standby_active) {
             need_redraw = true;
         }
     }
 
     if (need_redraw && note4_companion_owns_screen()) {
-        RequestRenderLocked(false);
+        RequestRenderLocked(force_full);
     }
     Unlock();
 }
@@ -1690,20 +2187,21 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         return ESP_ERR_NO_MEM;
     }
 
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READONLY, &h) == ESP_OK) {
-        uint8_t rot = 0, fsc = 1, utx = 1, atx = 1, mtx = 1, mlay = 0;
+        uint8_t rot = 0, fsc = 1, utx = 1, atx = 1, mtx = 1, mlay = 0, stby = 5;
+        int16_t tz = 480;
         uint32_t ch = 0, ofs = 0;
-        if (nvs_get_u8(h, "rot", &rot) == ESP_OK) {
-            s_rotation = static_cast<note4_rotation_t>(rot & 3U);
-        }
-        if (nvs_get_u8(h, "fscale", &fsc) == ESP_OK) {
-            s_font_scale = (fsc >= 2) ? 2 : 1;
-        }
+        if (nvs_get_u8(h, "rot", &rot) == ESP_OK) s_rotation = static_cast<note4_rotation_t>(rot & 3U);
+        if (nvs_get_u8(h, "fscale", &fsc) == ESP_OK) s_font_scale = (fsc >= 2) ? 2 : 1;
         if (nvs_get_u8(h, "utx", &utx) == ESP_OK) s_show_user_tx = (utx != 0);
         if (nvs_get_u8(h, "atx", &atx) == ESP_OK) s_show_agent_tx = (atx != 0);
         if (nvs_get_u8(h, "mtx", &mtx) == ESP_OK) s_auto_tx_when_muted = (mtx != 0);
         if (nvs_get_u8(h, "mlay", &mlay) == ESP_OK) s_muse_transcript_screen = (mlay != 0);
+        if (nvs_get_u8(h, "stby", &stby) == ESP_OK && stby <= 60) s_standby_minutes = stby;
+        if (nvs_get_i16(h, "tz_min", &tz) == ESP_OK && tz >= -720 && tz <= 840) s_tz_offset_min = tz;
         if (nvs_get_u32(h, "chap", &ch) == ESP_OK) s_chapter_idx = ch;
         if (nvs_get_u32(h, "ofs", &ofs) == ESP_OK) s_char_offset = ofs;
 
@@ -1715,6 +2213,7 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         nvs_close(h);
     }
 
+    EnsureNote4SpeakerDspTuning();
     (void)muse_settings_set_rotation(static_cast<int>(s_rotation));
 
     note4_canvas_init(s_comp_canvas, s_rotation);
@@ -1740,12 +2239,12 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         }
     }
 
-    ESP_LOGI(TAG, "NOTE4 UI ready (rot=%d deg, layout=%s, font=%dx, history=%u msgs, book=%s)",
+    ESP_LOGI(TAG, "NOTE4 Companion v3.6 ready (rot=%d deg, layout=%s, tz=%+dm, stby=%um, dsp=%s)",
              note4_rotation_degrees(s_rotation),
              s_muse_transcript_screen ? "TEXT" : "FACE",
-             s_font_scale,
-             static_cast<unsigned>(s_chat_history.size()),
-             s_active_book_path.c_str());
+             static_cast<int>(s_tz_offset_min),
+             static_cast<unsigned>(s_standby_minutes),
+             s_voice_boost_on ? "ON" : "OFF");
     return ESP_OK;
 }
 
@@ -1808,12 +2307,15 @@ extern "C" note4_primary_mode_t note4_companion_get_mode(void)
 extern "C" void note4_companion_set_mode(note4_primary_mode_t mode, bool force_full_refresh)
 {
     Lock();
+    s_standby_active = false;
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
     s_overlay = OverlayView::kNone;
     s_primary_mode = mode;
     if (mode == NOTE4_MODE_EBOOK) {
         s_pending_open_if_needed = true;
         RequestRenderLocked(force_full_refresh);
     } else {
+        s_ebook_voice_active = false;
         s_muse_dirty = true;
         s_chat_doc_dirty = true;
         RequestReturnToActiveScreenLocked(force_full_refresh);
@@ -1835,8 +2337,67 @@ extern "C" bool note4_companion_is_active(void)
     return s_primary_mode == NOTE4_MODE_EBOOK;
 }
 
+extern "C" bool note4_companion_should_mute_pa(void)
+{
+    if (s_standby_active) return true;
+    if (s_primary_mode != NOTE4_MODE_EBOOK) return false;
+    /* Allow spoken answers when user holds OK inside eBook mode to ask about the book! */
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    if (s_ebook_voice_active || now_ms < s_ebook_audio_allow_until_ms) {
+        return false;
+    }
+    return true;
+}
+
+extern "C" bool note4_companion_is_standby(void)
+{
+    return s_standby_active;
+}
+
+extern "C" void note4_companion_note_user_activity(void)
+{
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+}
+
+extern "C" bool note4_companion_wake_from_standby(void)
+{
+    Lock();
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    if (!s_standby_active) {
+        Unlock();
+        return false;
+    }
+    s_standby_active = false;
+    s_muse_dirty = true;
+    s_chat_doc_dirty = true;
+    if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) {
+        note4_nfc_set_power(true);
+    }
+    RequestReturnToActiveScreenLocked(true);
+    Unlock();
+    return true;
+}
+
+extern "C" bool note4_companion_is_turn_busy(void)
+{
+    float secs = 0.0f;
+    const muse_mode_t mm = muse_state_mode(&secs);
+    if (mm == MUSE_MODE_LISTENING || mm == MUSE_MODE_THINKING || mm == MUSE_MODE_SPEAKING) {
+        return true;
+    }
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if (muse_subs_band_shown()) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 extern "C" bool note4_companion_owns_screen(void)
 {
+    if (s_standby_active) {
+        return true;
+    }
     if (s_primary_mode == NOTE4_MODE_EBOOK) {
         return true;
     }
@@ -1844,7 +2405,6 @@ extern "C" bool note4_companion_owns_screen(void)
         return true;
     }
     SyncNativeMuseMenuFlag();
-    /* In Muse mode: yield to LVGL during BLE pairing, native Muse menu, or image display */
     if (!MusePairedReady() || s_native_muse_menu_active || CheckMuseImageShown()) {
         return false;
     }
@@ -1859,10 +2419,6 @@ extern "C" bool note4_companion_is_native_menu_active(void)
 
 extern "C" bool note4_companion_wants_immediate_ok(void)
 {
-    /* Menus & dialogs intercept single-click OK immediately. On primary Muse views
-     * and Full-Screen Markdown (`kAgentInfoCard`), OK stays unblocked so Hold OK
-     * starts Push-to-Talk, 2x OK switches Muse <-> eBook, and 1x OK switches FACE <-> TEXT
-     * (or exits the Markdown/Image screen). */
     return s_overlay != OverlayView::kNone && s_overlay != OverlayView::kAgentInfoCard;
 }
 
@@ -1934,6 +2490,59 @@ extern "C" void note4_companion_dismiss_image(void)
     Unlock();
 }
 
+extern "C" void note4_companion_notify_ebook_ptt_started(void)
+{
+    Lock();
+    s_standby_active = false;
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    if (s_primary_mode == NOTE4_MODE_EBOOK) {
+        s_ebook_voice_active = true;
+        s_ebook_voice_reply.clear();
+        s_ebook_voice_hide_ms = 0;
+        s_ebook_audio_allow_until_ms = s_last_user_activity_ms + 45000LL;
+        RequestRenderLocked(false);
+    }
+    Unlock();
+}
+
+extern "C" size_t note4_companion_build_ebook_context(char *out_utf8, size_t cap)
+{
+    if (!out_utf8 || cap < 64) return 0;
+    out_utf8[0] = '\0';
+    Lock();
+    if (s_primary_mode != NOTE4_MODE_EBOOK || !s_book.IsOpen() || s_book.ChapterCount() == 0) {
+        Unlock();
+        return 0;
+    }
+
+    const note4::EpubChapterInfo &ch_meta = s_book.ChapterMeta(s_chapter_idx);
+    const std::string &txt = s_book.CachedChapterText();
+    const size_t start = std::min(s_char_offset, txt.size());
+    size_t excerpt_len = std::min<size_t>(680, txt.size() - start);
+    while (excerpt_len > 0 &&
+           (static_cast<unsigned char>(txt[start + excerpt_len]) & 0xC0U) == 0x80U) {
+        --excerpt_len;
+    }
+    std::string excerpt = txt.substr(start, excerpt_len);
+    for (char &ch : excerpt) {
+        if (ch == '\r' || ch == '\n' || ch == ']') ch = ' ';
+    }
+
+    const int n = std::snprintf(
+        out_utf8, cap,
+        "[eBook Context: Reading \"%s\", Ch %u/%u (\"%s\"), Pg %u/%u. Page excerpt: %s]\n",
+        s_book.Title().c_str(),
+        static_cast<unsigned>(s_chapter_idx + 1),
+        static_cast<unsigned>(s_book.ChapterCount()),
+        ch_meta.display_title.c_str(),
+        static_cast<unsigned>(s_page_idx + 1),
+        static_cast<unsigned>(std::max<size_t>(1, s_page_offsets.size())),
+        excerpt.c_str());
+    Unlock();
+    if (n <= 0) return 0;
+    return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
+}
+
 extern "C" void note4_companion_enter_reader(void)
 {
     note4_companion_set_mode(NOTE4_MODE_EBOOK, true);
@@ -1947,6 +2556,7 @@ extern "C" void note4_companion_exit_to_muse(void)
 extern "C" void note4_companion_adjust_volume(int delta_pct)
 {
     Lock();
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
     int cur = muse_settings_volume();
     bool spk_on = muse_settings_speaker_on();
     if (!spk_on && delta_pct > 0) {
@@ -1964,11 +2574,10 @@ extern "C" void note4_companion_adjust_volume(int delta_pct)
         spk_on = true;
     }
 
-    s_vol_toast_until_ms = (esp_timer_get_time() / 1000LL) + 2500;
+    s_vol_toast_until_ms = s_last_user_activity_ms + 2500;
     s_muse_dirty = true;
     s_chat_doc_dirty = true;
 
-    /* Show native vertical Volume Bar in FACE mode as well! */
     muse_ui_show_volume_hint(spk_on ? next : 0);
     note4_board_notify_epd();
     Unlock();
@@ -1978,8 +2587,10 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
 {
     if (!utf8_text || utf8_text[0] == '\0') return;
     Lock();
-    std::string norm = note4::FormatStructuredMarkdown(
-        utf8_text, std::strlen(utf8_text), NOTE4_DO_TRANSLIT);
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    std::string stripped = StripInjectedEbookContextPrefix(utf8_text);
+    std::string norm = note4::NormalizeMarkdownPreservingSyntax(
+        stripped.data(), stripped.size(), NOTE4_DO_TRANSLIT);
     if (norm.empty()) {
         Unlock();
         return;
@@ -1996,8 +2607,6 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
         }
     } else if (!s_chat_history.empty() && !s_chat_history.back().is_user &&
                !s_chat_history.back().is_final && !s_turn_has_user_entry) {
-        /* Under VOICE_NOTE=1, `message.user` can arrive right after `delta.message_start`:
-         * insert `You:` right above the active assistant reply so chronological order holds! */
         ChatHistoryItem uitem;
         uitem.is_user = true;
         uitem.is_final = is_final;
@@ -2005,7 +2614,6 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
         s_chat_history.insert(s_chat_history.end() - 1, std::move(uitem));
         changed = true;
     } else {
-        /* Avoid duplicate final `message.user` echo if identical to the latest user turn */
         bool dup = false;
         for (size_t i = s_chat_history.size(); i > 0; --i) {
             if (s_chat_history[i - 1].is_user) {
@@ -2047,11 +2655,29 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
 {
     if (!utf8_text || utf8_text[0] == '\0') return;
     Lock();
-    std::string formatted = note4::FormatStructuredMarkdown(
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    s_last_user_activity_ms = now_ms;
+
+    std::string raw_md = note4::NormalizeMarkdownPreservingSyntax(
         utf8_text, std::strlen(utf8_text), NOTE4_DO_TRANSLIT);
-    if (formatted.empty()) {
+    if (raw_md.empty()) {
         Unlock();
         return;
+    }
+
+    if (s_ebook_voice_active) {
+        s_ebook_voice_reply = note4::FormatStructuredMarkdown(
+            raw_md.data(), raw_md.size(), NOTE4_DO_TRANSLIT);
+        for (char &ch : s_ebook_voice_reply) {
+            if (ch == '\n' || ch == '\r') ch = ' ';
+        }
+        s_ebook_audio_allow_until_ms = now_ms + 30000LL;
+        if (is_final) {
+            s_ebook_voice_hide_ms = now_ms + 12000LL;
+        }
+        if (s_primary_mode == NOTE4_MODE_EBOOK && s_overlay == OverlayView::kNone) {
+            s_comp_needs_render = true;
+        }
     }
 
     const std::string id_str = (msg_id && msg_id[0] != '\0') ? std::string(msg_id) : std::string();
@@ -2065,7 +2691,6 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
             }
         }
     }
-    /* Upgrade an in-flight BLE-subs or anonymous assistant slot from the same turn */
     if (match_idx < 0 && !s_chat_history.empty() && !s_chat_history.back().is_user) {
         ChatHistoryItem &back = s_chat_history.back();
         if (back.from_ble_subs || (!back.is_final && (back.msg_id.empty() || id_str.empty()))) {
@@ -2080,10 +2705,9 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
             slot.msg_id = id_str;
         }
         slot.from_ble_subs = false;
-        /* Never let an accidental shorter partial clobber a longer accumulated message */
-        if (is_final || formatted.size() >= slot.text.size()) {
-            if (slot.text != formatted || slot.is_final != is_final) {
-                slot.text = std::move(formatted);
+        if (is_final || raw_md.size() >= slot.text.size()) {
+            if (slot.text != raw_md || slot.is_final != is_final) {
+                slot.text = std::move(raw_md);
                 slot.is_final = is_final;
                 changed = true;
             }
@@ -2094,7 +2718,7 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
         aitem.is_final = is_final;
         aitem.from_ble_subs = false;
         aitem.msg_id = id_str;
-        aitem.text = std::move(formatted);
+        aitem.text = std::move(raw_md);
         s_chat_history.push_back(std::move(aitem));
         changed = true;
     }
@@ -2124,6 +2748,9 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
 {
     if (!chunk_utf8 || chunk_utf8[0] == '\0') return;
     Lock();
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    s_last_user_activity_ms = now_ms;
+
     if (!s_ble_subs_have_id || reply_id != s_ble_subs_reply_id) {
         s_ble_subs_have_id = true;
         s_ble_subs_reply_id = reply_id;
@@ -2138,17 +2765,27 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
         }
     }
 
-    /* If Wi-Fi `/chat/subscribe` already delivered full Markdown text for the active
-     * turn, keep Wi-Fi's structured formatting rather than overwriting with plain BLE words. */
+    if (s_ebook_voice_active) {
+        s_ebook_voice_reply = note4::FormatStructuredMarkdown(
+            s_ble_subs_accum.data(), s_ble_subs_accum.size(), NOTE4_DO_TRANSLIT);
+        s_ebook_audio_allow_until_ms = now_ms + 25000LL;
+        if ((flags & 0x01U) != 0) {
+            s_ebook_voice_hide_ms = now_ms + 12000LL;
+        }
+        if (s_primary_mode == NOTE4_MODE_EBOOK && s_overlay == OverlayView::kNone) {
+            s_comp_needs_render = true;
+        }
+    }
+
     if (!s_chat_history.empty() && !s_chat_history.back().is_user &&
         !s_chat_history.back().from_ble_subs && !s_chat_history.back().is_final) {
         Unlock();
         return;
     }
 
-    std::string formatted = note4::FormatStructuredMarkdown(
+    std::string raw_md = note4::NormalizeMarkdownPreservingSyntax(
         s_ble_subs_accum.data(), s_ble_subs_accum.size(), NOTE4_DO_TRANSLIT);
-    if (formatted.empty()) {
+    if (raw_md.empty()) {
         Unlock();
         return;
     }
@@ -2166,7 +2803,7 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
     const bool is_final = (flags & 0x01U) != 0;
     if (match_idx >= 0) {
         auto &slot = s_chat_history[static_cast<size_t>(match_idx)];
-        slot.text = std::move(formatted);
+        slot.text = std::move(raw_md);
         slot.is_final = slot.is_final || is_final;
     } else {
         ChatHistoryItem aitem;
@@ -2174,7 +2811,7 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
         aitem.is_final = is_final;
         aitem.from_ble_subs = true;
         aitem.msg_id = ble_id;
-        aitem.text = std::move(formatted);
+        aitem.text = std::move(raw_md);
         s_chat_history.push_back(std::move(aitem));
     }
 
@@ -2190,10 +2827,12 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
 
 extern "C" void note4_companion_notify_muse_image(bool active, int duration_ms)
 {
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
     if (active) {
+        s_standby_active = false;
         s_muse_image_active = true;
         if (duration_ms > 0) {
-            s_muse_image_until_ms = (esp_timer_get_time() / 1000LL) + duration_ms;
+            s_muse_image_until_ms = s_last_user_activity_ms + duration_ms;
         } else if (duration_ms == 0 && s_muse_image_until_ms == 0) {
             s_muse_image_until_ms = 0;
         }
@@ -2215,9 +2854,12 @@ extern "C" void note4_companion_notify_muse_image(bool active, int duration_ms)
     }
 }
 
-extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool *out_force_full)
+extern "C" bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
+                                                  bool *out_force_full,
+                                                  bool *out_enter_standby_poweroff)
 {
     if (!s_comp_canvas || !out_canvas || !out_force_full) return false;
+    if (out_enter_standby_poweroff) *out_enter_standby_poweroff = false;
 
     bool do_hide_lvgl_img = false;
     Lock();
@@ -2231,7 +2873,36 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
     }
 
     Lock();
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+
     /* 1. Execute deferred flash / filesystem tasks safely on epd_worker_task's internal stack */
+    if (s_pending_save_note) {
+        s_pending_save_note = false;
+        if (note4_companion_ensure_storage() == ESP_OK) {
+            FILE *fp = std::fopen(s_pending_save_note_path.c_str(), "wb");
+            if (fp) {
+                std::fwrite(s_pending_save_note_body.data(), 1, s_pending_save_note_body.size(), fp);
+                std::fclose(fp);
+            }
+            ScanLibraryFiles();
+            if (s_pending_save_note_open) {
+                s_active_book_path = s_pending_save_note_path;
+                s_pending_save_note_open = false;
+                OpenActiveBookNow(true);
+                s_primary_mode = NOTE4_MODE_EBOOK;
+                s_overlay = OverlayView::kNone;
+                s_comp_needs_render = true;
+                s_comp_force_full = true;
+            }
+        }
+        s_pending_save_note_body.clear();
+    }
+
+    if (s_pending_spk_dsp_save) {
+        s_pending_spk_dsp_save = false;
+        muse_spk_dsp_enable(s_voice_boost_on);
+    }
+
     if (s_pending_scan_library) {
         s_pending_scan_library = false;
         ScanLibraryFiles();
@@ -2279,7 +2950,27 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
         SaveCorePrefsToNvsNow();
     }
 
-    /* 2. Check timed image expiry and native menu auto-close */
+    /* 2. Poll Two-Way NT3H2111 NFC Tag for incoming phone-beamed notes */
+#if CONFIG_NOTE4_FEATURE_NFC_PORTAL
+    if (!s_standby_active && (now_ms - s_last_nfc_poll_ms) >= 650) {
+        s_last_nfc_poll_ms = now_ms;
+        char nfc_note[320] = {0};
+        if (note4_nfc_poll_incoming_ndef(nfc_note, sizeof(nfc_note))) {
+            s_last_user_activity_ms = now_ms;
+            s_memo_text = note4::NormalizeMarkdownPreservingSyntax(
+                nfc_note, std::strlen(nfc_note), NOTE4_DO_TRANSLIT);
+            SaveMemoToDiskNow();
+            s_memo_banner = "NFC Note Beamed from Phone!";
+            s_memo_banner_until_ms = now_ms + 8000LL;
+            s_memo_cursor = 0;
+            s_overlay = OverlayView::kDeskStatusMemo;
+            s_comp_needs_render = true;
+            s_comp_force_full = false;
+        }
+    }
+#endif
+
+    /* 3. Check timed image expiry and native menu auto-close */
     bool img_expired = false;
     (void)CheckMuseImageShown(&img_expired);
     if (img_expired) {
@@ -2287,7 +2978,7 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
     }
     SyncNativeMuseMenuFlag();
 
-    /* 3. Track pairing transitions & live Muse mode transitions */
+    /* 4. Track pairing transitions & live Muse mode transitions */
     static int s_last_paired_state = -1;
     const int cur_paired = MusePairedReady() ? 1 : 0;
     if (cur_paired != s_last_paired_state) {
@@ -2302,9 +2993,13 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
     float secs = 0.0f;
     const int cur_mode = static_cast<int>(muse_state_mode(&secs));
     if (cur_mode != s_last_muse_mode) {
+        s_last_user_activity_ms = now_ms;
+        if (s_standby_active && cur_mode != static_cast<int>(MUSE_MODE_IDLE)) {
+            s_standby_active = false;
+            if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) note4_nfc_set_power(true);
+        }
         if (cur_mode == static_cast<int>(MUSE_MODE_LISTENING) &&
             s_last_muse_mode != static_cast<int>(MUSE_MODE_LISTENING)) {
-            /* Start a fresh turn BELOW past conversation history (never erase history!) */
             for (auto &it : s_chat_history) {
                 it.is_final = true;
             }
@@ -2325,12 +3020,19 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
             if (finalized_any) {
                 s_pending_history_save = true;
             }
+            if (s_ebook_voice_active && s_ebook_voice_hide_ms == 0) {
+                s_ebook_voice_hide_ms = now_ms + 12000LL;
+                s_ebook_audio_allow_until_ms = now_ms + 4000LL;
+            }
             s_chat_doc_dirty = true;
         } else {
             s_chat_doc_dirty = true;
         }
         s_last_muse_mode = cur_mode;
         s_muse_dirty = true;
+        if (s_primary_mode == NOTE4_MODE_EBOOK && s_ebook_voice_active) {
+            s_comp_needs_render = true;
+        }
     }
 
     const int vol = muse_settings_volume();
@@ -2341,15 +3043,12 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
         s_muse_dirty = true;
     }
 
-    const int64_t now_ms = esp_timer_get_time() / 1000LL;
     if (s_vol_toast_until_ms > 0 && now_ms >= s_vol_toast_until_ms) {
         s_vol_toast_until_ms = 0;
         s_chat_doc_dirty = true;
         s_muse_dirty = true;
     }
 
-    /* Acknowledge pending hint stay on TEXT mode WITHOUT overwriting full assistant
-     * replies with short 2-line `muse_state_caption` slices! */
     static char s_cap_buf[512];
     s_cap_buf[0] = '\0';
     uint32_t ver = 0;
@@ -2373,10 +3072,11 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
     }
 
     const bool auto_muse_due =
-        (s_primary_mode == NOTE4_MODE_MUSE &&
+        (!s_standby_active &&
+         s_primary_mode == NOTE4_MODE_MUSE &&
          s_overlay == OverlayView::kNone &&
          s_muse_dirty &&
-         (now_ms - s_last_muse_draw_ms) >= 260);
+         (now_ms - s_last_muse_draw_ms) >= 220);
 
     if (!s_comp_needs_render && !auto_muse_due) {
         Unlock();
@@ -2384,22 +3084,33 @@ extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool 
     }
 
     const bool first_boot_draw =
-        (s_primary_mode == NOTE4_MODE_MUSE &&
+        (!s_standby_active &&
+         s_primary_mode == NOTE4_MODE_MUSE &&
          s_overlay == OverlayView::kNone &&
          s_last_muse_draw_ms == 0);
 
     RenderCanvasLocked();
     std::memcpy(out_canvas, s_comp_canvas, sizeof(note4_canvas_t));
     *out_force_full = s_comp_force_full || first_boot_draw;
+    if (out_enter_standby_poweroff) {
+        *out_enter_standby_poweroff = s_standby_active;
+    }
+    if (s_standby_active && CONFIG_NOTE4_FEATURE_NFC_PORTAL) {
+        note4_nfc_set_power(false);
+    }
     s_comp_needs_render = false;
     s_comp_force_full = false;
     Unlock();
     return true;
 }
 
+extern "C" bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool *out_force_full)
+{
+    return note4_companion_service_worker_ex(out_canvas, out_force_full, nullptr);
+}
+
 extern "C" void note4_companion_poll_muse_transcript(void)
 {
-    /* Handled inside note4_companion_service_worker() */
 }
 
 extern "C" bool note4_agent_show_markdown(const char *title,
@@ -2407,18 +3118,20 @@ extern "C" bool note4_agent_show_markdown(const char *title,
                                           bool save_memo)
 {
     if (!markdown_utf8) markdown_utf8 = "";
-    /* Safe to call from noise_ctrl_task (PSRAM stack): zero flash/SPI I/O here! */
     muse_state_set_asleep(false);
     muse_state_poke();
 
     Lock();
+    s_standby_active = false;
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) note4_nfc_set_power(true);
+
     s_muse_image_active = false;
     s_muse_image_until_ms = 0;
     s_pending_hide_lvgl_image = true;
 
     s_info_title = (title && title[0]) ? std::string(title) : std::string();
     std::string combined;
-    /* Prepend `# title` onto Page 1 only when explicitly supplied and not already a `#` heading */
     const char *lead = markdown_utf8;
     while (*lead == ' ' || *lead == '\n' || *lead == '\r' || *lead == '\t') ++lead;
     if (!s_info_title.empty() && *lead != '#') {
@@ -2432,7 +3145,7 @@ extern "C" bool note4_agent_show_markdown(const char *title,
     ReflowInfoCard();
 
     if (save_memo && markdown_utf8[0] != '\0') {
-        s_memo_text = note4::FormatStructuredMarkdown(
+        s_memo_text = note4::NormalizeMarkdownPreservingSyntax(
             markdown_utf8, std::strlen(markdown_utf8), NOTE4_DO_TRANSLIT);
         s_pending_memo_save = true;
     }
@@ -2478,9 +3191,126 @@ extern "C" bool note4_agent_set_mode(const char *mode_str)
     return false;
 }
 
+extern "C" bool note4_agent_get_ebook_page(char *out_title, size_t title_cap,
+                                           char *out_chapter, size_t chap_cap,
+                                           int *out_ch_idx, int *out_ch_total,
+                                           int *out_pg_idx, int *out_pg_total,
+                                           char *out_excerpt, size_t excerpt_cap)
+{
+    Lock();
+    if (!s_book.IsOpen() || s_book.ChapterCount() == 0) {
+        Unlock();
+        return false;
+    }
+    if (out_title && title_cap > 0) {
+        std::snprintf(out_title, title_cap, "%s", s_book.Title().c_str());
+    }
+    const note4::EpubChapterInfo &ch_meta = s_book.ChapterMeta(s_chapter_idx);
+    if (out_chapter && chap_cap > 0) {
+        std::snprintf(out_chapter, chap_cap, "%s", ch_meta.display_title.c_str());
+    }
+    if (out_ch_idx) *out_ch_idx = static_cast<int>(s_chapter_idx + 1);
+    if (out_ch_total) *out_ch_total = static_cast<int>(s_book.ChapterCount());
+    if (out_pg_idx) *out_pg_idx = static_cast<int>(s_page_idx + 1);
+    if (out_pg_total) *out_pg_total = static_cast<int>(std::max<size_t>(1, s_page_offsets.size()));
+
+    if (out_excerpt && excerpt_cap > 0) {
+        const std::string &txt = s_book.CachedChapterText();
+        const size_t start = std::min(s_char_offset, txt.size());
+        const note4::PageMetrics m = CurrentReaderMetrics();
+        std::vector<note4::TextLineSpan> lines;
+        const size_t end_ofs = note4::WrapSinglePage(txt, start, m, &lines);
+        size_t len = (end_ofs > start) ? (end_ofs - start) : std::min<size_t>(800, txt.size() - start);
+        if (len >= excerpt_cap) {
+            len = excerpt_cap - 1;
+            while (len > 0 && (static_cast<unsigned char>(txt[start + len]) & 0xC0U) == 0x80U) {
+                --len;
+            }
+        }
+        std::memcpy(out_excerpt, txt.data() + start, len);
+        out_excerpt[len] = '\0';
+    }
+    Unlock();
+    return true;
+}
+
+extern "C" bool note4_agent_save_ebook_note(const char *title,
+                                            const char *markdown_utf8,
+                                            bool open_in_reader,
+                                            char *out_saved_path,
+                                            size_t path_cap)
+{
+    if (!markdown_utf8 || markdown_utf8[0] == '\0') return false;
+    Lock();
+    s_standby_active = false;
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    QueueSaveNoteLocked(title, markdown_utf8, open_in_reader, out_saved_path, path_cap);
+    Unlock();
+    return true;
+}
+
+extern "C" size_t note4_agent_get_memo(char *out_utf8, size_t cap)
+{
+    if (!out_utf8 || cap == 0) return 0;
+    Lock();
+    size_t n = std::min(s_memo_text.size(), cap - 1);
+    while (n < s_memo_text.size() && n > 0 &&
+           (static_cast<unsigned char>(s_memo_text[n]) & 0xC0U) == 0x80U) {
+        --n;
+    }
+    std::memcpy(out_utf8, s_memo_text.data(), n);
+    out_utf8[n] = '\0';
+    Unlock();
+    return n;
+}
+
+extern "C" bool note4_agent_update_memo(const char *markdown_utf8,
+                                        bool append,
+                                        bool show_on_screen)
+{
+    if (!markdown_utf8) return false;
+    Lock();
+    s_standby_active = false;
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) note4_nfc_set_power(true);
+
+    std::string norm = note4::NormalizeMarkdownPreservingSyntax(
+        markdown_utf8, std::strlen(markdown_utf8), NOTE4_DO_TRANSLIT);
+    if (append && !s_memo_text.empty() && !norm.empty()) {
+        s_memo_text.append("\n");
+        s_memo_text.append(norm);
+    } else {
+        s_memo_text = std::move(norm);
+    }
+    if (s_memo_text.size() > 3072) {
+        s_memo_text.resize(3072);
+    }
+    s_pending_memo_save = true;
+    s_memo_cursor = 0;
+    s_muse_dirty = true;
+    if (show_on_screen) {
+        s_overlay = OverlayView::kDeskStatusMemo;
+        RequestRenderLocked(false);
+    } else if (s_overlay == OverlayView::kDeskStatusMemo) {
+        RequestRenderLocked(false);
+    } else {
+        note4_board_notify_epd();
+    }
+    Unlock();
+    return true;
+}
+
 extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
 {
     Lock();
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    s_last_user_activity_ms = now_ms;
+
+    if (s_standby_active) {
+        Unlock();
+        (void)note4_companion_wake_from_standby();
+        return true;
+    }
 
     /* 1. Global Hold UP + OK chord: opens Unified Menu (or closes it if open) */
     if (ev == NOTE4_EV_MENU_CHORD) {
@@ -2492,7 +3322,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
             RequestReturnToActiveScreenLocked(false);
         } else {
             s_overlay = OverlayView::kMainMenu;
-            s_menu_cursor = 0; /* Item 0 is ALWAYS Switch Mode */
+            s_menu_cursor = 0;
             BuildMainMenuEntries();
             RequestRenderLocked(false);
         }
@@ -2521,7 +3351,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
         return true;
     }
 
-    /* 4. Handle active Overlay Views (Main Menu, Submenus, Info Card, Power Confirm) */
+    /* 4. Handle active Overlay Views */
     if (s_overlay != OverlayView::kNone) {
         switch (s_overlay) {
             case OverlayView::kMainMenu: {
@@ -2582,6 +3412,11 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             s_overlay = OverlayView::kVolumeAdjust;
                             RequestRenderLocked(false);
                             break;
+                        case MenuAction::kVoiceBoostToggle:
+                            s_voice_boost_on = !s_voice_boost_on;
+                            s_pending_spk_dsp_save = true;
+                            RequestRenderLocked(false);
+                            break;
                         case MenuAction::kUserTranscriptToggle:
                             s_show_user_tx = !s_show_user_tx;
                             s_pending_prefs_save = true;
@@ -2611,11 +3446,19 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             s_muse_dirty = true;
                             RequestRenderLocked(false);
                             break;
+                        case MenuAction::kSaveReplyToBooks: {
+                            std::string t, md;
+                            if (HasSavableAssistantReplyLocked(&t, &md)) {
+                                QueueSaveNoteLocked(t.c_str(), md.c_str(), false, nullptr, 0);
+                                s_saved_badge_until_ms = now_ms + 3000LL;
+                                RequestRenderLocked(false);
+                            }
+                            break;
+                        }
                         case MenuAction::kClearChatHistory:
                             s_chat_history.clear();
-                            s_chat_doc.clear();
-                            s_chat_pages.clear();
-                            s_chat_pages.push_back(0);
+                            s_chat_md_doc.lines.clear();
+                            s_chat_md_doc.pages.clear();
                             s_chat_page_idx = 0;
                             s_chat_user_scrolled = false;
                             s_chat_doc_dirty = true;
@@ -2630,9 +3473,40 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             break;
                         }
                         case MenuAction::kDeskStatusMemo:
+                            s_memo_cursor = 0;
+                            s_memo_page_idx = 0;
                             s_overlay = OverlayView::kDeskStatusMemo;
                             RequestRenderLocked(false);
                             break;
+                        case MenuAction::kStandbyTimeout: {
+                            size_t cur_i = 0;
+                            for (size_t i = 0; i < kNumStandbyOptions; ++i) {
+                                if (kStandbyOptionsMin[i] == s_standby_minutes) {
+                                    cur_i = i;
+                                    break;
+                                }
+                            }
+                            s_standby_minutes = kStandbyOptionsMin[(cur_i + 1) % kNumStandbyOptions];
+                            s_pending_prefs_save = true;
+                            RequestRenderLocked(false);
+                            break;
+                        }
+                        case MenuAction::kTimezoneOffset: {
+                            size_t cur_i = 0;
+                            int best_diff = 10000;
+                            for (size_t i = 0; i < kNumTzPresets; ++i) {
+                                const int d = std::abs(static_cast<int>(kTzPresetsMin[i]) -
+                                                       static_cast<int>(s_tz_offset_min));
+                                if (d < best_diff) {
+                                    best_diff = d;
+                                    cur_i = i;
+                                }
+                            }
+                            s_tz_offset_min = kTzPresetsMin[(cur_i + 1) % kNumTzPresets];
+                            s_pending_prefs_save = true;
+                            RequestRenderLocked(false);
+                            break;
+                        }
                         case MenuAction::kPomodoro:
                             s_overlay = OverlayView::kPomodoro;
                             RequestRenderLocked(false);
@@ -2646,7 +3520,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             s_overlay = OverlayView::kNone;
                             s_primary_mode = NOTE4_MODE_MUSE;
                             s_native_muse_menu_active = true;
-                            s_native_menu_grace_until_ms = (esp_timer_get_time() / 1000LL) + 900;
+                            s_native_menu_grace_until_ms = now_ms + 900;
                             note4_board_request_native_menu();
                             note4_board_request_lvgl_full_refresh();
                             break;
@@ -2828,9 +3702,39 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
             }
 
             case OverlayView::kDeskStatusMemo: {
-                if (ev == NOTE4_EV_OK_CLICK) {
-                    s_overlay = OverlayView::kMainMenu;
-                    RequestRenderLocked(false);
+                const size_t cb_count = note4::CountMarkdownCheckboxes(s_memo_text);
+                if (cb_count > 0) {
+                    const size_t total_slots = cb_count + 1; /* 0..cb_count-1 = tasks, cb_count = Back */
+                    if (ev == NOTE4_EV_UP_STEP) {
+                        s_memo_cursor = (s_memo_cursor == 0) ? (total_slots - 1) : (s_memo_cursor - 1);
+                        RequestRenderLocked(false);
+                    } else if (ev == NOTE4_EV_DOWN_STEP) {
+                        s_memo_cursor = (s_memo_cursor + 1) % total_slots;
+                        RequestRenderLocked(false);
+                    } else if (ev == NOTE4_EV_OK_CLICK) {
+                        if (s_memo_cursor < cb_count) {
+                            if (note4::ToggleMarkdownCheckboxAtIndex(&s_memo_text, s_memo_cursor)) {
+                                s_pending_memo_save = true;
+                                s_muse_dirty = true;
+                                RequestRenderLocked(false);
+                            }
+                        } else {
+                            s_overlay = OverlayView::kMainMenu;
+                            RequestRenderLocked(false);
+                        }
+                    }
+                } else {
+                    if (ev == NOTE4_EV_OK_CLICK) {
+                        s_overlay = OverlayView::kMainMenu;
+                        RequestRenderLocked(false);
+                    } else if (ev == NOTE4_EV_UP_STEP && s_memo_page_idx > 0) {
+                        s_memo_page_idx--;
+                        RequestRenderLocked(false);
+                    } else if (ev == NOTE4_EV_DOWN_STEP &&
+                               s_memo_page_idx + 1 < s_memo_md_doc.pages.size()) {
+                        s_memo_page_idx++;
+                        RequestRenderLocked(false);
+                    }
                 }
                 Unlock();
                 return true;
@@ -2860,8 +3764,15 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
         }
     }
 
-    /* 5. Primary eBook Mode: UP/LEFT = Previous Page, DOWN/RIGHT = Next Page */
+    /* 5. Primary eBook Mode */
     if (s_primary_mode == NOTE4_MODE_EBOOK) {
+        if (ev == NOTE4_EV_OK_CLICK && s_ebook_voice_active) {
+            s_ebook_voice_active = false;
+            s_ebook_voice_hide_ms = 0;
+            RequestRenderLocked(false);
+            Unlock();
+            return true;
+        }
         if (ev == NOTE4_EV_DOWN_STEP && s_book.IsOpen()) {
             if (s_page_idx + 1 < s_page_offsets.size()) {
                 s_page_idx++;
@@ -2894,11 +3805,9 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
     }
 
     /* 6. Primary Muse Mode:
-     * - If native Muse LVGL menu or BLE setup confirm is active, pass keys through (`return false`).
-     * - Single-press OK: switches directly between `FACE` and `TEXT` layouts!
-     *   (Double-press OK switches `Muse <-> eBook`; Hold OK talks to Muse.)
-     * - UP/DOWN: scrolls pages in multi-page TEXT conversation history, or adjusts volume
-     *   with the live Volume Bar in FACE mode and 1-page TEXT view. */
+     * - 1x OK switches directly between FACE and TEXT layouts!
+     * - 2x OK switches Muse <-> eBook (handled above).
+     * - UP / DOWN scrolls multi-page TEXT history or adjusts volume. */
     SyncNativeMuseMenuFlag();
     if (s_native_muse_menu_active || !MusePairedReady()) {
         Unlock();
@@ -2917,7 +3826,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
         return true;
     }
 
-    if (s_muse_transcript_screen && s_chat_pages.size() > 1) {
+    if (s_muse_transcript_screen && s_chat_md_doc.pages.size() > 1) {
         if (ev == NOTE4_EV_UP_STEP) {
             if (s_chat_page_idx > 0) {
                 s_chat_page_idx--;
@@ -2928,9 +3837,9 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
             return true;
         }
         if (ev == NOTE4_EV_DOWN_STEP) {
-            if (s_chat_page_idx + 1 < s_chat_pages.size()) {
+            if (s_chat_page_idx + 1 < s_chat_md_doc.pages.size()) {
                 s_chat_page_idx++;
-                if (s_chat_page_idx + 1 >= s_chat_pages.size()) {
+                if (s_chat_page_idx + 1 >= s_chat_md_doc.pages.size()) {
                     s_chat_user_scrolled = false;
                 }
                 RequestRenderLocked(false);
@@ -2961,6 +3870,8 @@ extern "C" void note4_companion_select_book(const char *path, bool reset_to_star
 {
     if (!path || path[0] == '\0') return;
     Lock();
+    s_standby_active = false;
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
     s_active_book_path = path;
     s_pending_scan_library = true;
     s_pending_open_book = true;
@@ -2992,21 +3903,87 @@ extern "C" void note4_companion_notify_book_deleted(const char *path)
 
 extern "C" void note4_companion_set_memo(const char *utf8_memo, bool switch_to_desk_view)
 {
-    if (!utf8_memo) return;
+    (void)note4_agent_update_memo(utf8_memo, false, switch_to_desk_view);
+}
+
+extern "C" void note4_companion_set_clock_config(int64_t unix_epoch_sec,
+                                                 int tz_offset_min,
+                                                 int standby_minutes)
+{
+    if (unix_epoch_sec >= 1735689600LL) {
+        struct timeval tv = {
+            .tv_sec = static_cast<time_t>(unix_epoch_sec),
+            .tv_usec = 0,
+        };
+        settimeofday(&tv, nullptr);
+        struct tm utc_tm;
+        const time_t ep = static_cast<time_t>(unix_epoch_sec);
+        gmtime_r(&ep, &utc_tm);
+        (void)note4_rtc_write_utc(&utc_tm);
+    }
+
     Lock();
-    s_memo_text = note4::FormatStructuredMarkdown(
-        utf8_memo, std::strlen(utf8_memo), NOTE4_DO_TRANSLIT);
-    s_pending_memo_save = true;
+    if (tz_offset_min >= -720 && tz_offset_min <= 840) {
+        s_tz_offset_min = static_cast<int16_t>(tz_offset_min);
+    }
+    if (standby_minutes >= 0 && standby_minutes <= 60) {
+        s_standby_minutes = static_cast<uint8_t>(standby_minutes);
+    }
+    s_pending_prefs_save = true;
     s_muse_dirty = true;
-    if (switch_to_desk_view) {
-        s_overlay = OverlayView::kDeskStatusMemo;
-        RequestRenderLocked(false);
-    } else if (s_overlay == OverlayView::kDeskStatusMemo) {
+    if (note4_companion_owns_screen()) {
         RequestRenderLocked(false);
     } else {
         note4_board_notify_epd();
     }
     Unlock();
+}
+
+extern "C" size_t note4_companion_export_chat_markdown(char *out_utf8, size_t cap)
+{
+    if (!out_utf8 || cap < 32) return 0;
+    Lock();
+    std::string doc = "# Muse Conversation Export (ZecTrix NOTE4)\n\n";
+    struct tm tmv;
+    if (GetLocalBrokenTime(&tmv, nullptr)) {
+        char tzb[16];
+        FormatTzBadge(s_tz_offset_min, tzb, sizeof(tzb));
+        char ts[64];
+        std::snprintf(ts, sizeof(ts), "_Exported %04d-%02d-%02d %02d:%02d (%s)_\n\n",
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                      tmv.tm_hour, tmv.tm_min, tzb);
+        doc.append(ts);
+    }
+    if (s_chat_history.empty()) {
+        doc.append("_(No conversation history on device yet.)_\n");
+    } else {
+        for (size_t i = 0; i < s_chat_history.size(); ++i) {
+            const auto &it = s_chat_history[i];
+            if (it.text.empty()) continue;
+            if (i > 0 && it.is_user) {
+                doc.append("\n---\n\n");
+            }
+            if (it.is_user) {
+                doc.append("### You\n\n");
+                doc.append(it.text);
+                doc.append("\n\n");
+            } else {
+                doc.append("### Muse\n\n");
+                doc.append(it.text);
+                doc.append("\n\n");
+            }
+        }
+    }
+    Unlock();
+
+    size_t n = std::min(doc.size(), cap - 1);
+    while (n < doc.size() && n > 0 &&
+           (static_cast<unsigned char>(doc[n]) & 0xC0U) == 0x80U) {
+        --n;
+    }
+    std::memcpy(out_utf8, doc.data(), n);
+    out_utf8[n] = '\0';
+    return n;
 }
 
 extern "C" void note4_companion_notify_network_change(void)
@@ -3028,17 +4005,36 @@ extern "C" void note4_companion_get_status(note4_companion_status_t *out_status)
     Lock();
     std::memset(out_status, 0, sizeof(*out_status));
     out_status->companion_active = (s_primary_mode == NOTE4_MODE_EBOOK);
+    out_status->standby_active = s_standby_active;
     out_status->battery_pct = s_bat_pct >= 0 ? s_bat_pct : 0;
     out_status->battery_mv = s_bat_mv;
     out_status->charging = s_bat_charging;
     out_status->charge_full = s_bat_full;
     out_status->rotation_deg = note4_rotation_degrees(s_rotation);
+    out_status->tz_offset_min = s_tz_offset_min;
+    out_status->standby_minutes = s_standby_minutes;
+    out_status->voice_boost_on = s_voice_boost_on;
+    out_status->chat_turn_count = static_cast<int>(s_chat_history.size());
+
+    struct tm tmv;
+    if (GetLocalBrokenTime(&tmv, nullptr)) {
+        std::snprintf(out_status->local_time_str, sizeof(out_status->local_time_str),
+                      "%04d-%02d-%02d %02d:%02d",
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                      tmv.tm_hour, tmv.tm_min);
+    } else {
+        std::snprintf(out_status->local_time_str, sizeof(out_status->local_time_str),
+                      "Unsynced");
+    }
+
     std::snprintf(out_status->active_book_path, sizeof(out_status->active_book_path),
                   "%s", s_active_book_path.c_str());
     std::snprintf(out_status->book_title, sizeof(out_status->book_title),
                   "%s", s_book.IsOpen() ? s_book.Title().c_str() : "(none)");
     out_status->chapter_index = static_cast<int>(s_chapter_idx);
     out_status->chapter_total = static_cast<int>(s_book.ChapterCount());
+    out_status->page_index = static_cast<int>(s_page_idx);
+    out_status->page_total = static_cast<int>(std::max<size_t>(1, s_page_offsets.size()));
     std::snprintf(out_status->memo_preview, sizeof(out_status->memo_preview),
                   "%s", s_memo_text.c_str());
     Unlock();

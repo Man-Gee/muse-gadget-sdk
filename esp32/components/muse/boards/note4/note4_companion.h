@@ -1,5 +1,6 @@
 /*
- * ZecTrix NOTE4 Unified Mode, Menu, Transcript & EPUB Companion Controller
+ * ZecTrix NOTE4 Unified Mode, Proportional Companion UI, Rich Markdown Chat,
+ * Context-Aware eBook Reader, Interactive Checklist, Two-Way NFC & Standby Clock
  */
 #ifndef NOTE4_COMPANION_H_
 #define NOTE4_COMPANION_H_
@@ -31,19 +32,26 @@ typedef enum {
 
 typedef struct {
     bool companion_active;
+    bool standby_active;
     int battery_pct;
     int battery_mv;
     bool charging;
     bool charge_full;
     int rotation_deg;
+    int tz_offset_min;
+    int standby_minutes;
+    bool voice_boost_on;
+    int chat_turn_count;
+    char local_time_str[32];
     char active_book_path[96];
     char book_title[64];
     int chapter_index;
     int chapter_total;
-    char memo_preview[256];
+    int page_index;
+    int page_total;
+    char memo_preview[384];
 } note4_companion_status_t;
 
-/* Callback registered by board_zectrix_note4.c for rotation & power-off hardware hooks */
 typedef void (*note4_rotation_apply_cb_t)(note4_rotation_t rot);
 typedef void (*note4_power_off_cb_t)(void);
 
@@ -59,27 +67,25 @@ note4_rotation_t note4_companion_get_rotation(void);
 void note4_companion_set_rotation(note4_rotation_t rot, bool refresh_screen);
 note4_rotation_t note4_companion_cycle_rotation(bool refresh_screen);
 
-/* Mode & screen ownership queries */
+/* Mode, Standby & Audio Gating queries */
 note4_primary_mode_t note4_companion_get_mode(void);
 void note4_companion_set_mode(note4_primary_mode_t mode, bool force_full_refresh);
 void note4_companion_toggle_mode(void);
 
-/* True whenever eBook mode is active (used to silence speaker PA in eBook mode) */
 bool note4_companion_is_active(void);
-
-/* True whenever our 1bpp canvas (eBook, Unified Menu, Info Card, or Muse Transcript view)
- * currently owns the SSD2683 panel instead of raw LVGL flushes. */
+bool note4_companion_should_mute_pa(void);
 bool note4_companion_owns_screen(void);
+bool note4_companion_is_standby(void);
+void note4_companion_note_user_activity(void);
+bool note4_companion_wake_from_standby(void);
+bool note4_companion_is_turn_busy(void);
 
-/* True when a discrete menu/dialog is open where single OK confirms immediately */
 bool note4_companion_wants_immediate_ok(void);
-/* True when a menu/dialog is open where UP/DOWN must step 1 item without hold auto-repeat */
 bool note4_companion_is_menu_open(void);
-/* True when UP/DOWN currently scrolls eBook/Conversation/InfoCard pages (420 ms repeat) */
 bool note4_companion_is_page_scroll_mode(void);
 bool note4_companion_is_native_menu_active(void);
 
-/* Transcript visibility queries (for FACE and TEXT layouts & BLE subtitles) */
+/* Transcript visibility queries */
 bool note4_companion_should_show_user_transcript(void);
 bool note4_companion_should_show_agent_transcript(void);
 
@@ -87,20 +93,24 @@ bool note4_companion_should_show_agent_transcript(void);
 bool note4_companion_is_image_shown(void);
 void note4_companion_dismiss_image(void);
 
-/* Unified button event handler (non-blocking; renders & refreshes on epd_worker_task).
- * Returns true if consumed by NOTE4 UI; false to pass to Muse LVGL. */
+/* Context-Aware eBook Push-to-Talk helpers */
+void note4_companion_notify_ebook_ptt_started(void);
+size_t note4_companion_build_ebook_context(char *out_utf8, size_t cap);
+
+/* Unified button event handler (non-blocking) */
 bool note4_companion_dispatch_event(note4_ui_event_t ev);
 
-/* Worker service called strictly on epd_worker_task (internal SRAM stack):
- * flushes deferred NVS/LittleFS writes, polls live Muse state, and
- * populates `out_canvas` + `out_force_full` when a 1bpp companion frame is due. */
+/* Worker service called strictly on epd_worker_task (internal SRAM stack).
+ * Sets `*out_enter_standby_poweroff = true` when SSD2683 GPIO6 should power down after refresh. */
+bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
+                                       bool *out_force_full,
+                                       bool *out_enter_standby_poweroff);
 bool note4_companion_service_worker(note4_canvas_t *out_canvas, bool *out_force_full);
 void note4_companion_poll_muse_transcript(void);
 
-/* Volume adjust helper for Muse mode UP/DOWN taps & holds (`delta_pct` e.g. +5 or -5) */
 void note4_companion_adjust_volume(int delta_pct);
 
-/* Live hooks called from patched Muse SDK files */
+/* Live hooks called from Muse SDK files */
 void note4_companion_on_user_transcript(const char *utf8_text, bool is_final);
 void note4_companion_on_agent_transcript(const char *utf8_text);
 void note4_companion_on_agent_message(const char *msg_id, const char *utf8_text, bool is_final);
@@ -110,18 +120,32 @@ void note4_companion_on_ble_subs_words(uint16_t reply_id,
                                        const char *chunk_utf8);
 void note4_companion_notify_muse_image(bool active, int duration_ms);
 
-/* Muse Agent gadget command handlers (`display.show_markdown`, `display.show_text`, `device.set_mode`) */
+/* Muse Agent gadget command handlers */
 bool note4_agent_show_markdown(const char *title, const char *markdown_utf8, bool save_memo);
 bool note4_agent_show_text(const char *title, const char *text, bool save_memo);
 void note4_agent_clear_overlay(void);
 bool note4_agent_set_mode(const char *mode_str);
+bool note4_agent_get_ebook_page(char *out_title, size_t title_cap,
+                                char *out_chapter, size_t chap_cap,
+                                int *out_ch_idx, int *out_ch_total,
+                                int *out_pg_idx, int *out_pg_total,
+                                char *out_excerpt, size_t excerpt_cap);
+bool note4_agent_save_ebook_note(const char *title,
+                                 const char *markdown_utf8,
+                                 bool open_in_reader,
+                                 char *out_saved_path,
+                                 size_t path_cap);
+size_t note4_agent_get_memo(char *out_utf8, size_t cap);
+bool note4_agent_update_memo(const char *markdown_utf8, bool append, bool show_on_screen);
 
-/* Legacy / HTTP Portal & CLI hooks (thread-safe) */
+/* HTTP Web Portal & RTC / Config hooks */
 void note4_companion_enter_reader(void);
 void note4_companion_exit_to_muse(void);
 void note4_companion_select_book(const char *path, bool reset_to_start);
 void note4_companion_notify_book_deleted(const char *path);
 void note4_companion_set_memo(const char *utf8_memo, bool switch_to_desk_view);
+void note4_companion_set_clock_config(int64_t unix_epoch_sec, int tz_offset_min, int standby_minutes);
+size_t note4_companion_export_chat_markdown(char *out_utf8, size_t cap);
 void note4_companion_notify_network_change(void);
 void note4_companion_get_status(note4_companion_status_t *out_status);
 

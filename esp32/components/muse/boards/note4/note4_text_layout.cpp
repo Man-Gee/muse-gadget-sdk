@@ -1,6 +1,6 @@
 /*
- * UTF-8 + CJK Preserving Normalizer, Structured Markdown Formatter &
- * Character-Offset Reflow Word-Wrap Engine
+ * UTF-8 + CJK Preserving Normalizer, Rich Proportional Markdown Layout Engine,
+ * Interactive Checklist Helpers & Character-Offset Reflow Word-Wrap Engine
  */
 #include "note4_text_layout.h"
 
@@ -33,14 +33,13 @@ void AppendUtf8(std::string *out, uint32_t cp)
     }
 }
 
-/* Typographic smart punctuation & Latin-1 transliteration (never touches CJK or mid-dot bullets!) */
 const char *TransliterateLatinOrPunct(uint32_t cp)
 {
     switch (cp) {
-        case 0x00A0: return " ";    /* NBSP */
-        case 0x00AD: return "";     /* Soft hyphen */
-        case 0x200B: return "";     /* Zero-width space */
-        case 0xFEFF: return "";     /* UTF-8 BOM */
+        case 0x00A0: return " ";
+        case 0x00AD: return "";
+        case 0x200B: return "";
+        case 0xFEFF: return "";
         case 0x00AB:
         case 0x00BB:
         case 0x201C:
@@ -58,7 +57,6 @@ const char *TransliterateLatinOrPunct(uint32_t cp)
         case 0x2014:
         case 0x2015: return "--";
         case 0x2026: return "...";
-        /* U+2022 and U+00B7 render natively as centered 2x2 dots in note4_canvas_rot.c */
         case 0x00A9: return "(c)";
         case 0x00AE: return "(R)";
         case 0x2122: return "(TM)";
@@ -66,7 +64,6 @@ const char *TransliterateLatinOrPunct(uint32_t cp)
         case 0x20AC: return "EUR ";
         case 0x00A3: return "GBP ";
         case 0x00A5: return "JPY ";
-        /* Common Latin-1 letters for European texts */
         case 0x00C4: return "Ae";
         case 0x00E4: return "ae";
         case 0x00D6: return "Oe";
@@ -102,7 +99,6 @@ const char *TransliterateLatinOrPunct(uint32_t cp)
 
 bool IsCjkBreakable(uint32_t cp)
 {
-    /* CJK Radicals, Symbols/Punctuation, Kana, Hangul, CJK Unified Ideographs, Fullwidth */
     return (cp >= 0x2E80U && cp <= 0xA4CFU) ||
            (cp >= 0xAC00U && cp <= 0xD7AFU) ||
            (cp >= 0xF900U && cp <= 0xFAFFU) ||
@@ -113,22 +109,29 @@ bool IsCjkBreakable(uint32_t cp)
 bool IsCjkClosingPunct(uint32_t cp)
 {
     switch (cp) {
-        case 0x3001: /* 、 */
-        case 0x3002: /* 。 */
-        case 0x3009: /* 〉 */
-        case 0x300B: /* 》 */
-        case 0x300D: /* 」 */
-        case 0x300F: /* 』 */
-        case 0x3011: /* 】 */
-        case 0xFF01: /* ！ */
-        case 0xFF09: /* ） */
-        case 0xFF0C: /* ， */
-        case 0xFF1A: /* ： */
-        case 0xFF1B: /* ； */
-        case 0xFF1F: /* ？ */
+        case 0x3001: case 0x3002: case 0x3009: case 0x300B:
+        case 0x300D: case 0x300F: case 0x3011: case 0xFF01:
+        case 0xFF09: case 0xFF0C: case 0xFF1A: case 0xFF1B:
+        case 0xFF1F:
             return true;
         default:
             return false;
+    }
+}
+
+void StripHatchWidgetMarkers(std::string *norm)
+{
+    static const char kWidgetOpen[] = "[[hatch_widget:";
+    for (;;) {
+        const size_t start = norm->find(kWidgetOpen);
+        if (start == std::string::npos) break;
+        const size_t end = norm->find("]]", start + sizeof(kWidgetOpen) - 1);
+        if (end != std::string::npos) {
+            norm->erase(start, end + 2 - start);
+        } else {
+            norm->erase(start);
+            break;
+        }
     }
 }
 
@@ -139,7 +142,6 @@ std::string StripInlineMarkdownOnLine(const std::string &line)
     size_t i = 0;
     const size_t n = line.size();
     while (i < n) {
-        /* Unwrap paired **bold** or __bold__ */
         if (i + 3 < n &&
             ((line[i] == '*' && line[i + 1] == '*') ||
              (line[i] == '_' && line[i + 1] == '_'))) {
@@ -152,7 +154,6 @@ std::string StripInlineMarkdownOnLine(const std::string &line)
                 continue;
             }
         }
-        /* Unwrap paired inline `code` */
         if (line[i] == '`' && (i + 1 >= n || line[i + 1] != '`')) {
             const size_t close = line.find('`', i + 1);
             if (close != std::string::npos && close > i + 1) {
@@ -165,6 +166,26 @@ std::string StripInlineMarkdownOnLine(const std::string &line)
         ++i;
     }
     return out;
+}
+
+bool FindCheckboxBracketOnRawLine(const std::string &raw,
+                                  size_t line_start,
+                                  size_t line_end,
+                                  size_t *out_state_char_pos)
+{
+    size_t p = line_start;
+    while (p < line_end && raw[p] == ' ') ++p;
+    if (p + 5 >= line_end) return false;
+    if ((raw[p] != '-' && raw[p] != '*' && raw[p] != '+') || raw[p + 1] != ' ') {
+        return false;
+    }
+    if (raw[p + 2] == '[' &&
+        (raw[p + 3] == ' ' || raw[p + 3] == 'x' || raw[p + 3] == 'X') &&
+        raw[p + 4] == ']' && raw[p + 5] == ' ') {
+        if (out_state_char_pos) *out_state_char_pos = p + 3;
+        return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -228,7 +249,6 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
             continue;
         }
 
-        /* Strip invisible Format/Zero-width chars always */
         if (cp == 0x00ADU || cp == 0x200BU || cp == 0xFEFFU) {
             continue;
         }
@@ -245,11 +265,89 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
             }
         }
 
-        /* Preserve CJK & Unicode UTF-8 intact so muse_font_cjk_16 renders real glyphs! */
         AppendUtf8(&out, cp);
     }
 
     return out;
+}
+
+std::string NormalizeMarkdownPreservingSyntax(const char *utf8,
+                                              size_t len,
+                                              bool transliterate)
+{
+    std::string norm = NormalizeUtf8ToDisplayAscii(utf8, len, transliterate);
+    if (norm.empty()) return norm;
+    StripHatchWidgetMarkers(&norm);
+    while (!norm.empty() && (norm.back() == '\n' || norm.back() == ' ')) {
+        norm.pop_back();
+    }
+    size_t lead = 0;
+    while (lead < norm.size() && norm[lead] == '\n') {
+        ++lead;
+    }
+    if (lead > 0) {
+        norm.erase(0, lead);
+    }
+    return norm;
+}
+
+size_t CountMarkdownCheckboxes(const std::string &markdown_utf8)
+{
+    size_t count = 0;
+    bool in_fence = false;
+    size_t pos = 0;
+    const size_t n = markdown_utf8.size();
+    while (pos <= n) {
+        const size_t eol = markdown_utf8.find('\n', pos);
+        const size_t line_end = (eol == std::string::npos) ? n : eol;
+        size_t ind = pos;
+        while (ind < line_end && markdown_utf8[ind] == ' ') ++ind;
+        if (line_end - ind >= 3 &&
+            markdown_utf8[ind] == '`' &&
+            markdown_utf8[ind + 1] == '`' &&
+            markdown_utf8[ind + 2] == '`') {
+            in_fence = !in_fence;
+        } else if (!in_fence && FindCheckboxBracketOnRawLine(markdown_utf8, pos, line_end, nullptr)) {
+            ++count;
+        }
+        if (eol == std::string::npos) break;
+        pos = eol + 1;
+    }
+    return count;
+}
+
+bool ToggleMarkdownCheckboxAtIndex(std::string *markdown_utf8, size_t target_idx)
+{
+    if (!markdown_utf8) return false;
+    size_t count = 0;
+    bool in_fence = false;
+    size_t pos = 0;
+    const size_t n = markdown_utf8->size();
+    while (pos <= n) {
+        const size_t eol = markdown_utf8->find('\n', pos);
+        const size_t line_end = (eol == std::string::npos) ? n : eol;
+        size_t ind = pos;
+        while (ind < line_end && (*markdown_utf8)[ind] == ' ') ++ind;
+        if (line_end - ind >= 3 &&
+            (*markdown_utf8)[ind] == '`' &&
+            (*markdown_utf8)[ind + 1] == '`' &&
+            (*markdown_utf8)[ind + 2] == '`') {
+            in_fence = !in_fence;
+        } else if (!in_fence) {
+            size_t state_pos = 0;
+            if (FindCheckboxBracketOnRawLine(*markdown_utf8, pos, line_end, &state_pos)) {
+                if (count == target_idx) {
+                    const char cur = (*markdown_utf8)[state_pos];
+                    (*markdown_utf8)[state_pos] = (cur == 'x' || cur == 'X') ? ' ' : 'x';
+                    return true;
+                }
+                ++count;
+            }
+        }
+        if (eol == std::string::npos) break;
+        pos = eol + 1;
+    }
+    return false;
 }
 
 std::string FormatStructuredMarkdown(const char *utf8,
@@ -260,20 +358,7 @@ std::string FormatStructuredMarkdown(const char *utf8,
     if (norm.empty()) {
         return norm;
     }
-
-    /* Strip internal [[hatch_widget:...]] markers */
-    static const char kWidgetOpen[] = "[[hatch_widget:";
-    for (;;) {
-        const size_t start = norm.find(kWidgetOpen);
-        if (start == std::string::npos) break;
-        const size_t end = norm.find("]]", start + sizeof(kWidgetOpen) - 1);
-        if (end != std::string::npos) {
-            norm.erase(start, end + 2 - start);
-        } else {
-            norm.erase(start);
-            break;
-        }
-    }
+    StripHatchWidgetMarkers(&norm);
 
     std::string out;
     out.reserve(norm.size() + 32);
@@ -286,14 +371,12 @@ std::string FormatStructuredMarkdown(const char *utf8,
         const size_t line_end = (eol == std::string::npos) ? n : eol;
         std::string line = norm.substr(pos, line_end - pos);
 
-        /* Trim leading whitespace while counting indent */
         size_t indent = 0;
         while (indent < line.size() && line[indent] == ' ') {
             ++indent;
         }
         const std::string trimmed = line.substr(indent);
 
-        /* Code fence ``` line: toggle fenced block without printing raw backticks */
         if (trimmed.size() >= 3 &&
             trimmed[0] == '`' && trimmed[1] == '`' && trimmed[2] == '`') {
             in_fence = !in_fence;
@@ -306,7 +389,6 @@ std::string FormatStructuredMarkdown(const char *utf8,
             out.append("  ");
             out.append(line);
         } else if (trimmed.empty()) {
-            /* Keep at most one blank line */
             if (!out.empty() &&
                 !(out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n')) {
                 out.push_back('\n');
@@ -315,7 +397,6 @@ std::string FormatStructuredMarkdown(const char *utf8,
             pos = eol + 1;
             continue;
         } else {
-            /* Markdown Heading: # / ## / ### / #### Title -> [Title] */
             size_t hashes = 0;
             while (hashes < trimmed.size() && hashes < 6 && trimmed[hashes] == '#') {
                 ++hashes;
@@ -338,7 +419,6 @@ std::string FormatStructuredMarkdown(const char *utf8,
             } else if (trimmed.size() >= 2 &&
                        (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') &&
                        trimmed[1] == ' ') {
-                /* Markdown unordered list bullet -> centered • dot (`U+2022`) */
                 const size_t pad = std::min<size_t>(6, (indent / 2) * 2);
                 out.append(pad, ' ');
                 out.append("\xE2\x80\xA2 ");
@@ -364,7 +444,6 @@ std::string FormatStructuredMarkdown(const char *utf8,
     return out;
 }
 
-/* Measure single visual line starting at byte offset `pos` inside UTF-8 `text`. */
 static size_t FitNextLine(const std::string &text,
                           size_t pos,
                           int max_w,
@@ -412,7 +491,6 @@ static size_t FitNextLine(const std::string &text,
                 }
                 return next;
             }
-            /* Break cleanly at current UTF-8 codepoint boundary (never mid-UTF-8!) */
             out_span->start_offset = pos;
             out_span->length = cursor - pos;
             return cursor;
@@ -421,7 +499,6 @@ static size_t FitNextLine(const std::string &text,
         width_px += cw;
         const size_t after_cp = cursor + consumed;
         if (cp == ' ' && cursor > pos) {
-            /* Only break after spaces past leading indentation */
             bool all_lead_spaces = true;
             for (size_t k = pos; k < cursor; ++k) {
                 if (text[k] != ' ') {
@@ -439,7 +516,6 @@ static size_t FitNextLine(const std::string &text,
             last_break_next = after_cp;
             have_break = true;
         } else if (IsCjkBreakable(cp)) {
-            /* CJK characters wrap naturally after any character unless next is closing punct */
             size_t peek_len = 0;
             const uint32_t next_cp = (after_cp < n)
                 ? note4_utf8_next(text.data() + after_cp, n - after_cp, &peek_len)
@@ -474,7 +550,6 @@ size_t WrapSinglePage(const std::string &text,
     const int scale = metrics.font_scale >= 2 ? 2 : 1;
     size_t pos = start_offset;
 
-    /* Snap `pos` forward if it ever landed on a UTF-8 continuation byte (10xxxxxx) */
     while (pos < n && (static_cast<unsigned char>(text[pos]) & 0xC0U) == 0x80U) {
         ++pos;
     }
@@ -540,28 +615,8 @@ size_t FindPageForOffset(const std::vector<size_t> &page_offsets,
     return static_cast<size_t>(std::distance(page_offsets.begin(), it) - 1);
 }
 
-
 namespace {
 
-std::string StripHatchWidgetsAndNormalize(const char *utf8, size_t len)
-{
-    std::string norm = NormalizeUtf8ToDisplayAscii(utf8, len, true);
-    static const char kWidgetOpen[] = "[[hatch_widget:";
-    for (;;) {
-        const size_t start = norm.find(kWidgetOpen);
-        if (start == std::string::npos) break;
-        const size_t end = norm.find("]]", start + sizeof(kWidgetOpen) - 1);
-        if (end != std::string::npos) {
-            norm.erase(start, end + 2 - start);
-        } else {
-            norm.erase(start);
-            break;
-        }
-    }
-    return norm;
-}
-
-/* Parse inline Markdown (`**bold**`, `__bold__`, `` `code` ``, `*italic*`, `[Text](url)`) into styled runs */
 std::vector<MdInlineRun> ParseInlineRuns(const std::string &src, bool force_bold)
 {
     std::vector<MdInlineRun> runs;
@@ -576,7 +631,6 @@ std::vector<MdInlineRun> ParseInlineRuns(const std::string &src, bool force_bold
     const size_t n = src.size();
     size_t i = 0;
     while (i < n) {
-        /* Escape `\x` for Markdown punctuation */
         if (src[i] == '\\' && i + 1 < n &&
             std::strchr("*_`[]()#+-|.!", src[i + 1]) != nullptr) {
             plain_accum.push_back(src[i + 1]);
@@ -584,7 +638,6 @@ std::vector<MdInlineRun> ParseInlineRuns(const std::string &src, bool force_bold
             continue;
         }
 
-        /* Inline `code` */
         if (src[i] == '`') {
             size_t ticks = 1;
             while (i + ticks < n && src[i + ticks] == '`') ++ticks;
@@ -593,13 +646,12 @@ std::vector<MdInlineRun> ParseInlineRuns(const std::string &src, bool force_bold
             if (close != std::string::npos && close > i + ticks) {
                 flush_plain();
                 std::string code_txt = src.substr(i + ticks, close - (i + ticks));
-                runs.push_back({code_txt, force_bold, true});
+                runs.push_back({code_txt, false, true});
                 i = close + ticks;
                 continue;
             }
         }
 
-        /* Paired **bold** or __bold__ */
         if (i + 3 < n &&
             ((src[i] == '*' && src[i + 1] == '*') ||
              (src[i] == '_' && src[i + 1] == '_'))) {
@@ -615,7 +667,6 @@ std::vector<MdInlineRun> ParseInlineRuns(const std::string &src, bool force_bold
             }
         }
 
-        /* Markdown link `[Label](url)` or image `![Alt](url)` -> clean Label/Alt */
         if ((src[i] == '[' || (src[i] == '!' && i + 1 < n && src[i + 1] == '['))) {
             const bool is_img = (src[i] == '!');
             const size_t lb = is_img ? (i + 1) : i;
@@ -635,7 +686,6 @@ std::vector<MdInlineRun> ParseInlineRuns(const std::string &src, bool force_bold
             }
         }
 
-        /* Single *italic* (only when not surrounded by spaces like `2 * 3`) */
         if (src[i] == '*' && i + 2 < n && src[i + 1] != ' ' && src[i + 1] != '*') {
             const size_t close = src.find('*', i + 1);
             if (close != std::string::npos && close > i + 1 && src[close - 1] != ' ') {
@@ -662,23 +712,24 @@ struct StyledAtom {
     bool is_cjk = false;
 };
 
-int MeasureRunWidth(const MdInlineRun &r)
+int MeasureRunWidth(const MdInlineRun &r, note4_font_role_t base_role)
 {
-    int w = note4_font_text_n_styled_width(r.text.data(), r.text.size(), 1, r.bold);
+    const note4_font_role_t role = r.code ? NOTE4_FONT_UI_MONO : base_role;
+    int w = note4_font_role_text_n_width(role, r.text.data(), r.text.size(), r.bold);
     if (r.code && !r.text.empty()) {
-        w += 6; /* 3 px padding left + right inside inline code pill */
+        w += 8; /* 4 px padding left + right inside rounded code pill */
     }
     return w;
 }
 
-/* Break styled runs into wrap-ready word/CJK atoms while preserving bold & code styles */
-std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs)
+std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs,
+                                     note4_font_role_t base_role)
 {
     std::vector<StyledAtom> atoms;
     for (const auto &r : runs) {
+        const note4_font_role_t role = r.code ? NOTE4_FONT_UI_MONO : base_role;
         if (r.code) {
-            /* Keep short inline code intact as a pill; split long inline code per char if needed */
-            const int full_w = MeasureRunWidth(r);
+            const int full_w = MeasureRunWidth(r, base_role);
             if (full_w <= 220) {
                 atoms.push_back({r.text, full_w, r.bold, true, false, false});
                 continue;
@@ -690,7 +741,7 @@ std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs)
         int word_w = 0;
         auto flush_word = [&]() {
             if (!word_buf.empty()) {
-                atoms.push_back({word_buf, word_w + (r.code ? 6 : 0), r.bold, r.code, false, false});
+                atoms.push_back({word_buf, word_w + (r.code ? 8 : 0), r.bold, r.code, false, false});
                 word_buf.clear();
                 word_w = 0;
             }
@@ -700,7 +751,7 @@ std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs)
             size_t consumed = 0;
             const uint32_t cp = note4_utf8_next(r.text.data() + pos, n - pos, &consumed);
             if (consumed == 0) break;
-            const int cp_w = note4_font_codepoint_styled_width(cp, 1, r.bold);
+            const int cp_w = note4_font_role_codepoint_width(role, cp, r.bold);
 
             if (cp == ' ') {
                 flush_word();
@@ -723,7 +774,6 @@ std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs)
     return atoms;
 }
 
-/* Merge adjacent atoms with identical style back into compact MdInlineRuns for fast drawing */
 void AppendAtomToLineRuns(std::vector<MdInlineRun> *line_runs, const StyledAtom &a)
 {
     if (!line_runs->empty() &&
@@ -735,13 +785,13 @@ void AppendAtomToLineRuns(std::vector<MdInlineRun> *line_runs, const StyledAtom 
     }
 }
 
-/* Word-wrap styled runs into visual lines with exact `avail_w` pixel budget */
 std::vector<std::vector<MdInlineRun>> WrapStyledRuns(const std::vector<MdInlineRun> &runs,
-                                                     int avail_w)
+                                                     int avail_w,
+                                                     note4_font_role_t base_role)
 {
     std::vector<std::vector<MdInlineRun>> wrapped;
     if (avail_w < 24) avail_w = 24;
-    const auto atoms = TokenizeRuns(runs);
+    const auto atoms = TokenizeRuns(runs, base_role);
     if (atoms.empty()) {
         wrapped.push_back({});
         return wrapped;
@@ -751,7 +801,6 @@ std::vector<std::vector<MdInlineRun>> WrapStyledRuns(const std::vector<MdInlineR
     int cur_w = 0;
 
     auto push_line = [&]() {
-        /* Trim trailing spaces on wrapped line */
         while (!cur_runs.empty() && !cur_runs.back().code &&
                !cur_runs.back().text.empty() && cur_runs.back().text.back() == ' ') {
             cur_runs.back().text.pop_back();
@@ -765,7 +814,7 @@ std::vector<std::vector<MdInlineRun>> WrapStyledRuns(const std::vector<MdInlineR
     for (size_t i = 0; i < atoms.size(); ++i) {
         const auto &a = atoms[i];
         if (a.is_space && cur_w == 0) {
-            continue; /* skip leading spaces after soft wrap */
+            continue;
         }
         if (cur_w > 0 && cur_w + a.width_px > avail_w) {
             push_line();
@@ -776,14 +825,14 @@ std::vector<std::vector<MdInlineRun>> WrapStyledRuns(const std::vector<MdInlineR
             AppendAtomToLineRuns(&cur_runs, a);
             cur_w += a.width_px;
         } else {
-            /* Hard-split an extra-long unbreakable token (e.g. URL/identifier) across lines */
+            const note4_font_role_t role = a.code ? NOTE4_FONT_UI_MONO : base_role;
             size_t p = 0;
             while (p < a.utf8.size()) {
                 size_t consumed = 0;
                 const uint32_t cp = note4_utf8_next(a.utf8.data() + p, a.utf8.size() - p, &consumed);
                 if (consumed == 0) break;
-                const int cw = note4_font_codepoint_styled_width(cp, 1, a.bold);
-                const int extra = (a.code && cur_w == 0) ? 6 : 0;
+                const int cw = note4_font_role_codepoint_width(role, cp, a.bold);
+                const int extra = (a.code && cur_w == 0) ? 8 : 0;
                 if (cur_w > 0 && cur_w + cw > avail_w) {
                     push_line();
                 }
@@ -808,7 +857,6 @@ bool IsTablePipeLine(const std::string &trimmed)
 {
     if (trimmed.size() < 3) return false;
     if (trimmed.find('|') == std::string::npos) return false;
-    /* Must start with `|` or contain at least 2 pipes */
     if (trimmed.front() == '|') return true;
     const size_t first = trimmed.find('|');
     return trimmed.find('|', first + 1) != std::string::npos;
@@ -867,22 +915,25 @@ bool IsHorizontalRuleLine(const std::string &trimmed)
 
 void DrawStyledRuns(note4_canvas_t *c,
                     const std::vector<MdInlineRun> &runs,
+                    note4_font_role_t base_role,
                     int x,
                     int y,
+                    bool inverted = false,
                     int *out_drawn_w = nullptr)
 {
     int cur_x = x;
     for (const auto &r : runs) {
         if (r.text.empty()) continue;
         if (r.code) {
-            const int tw = note4_font_text_n_styled_width(r.text.data(), r.text.size(), 1, r.bold);
-            const int pill_w = tw + 6;
-            note4_canvas_rect(c, cur_x, y, pill_w, 16, true);
-            note4_canvas_draw_text_n_styled(c, cur_x + 3, y, r.text.data(), r.text.size(), 1, r.bold, false);
-            cur_x += pill_w + 1;
+            const int tw = note4_font_role_text_n_width(NOTE4_FONT_UI_MONO, r.text.data(), r.text.size(), false);
+            const int pill_w = tw + 8;
+            note4_canvas_round_rect(c, cur_x, y + 1, pill_w, 17, 3, !inverted);
+            (void)note4_canvas_draw_role_text_n(
+                c, cur_x + 4, y + 1, r.text.data(), r.text.size(), NOTE4_FONT_UI_MONO, false, inverted);
+            cur_x += pill_w + 2;
         } else {
-            cur_x += note4_canvas_draw_text_n_styled(
-                c, cur_x, y, r.text.data(), r.text.size(), 1, r.bold, false);
+            cur_x += note4_canvas_draw_role_text_n(
+                c, cur_x, y, r.text.data(), r.text.size(), base_role, r.bold, inverted);
         }
     }
     if (out_drawn_w) {
@@ -906,13 +957,12 @@ void LayoutRichMarkdown(const char *utf8,
     out->layout_width_px = max_width_px;
     out->layout_height_px = max_height_px;
 
-    const std::string norm = StripHatchWidgetsAndNormalize(utf8, len);
+    const std::string norm = NormalizeMarkdownPreservingSyntax(utf8, len, true);
     if (norm.empty()) {
         out->pages.push_back({0, 0});
         return;
     }
 
-    /* Split normalized UTF-8 into raw lines */
     std::vector<std::string> raw_lines;
     size_t pos = 0;
     while (pos <= norm.size()) {
@@ -939,11 +989,12 @@ void LayoutRichMarkdown(const char *utf8,
 
     bool in_fence = false;
     std::vector<std::string> fence_lines;
+    int running_checkbox_idx = 0;
 
     auto flush_fence = [&]() {
         if (fence_lines.empty()) return;
         emit_spacer_if_needed(4);
-        const int inner_w = std::max(32, max_width_px - 14);
+        const int inner_w = std::max(32, max_width_px - 16);
         std::vector<std::string> wrapped_code;
         for (const auto &cl : fence_lines) {
             if (cl.empty()) {
@@ -957,11 +1008,11 @@ void LayoutRichMarkdown(const char *utf8,
                 size_t consumed = 0;
                 const uint32_t cp = note4_utf8_next(cl.data() + p, cl.size() - p, &consumed);
                 if (consumed == 0) break;
-                const int cw = note4_font_codepoint_width(cp, 1);
+                const int cw = note4_font_role_codepoint_width(NOTE4_FONT_UI_MONO, cp, false);
                 if (w > 0 && w + cw > inner_w) {
                     wrapped_code.push_back(seg);
                     seg = "  ";
-                    w = note4_font_text_width("  ", 1);
+                    w = note4_font_role_text_width(NOTE4_FONT_UI_MONO, "  ", false);
                 }
                 seg.append(cl, p, consumed);
                 w += cw;
@@ -972,9 +1023,10 @@ void LayoutRichMarkdown(const char *utf8,
         for (size_t k = 0; k < wrapped_code.size(); ++k) {
             MdVisualLine vl;
             vl.kind = MdLineKind::kCode;
+            vl.font_role = NOTE4_FONT_UI_MONO;
             vl.first_of_item = (k == 0);
             vl.last_of_block = (k + 1 == wrapped_code.size());
-            vl.height_px = (vl.first_of_item ? 2 : 0) + 17 + (vl.last_of_block ? 2 : 0);
+            vl.height_px = (vl.first_of_item ? 3 : 0) + 18 + (vl.last_of_block ? 3 : 0);
             vl.runs.push_back({wrapped_code[k], false, false});
             out->lines.push_back(std::move(vl));
         }
@@ -988,7 +1040,6 @@ void LayoutRichMarkdown(const char *utf8,
         while (indent < raw.size() && raw[indent] == ' ') ++indent;
         const std::string trimmed = raw.substr(indent);
 
-        /* 1. Fenced code block ``` */
         if (trimmed.size() >= 3 &&
             trimmed[0] == '`' && trimmed[1] == '`' && trimmed[2] == '`') {
             if (in_fence) {
@@ -1005,15 +1056,13 @@ void LayoutRichMarkdown(const char *utf8,
             continue;
         }
 
-        /* 2. Blank line -> compact vertical breathing room */
         if (trimmed.empty()) {
             emit_spacer_if_needed(6);
             continue;
         }
 
-        /* 3. Multi-row Markdown pipe table (`| Col A | Col B |`) */
-        if (IsTablePipeLine(trimmed) &&
-            idx + 1 < raw_lines.size()) {
+        /* Markdown pipe table */
+        if (IsTablePipeLine(trimmed) && idx + 1 < raw_lines.size()) {
             size_t next_ind = 0;
             while (next_ind < raw_lines[idx + 1].size() && raw_lines[idx + 1][next_ind] == ' ') ++next_ind;
             const std::string next_trim = raw_lines[idx + 1].substr(next_ind);
@@ -1036,20 +1085,17 @@ void LayoutRichMarkdown(const char *utf8,
                 }
 
                 size_t num_cols = 0;
-                for (const auto &r : table_rows) {
-                    num_cols = std::max(num_cols, r.size());
-                }
+                for (const auto &r : table_rows) num_cols = std::max(num_cols, r.size());
                 if (num_cols >= 2 && num_cols <= 6 && !table_rows.empty()) {
                     emit_spacer_if_needed(4);
-                    /* Measure natural max width of each column to allocate widths proportionally */
-                    std::vector<int> natural_w(num_cols, 28);
+                    std::vector<int> natural_w(num_cols, 30);
                     for (size_t r = 0; r < table_rows.size(); ++r) {
                         const bool hdr = (has_header && r == 0);
                         for (size_t c = 0; c < table_rows[r].size(); ++c) {
                             auto runs = ParseInlineRuns(table_rows[r][c], hdr);
                             int rw = 0;
-                            for (const auto &rn : runs) rw += MeasureRunWidth(rn);
-                            natural_w[c] = std::max(natural_w[c], std::min(rw + 10, max_width_px));
+                            for (const auto &rn : runs) rw += MeasureRunWidth(rn, NOTE4_FONT_UI_SMALL);
+                            natural_w[c] = std::max(natural_w[c], std::min(rw + 12, max_width_px));
                         }
                     }
                     int sum_nat = 0;
@@ -1061,18 +1107,13 @@ void LayoutRichMarkdown(const char *utf8,
                         col_w[c] = std::max(min_col_w, (natural_w[c] * max_width_px) / std::max(1, sum_nat));
                         used_w += col_w[c];
                     }
-                    /* Normalize column widths to fit `max_width_px` cleanly */
-                    int diff = max_width_px - used_w;
-                    col_w.back() = std::max(min_col_w, col_w.back() + diff);
+                    col_w.back() = std::max(min_col_w, col_w.back() + (max_width_px - used_w));
                     int total_tw = 0;
                     for (int w : col_w) total_tw += w;
                     if (total_tw > max_width_px) {
                         for (size_t c = 0; c < num_cols && total_tw > max_width_px; ++c) {
                             const int trim = std::min(col_w[c] - 24, total_tw - max_width_px);
-                            if (trim > 0) {
-                                col_w[c] -= trim;
-                                total_tw -= trim;
-                            }
+                            if (trim > 0) { col_w[c] -= trim; total_tw -= trim; }
                         }
                     }
 
@@ -1090,18 +1131,19 @@ void LayoutRichMarkdown(const char *utf8,
                         for (size_t c = 0; c < num_cols; ++c) {
                             const std::string cell_txt = (c < table_rows[r].size()) ? table_rows[r][c] : "";
                             auto runs = ParseInlineRuns(cell_txt, hdr);
-                            wrapped_cols[c] = WrapStyledRuns(runs, std::max(18, col_w[c] - 8));
+                            wrapped_cols[c] = WrapStyledRuns(runs, std::max(18, col_w[c] - 10), NOTE4_FONT_UI_SMALL);
                             max_sublines = std::max(max_sublines, wrapped_cols[c].size());
                         }
                         for (size_t sl = 0; sl < max_sublines; ++sl) {
                             MdVisualLine vl;
                             vl.kind = MdLineKind::kTableRow;
+                            vl.font_role = NOTE4_FONT_UI_SMALL;
                             vl.table_header = hdr;
                             vl.table_top_border = (r == 0 && sl == 0);
                             vl.table_bottom_border = (sl + 1 == max_sublines);
                             vl.first_of_item = (sl == 0);
                             vl.last_of_block = (sl + 1 == max_sublines);
-                            vl.height_px = 18 + (vl.table_top_border ? 2 : 0) +
+                            vl.height_px = 19 + (vl.table_top_border ? 2 : 0) +
                                            (vl.table_bottom_border ? (hdr ? 3 : 2) : 0);
                             for (size_t c = 0; c < num_cols; ++c) {
                                 MdTableCellLine cl;
@@ -1122,16 +1164,15 @@ void LayoutRichMarkdown(const char *utf8,
             }
         }
 
-        /* 4. Horizontal rule (`---`, `***`, `___`) */
         if (IsHorizontalRuleLine(trimmed)) {
             MdVisualLine vl;
             vl.kind = MdLineKind::kHrule;
-            vl.height_px = 10;
+            vl.height_px = 11;
             out->lines.push_back(std::move(vl));
             continue;
         }
 
-        /* 5. Headings `#`, `##`, `###`+ */
+        /* Headings: # H1 (Montserrat 20), ## H2 / ### H3 (Bold Montserrat 16) */
         size_t hashes = 0;
         while (hashes < trimmed.size() && hashes < 6 && trimmed[hashes] == '#') ++hashes;
         if (hashes > 0 && hashes < trimmed.size() && trimmed[hashes] == ' ') {
@@ -1143,21 +1184,25 @@ void LayoutRichMarkdown(const char *utf8,
             const MdLineKind hkind = (hashes == 1) ? MdLineKind::kHeading1
                                    : (hashes == 2) ? MdLineKind::kHeading2
                                                    : MdLineKind::kHeading3;
+            const note4_font_role_t hrole = (hkind == MdLineKind::kHeading1)
+                                                ? NOTE4_FONT_UI_TITLE
+                                                : NOTE4_FONT_UI_BODY;
             const int h_indent = (hkind == MdLineKind::kHeading3) ? 10 : 0;
             auto runs = ParseInlineRuns(htxt, true);
-            auto wlines = WrapStyledRuns(runs, max_width_px - h_indent);
+            auto wlines = WrapStyledRuns(runs, max_width_px - h_indent, hrole);
             for (size_t k = 0; k < wlines.size(); ++k) {
                 MdVisualLine vl;
                 vl.kind = hkind;
+                vl.font_role = hrole;
                 vl.indent_px = h_indent;
                 vl.first_of_item = (k == 0);
                 vl.last_of_block = (k + 1 == wlines.size());
                 if (hkind == MdLineKind::kHeading1) {
-                    vl.height_px = vl.last_of_block ? 23 : 19;
+                    vl.height_px = vl.last_of_block ? 27 : 23;
                 } else if (hkind == MdLineKind::kHeading2) {
-                    vl.height_px = vl.last_of_block ? 21 : 19;
+                    vl.height_px = vl.last_of_block ? 23 : 20;
                 } else {
-                    vl.height_px = 19;
+                    vl.height_px = 21;
                 }
                 vl.runs = std::move(wlines[k]);
                 out->lines.push_back(std::move(vl));
@@ -1166,26 +1211,27 @@ void LayoutRichMarkdown(const char *utf8,
             continue;
         }
 
-        /* 6. Blockquote `> ...` */
+        /* Blockquote `> ...` */
         if (trimmed[0] == '>' && (trimmed.size() == 1 || trimmed[1] == ' ')) {
             const std::string qtxt = (trimmed.size() > 2) ? trimmed.substr(2) : "";
             auto runs = ParseInlineRuns(qtxt, false);
-            const int q_indent = 11;
-            auto wlines = WrapStyledRuns(runs, max_width_px - q_indent);
+            const int q_indent = 12;
+            auto wlines = WrapStyledRuns(runs, max_width_px - q_indent, NOTE4_FONT_UI_BODY);
             for (size_t k = 0; k < wlines.size(); ++k) {
                 MdVisualLine vl;
                 vl.kind = MdLineKind::kQuote;
+                vl.font_role = NOTE4_FONT_UI_BODY;
                 vl.indent_px = q_indent;
                 vl.first_of_item = (k == 0);
                 vl.last_of_block = (k + 1 == wlines.size());
-                vl.height_px = 18;
+                vl.height_px = 20;
                 vl.runs = std::move(wlines[k]);
                 out->lines.push_back(std::move(vl));
             }
             continue;
         }
 
-        /* 7. Task Checkbox `- [ ] ...` / `- [x] ...` or Unordered Bullet `- ` / `* ` / `+ ` */
+        /* Task Checkbox `- [ ]` / `- [x]` or Unordered Bullet `- ` */
         if (trimmed.size() >= 2 &&
             (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') &&
             trimmed[1] == ' ') {
@@ -1195,33 +1241,37 @@ void LayoutRichMarkdown(const char *utf8,
                 (body[1] == ' ' || body[1] == 'x' || body[1] == 'X') &&
                 body[2] == ']' && body[3] == ' ') {
                 const bool is_checked = (body[1] == 'x' || body[1] == 'X');
-                const int cb_indent = 16 + level * 12;
+                const int cb_idx = running_checkbox_idx++;
+                const int cb_indent = 19 + level * 12;
                 auto runs = ParseInlineRuns(body.substr(4), false);
-                auto wlines = WrapStyledRuns(runs, max_width_px - cb_indent);
+                auto wlines = WrapStyledRuns(runs, max_width_px - cb_indent, NOTE4_FONT_UI_BODY);
                 for (size_t k = 0; k < wlines.size(); ++k) {
                     MdVisualLine vl;
                     vl.kind = MdLineKind::kCheckbox;
+                    vl.font_role = NOTE4_FONT_UI_BODY;
                     vl.nest_level = level;
                     vl.checked = is_checked;
+                    vl.checkbox_index = cb_idx;
                     vl.indent_px = cb_indent;
                     vl.first_of_item = (k == 0);
                     vl.last_of_block = (k + 1 == wlines.size());
-                    vl.height_px = 18;
+                    vl.height_px = 21;
                     vl.runs = std::move(wlines[k]);
                     out->lines.push_back(std::move(vl));
                 }
             } else {
-                const int bul_indent = 13 + level * 12;
+                const int bul_indent = 14 + level * 12;
                 auto runs = ParseInlineRuns(body, false);
-                auto wlines = WrapStyledRuns(runs, max_width_px - bul_indent);
+                auto wlines = WrapStyledRuns(runs, max_width_px - bul_indent, NOTE4_FONT_UI_BODY);
                 for (size_t k = 0; k < wlines.size(); ++k) {
                     MdVisualLine vl;
                     vl.kind = MdLineKind::kBullet;
+                    vl.font_role = NOTE4_FONT_UI_BODY;
                     vl.nest_level = level;
                     vl.indent_px = bul_indent;
                     vl.first_of_item = (k == 0);
                     vl.last_of_block = (k + 1 == wlines.size());
-                    vl.height_px = 18;
+                    vl.height_px = 20;
                     vl.runs = std::move(wlines[k]);
                     out->lines.push_back(std::move(vl));
                 }
@@ -1229,7 +1279,7 @@ void LayoutRichMarkdown(const char *utf8,
             continue;
         }
 
-        /* 8. Numbered list `1. ...` or `1) ...` */
+        /* Numbered list `1. ...` */
         size_t digits = 0;
         while (digits < trimmed.size() && digits < 4 &&
                trimmed[digits] >= '0' && trimmed[digits] <= '9') {
@@ -1240,34 +1290,37 @@ void LayoutRichMarkdown(const char *utf8,
             trimmed[digits + 1] == ' ') {
             const uint8_t level = static_cast<uint8_t>(std::min<size_t>(2, indent / 2));
             const std::string marker = trimmed.substr(0, digits + 1);
-            const int marker_w = note4_font_text_n_styled_width(marker.data(), marker.size(), 1, true);
-            const int num_indent = level * 10 + std::max(18, marker_w + 5);
+            const int marker_w = note4_font_role_text_n_width(
+                NOTE4_FONT_UI_BODY, marker.data(), marker.size(), true);
+            const int num_indent = level * 10 + std::max(19, marker_w + 6);
             auto runs = ParseInlineRuns(trimmed.substr(digits + 2), false);
-            auto wlines = WrapStyledRuns(runs, max_width_px - num_indent);
+            auto wlines = WrapStyledRuns(runs, max_width_px - num_indent, NOTE4_FONT_UI_BODY);
             for (size_t k = 0; k < wlines.size(); ++k) {
                 MdVisualLine vl;
                 vl.kind = MdLineKind::kNumbered;
+                vl.font_role = NOTE4_FONT_UI_BODY;
                 vl.nest_level = level;
                 vl.indent_px = num_indent;
                 vl.first_of_item = (k == 0);
                 vl.last_of_block = (k + 1 == wlines.size());
                 if (k == 0) vl.marker = marker;
-                vl.height_px = 18;
+                vl.height_px = 20;
                 vl.runs = std::move(wlines[k]);
                 out->lines.push_back(std::move(vl));
             }
             continue;
         }
 
-        /* 9. Regular Paragraph */
+        /* Regular Paragraph */
         auto runs = ParseInlineRuns(trimmed, false);
-        auto wlines = WrapStyledRuns(runs, max_width_px);
+        auto wlines = WrapStyledRuns(runs, max_width_px, NOTE4_FONT_UI_BODY);
         for (size_t k = 0; k < wlines.size(); ++k) {
             MdVisualLine vl;
             vl.kind = MdLineKind::kParagraph;
+            vl.font_role = NOTE4_FONT_UI_BODY;
             vl.first_of_item = (k == 0);
             vl.last_of_block = (k + 1 == wlines.size());
-            vl.height_px = 18;
+            vl.height_px = 20;
             vl.runs = std::move(wlines[k]);
             out->lines.push_back(std::move(vl));
         }
@@ -1280,12 +1333,11 @@ void LayoutRichMarkdown(const char *utf8,
         out->lines.pop_back();
     }
 
-    /* Paginate visual lines into exact `max_height_px` screens (preventing orphan headings) */
     size_t i = 0;
     const size_t total = out->lines.size();
     while (i < total) {
         while (i < total && out->lines[i].kind == MdLineKind::kSpacer) {
-            ++i; /* Never waste top of a new page on a blank spacer */
+            ++i;
         }
         if (i >= total) break;
 
@@ -1301,8 +1353,6 @@ void LayoutRichMarkdown(const char *utf8,
             if (used_h >= max_height_px) break;
         }
 
-        /* Orphan-heading guard: if the last non-spacer line on this page is a heading and
-         * more lines follow on the next page, push that heading onto the next page! */
         if (i < total && i > page_start + 1) {
             size_t tail = i;
             while (tail > page_start && out->lines[tail - 1].kind == MdLineKind::kSpacer) {
@@ -1337,7 +1387,8 @@ void RenderRichMarkdownPage(note4_canvas_t *c,
                             size_t page_idx,
                             int x0,
                             int y0,
-                            int max_width_px)
+                            int max_width_px,
+                            int focused_checkbox_idx)
 {
     if (!c || doc.pages.empty()) return;
     if (page_idx >= doc.pages.size()) page_idx = doc.pages.size() - 1;
@@ -1351,83 +1402,88 @@ void RenderRichMarkdownPage(note4_canvas_t *c,
                 break;
 
             case MdLineKind::kHrule:
-                note4_canvas_hline(c, x0, y + vl.height_px / 2, max_width_px, true);
+                note4_canvas_dotted_hline(c, x0, y + vl.height_px / 2, max_width_px, 2);
                 break;
 
             case MdLineKind::kHeading1: {
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y);
                 if (vl.last_of_block) {
-                    note4_canvas_fill_rect(c, x0, y + 18, max_width_px, 2, true);
+                    note4_canvas_fill_rect(c, x0, y + 23, max_width_px, 2, true);
                 }
                 break;
             }
 
             case MdLineKind::kHeading2: {
                 int drawn_w = 0;
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y, &drawn_w);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y, false, &drawn_w);
                 if (vl.last_of_block) {
-                    const int ul_w = std::min(max_width_px, std::max(48, drawn_w + 6));
-                    note4_canvas_hline(c, x0, y + 17, ul_w, true);
+                    const int ul_w = std::min(max_width_px, std::max(56, drawn_w + 8));
+                    note4_canvas_hline(c, x0, y + 19, ul_w, true);
                 }
                 break;
             }
 
             case MdLineKind::kHeading3: {
                 if (vl.first_of_item) {
-                    note4_canvas_fill_rect(c, x0 + 1, y + 6, 5, 5, true);
+                    note4_canvas_fill_round_rect(c, x0 + 1, y + 6, 5, 5, 2, true);
                 }
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y);
                 break;
             }
 
             case MdLineKind::kParagraph:
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y);
                 break;
 
             case MdLineKind::kBullet: {
                 if (vl.first_of_item) {
                     const int bx = x0 + vl.nest_level * 12 + 3;
-                    const int by = y + 6;
+                    const int by = y + 7;
                     if (vl.nest_level == 0) {
-                        note4_canvas_fill_rect(c, bx, by, 4, 4, true);
+                        note4_canvas_fill_round_rect(c, bx, by, 5, 5, 2, true);
                     } else {
-                        note4_canvas_rect(c, bx, by, 4, 4, true);
+                        note4_canvas_rect(c, bx, by, 5, 5, true);
                     }
                 }
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y);
                 break;
             }
 
             case MdLineKind::kCheckbox: {
+                const bool focused = (focused_checkbox_idx >= 0 &&
+                                      vl.checkbox_index == focused_checkbox_idx);
+                if (focused) {
+                    note4_canvas_round_rect(c, x0 - 3, y - 1, max_width_px + 6, vl.height_px + 1, 4, true);
+                }
                 if (vl.first_of_item) {
                     const int bx = x0 + vl.nest_level * 12 + 1;
                     const int by = y + 3;
-                    note4_canvas_rect(c, bx, by, 10, 10, true);
+                    note4_canvas_round_rect(c, bx, by, 12, 12, 3, true);
                     if (vl.checked) {
-                        /* Crisp 2-stroke vector checkmark inside 10x10 checkbox */
-                        note4_canvas_line(c, bx + 2, by + 5, bx + 4, by + 7, true);
-                        note4_canvas_line(c, bx + 4, by + 7, bx + 8, by + 2, true);
-                        note4_canvas_line(c, bx + 2, by + 6, bx + 4, by + 8, true);
-                        note4_canvas_line(c, bx + 4, by + 8, bx + 8, by + 3, true);
+                        note4_canvas_fill_round_rect(c, bx, by, 12, 12, 3, true);
+                        note4_canvas_line(c, bx + 2, by + 6, bx + 5, by + 9, false);
+                        note4_canvas_line(c, bx + 5, by + 9, bx + 9, by + 3, false);
+                        note4_canvas_line(c, bx + 2, by + 7, bx + 5, by + 10, false);
+                        note4_canvas_line(c, bx + 5, by + 10, bx + 9, by + 4, false);
                     }
                 }
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y);
                 break;
             }
 
             case MdLineKind::kNumbered: {
                 if (vl.first_of_item && !vl.marker.empty()) {
                     const int mx = x0 + vl.nest_level * 10;
-                    note4_canvas_draw_text_n_styled(
-                        c, mx, y, vl.marker.data(), vl.marker.size(), 1, true, false);
+                    (void)note4_canvas_draw_role_text_n(
+                        c, mx, y, vl.marker.data(), vl.marker.size(), vl.font_role, true, false);
                 }
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y);
                 break;
             }
 
             case MdLineKind::kQuote: {
-                note4_canvas_fill_rect(c, x0 + 1, y, 3, vl.height_px, true);
-                DrawStyledRuns(c, vl.runs, x0 + vl.indent_px, y);
+                note4_canvas_fill_round_rect(c, x0 + 1, y, 3, vl.height_px, 1, true);
+                DrawStyledRuns(c, vl.runs, vl.font_role, x0 + vl.indent_px, y);
                 break;
             }
 
@@ -1437,15 +1493,17 @@ void RenderRichMarkdownPage(note4_canvas_t *c,
                 const bool draw_top = vl.first_of_item || page_first;
                 const bool draw_bot = vl.last_of_block || page_last;
                 if (draw_top) {
-                    note4_canvas_hline(c, x0, y, max_width_px, true);
+                    note4_canvas_hline(c, x0 + 2, y, max_width_px - 4, true);
                 }
                 if (draw_bot) {
-                    note4_canvas_hline(c, x0, y + vl.height_px - 1, max_width_px, true);
+                    note4_canvas_hline(c, x0 + 2, y + vl.height_px - 1, max_width_px - 4, true);
                 }
-                note4_canvas_fill_rect(c, x0, y, 2, vl.height_px, true);
-                note4_canvas_vline(c, x0 + max_width_px - 1, y, vl.height_px, true);
-                const int ty = y + (vl.first_of_item ? 2 : 0);
-                DrawStyledRuns(c, vl.runs, x0 + 6, ty);
+                note4_canvas_fill_rect(c, x0, y + (draw_top ? 1 : 0),
+                                       2, vl.height_px - (draw_top ? 1 : 0) - (draw_bot ? 1 : 0), true);
+                note4_canvas_vline(c, x0 + max_width_px - 1, y + (draw_top ? 1 : 0),
+                                   vl.height_px - (draw_top ? 1 : 0) - (draw_bot ? 1 : 0), true);
+                const int ty = y + (vl.first_of_item ? 3 : 0);
+                DrawStyledRuns(c, vl.runs, NOTE4_FONT_UI_MONO, x0 + 7, ty);
                 break;
             }
 
@@ -1456,10 +1514,10 @@ void RenderRichMarkdownPage(note4_canvas_t *c,
                     if (vl.table_top_border || page_first) {
                         note4_canvas_hline(c, x0, y, table_w, true);
                     }
-                    const int ty = y + (vl.table_top_border ? 2 : 0);
+                    const int ty = y + (vl.table_top_border ? 2 : 0) + 1;
                     for (const auto &cell : vl.cells) {
                         note4_canvas_vline(c, x0 + cell.col_x, y, vl.height_px, true);
-                        DrawStyledRuns(c, cell.runs, x0 + cell.col_x + 4, ty);
+                        DrawStyledRuns(c, cell.runs, vl.font_role, x0 + cell.col_x + 5, ty);
                     }
                     note4_canvas_vline(c, x0 + table_w - 1, y, vl.height_px, true);
                     if (vl.table_bottom_border || (k + 1 == slice.line_count)) {

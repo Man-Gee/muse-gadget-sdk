@@ -1,5 +1,5 @@
 /*
- * LAN HTTP Book Upload & Desk Companion Web Portal
+ * LAN HTTP Book Upload, Rich Markdown, Chat Export, Clock Sync & Wi-Fi OTA Portal
  */
 #include "note4_http_server.h"
 
@@ -13,18 +13,31 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "driver/gpio.h"
+#include "esp_app_format.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "sdkconfig.h"
 
 #include "note4_companion.h"
 #include "note4_nfc_nt3h.h"
+#include "note4_pins.h"
 #include "note4_rtc_pcf8563.h"
+
+extern "C" {
+typedef enum { OTA_OWNER_NONE = 0, OTA_OWNER_WIFI = 1, OTA_OWNER_BLE = 2 } ota_owner_t;
+bool ota_claim(ota_owner_t who);
+void ota_release(ota_owner_t who);
+}
 
 static const char *TAG = "note4_http";
 
@@ -41,6 +54,16 @@ namespace {
 httpd_handle_t s_server = nullptr;
 char s_lan_ip[24] = {0};
 bool s_events_registered = false;
+esp_timer_handle_t s_ota_reboot_timer = nullptr;
+
+void OnOtaRebootTimer(void *arg)
+{
+    (void)arg;
+    gpio_hold_dis(NOTE4_PIN_VBAT_LATCH);
+    gpio_set_level(NOTE4_PIN_VBAT_LATCH, 1);
+    gpio_hold_en(NOTE4_PIN_VBAT_LATCH);
+    esp_restart();
+}
 
 std::string JsonEscape(const char *s)
 {
@@ -70,6 +93,26 @@ std::string JsonEscape(const char *s)
     return out;
 }
 
+std::string UrlDecode(const char *raw)
+{
+    std::string out;
+    if (!raw) return out;
+    for (size_t i = 0; raw[i] != '\0'; ++i) {
+        if (raw[i] == '%' &&
+            std::isxdigit(static_cast<unsigned char>(raw[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(raw[i + 2]))) {
+            char hex[3] = { raw[i + 1], raw[i + 2], 0 };
+            out.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
+            i += 2;
+        } else if (raw[i] == '+') {
+            out.push_back(' ');
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
 constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
 <html lang="en">
 <head>
@@ -77,34 +120,34 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Muse NOTE4 Desk Companion</title>
 <style>
-  :root{--bg:#f6f5f0;--ink:#161616;--muted:#5c5b57;--card:#ffffff;--line:#161616;}
+  :root{--bg:#f4f3ee;--ink:#141413;--muted:#5c5b57;--card:#ffffff;--line:#141413;--soft:#faf9f5;}
   *{box-sizing:border-box}
-  body{margin:0;padding:24px 16px;background:var(--bg);color:var(--ink);
-       font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
-  .wrap{max-width:760px;margin:0 auto;}
-  header{display:flex;justify-content:space-between;align-items:baseline;
-         border-bottom:2px solid var(--line);padding-bottom:10px;margin-bottom:20px;flex-wrap:wrap;gap:8px}
-  h1{font-size:22px;margin:0;letter-spacing:-0.02em}
-  .pill{font-size:12px;border:1.5px solid var(--line);padding:2px 8px;background:var(--card);font-weight:600}
+  body{margin:0;padding:22px 14px;background:var(--bg);color:var(--ink);
+       font:14.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+  .wrap{max-width:860px;margin:0 auto;}
+  header{display:flex;justify-content:space-between;align-items:center;
+         border-bottom:2px solid var(--line);padding-bottom:10px;margin-bottom:18px;flex-wrap:wrap;gap:8px}
+  h1{font-size:21px;margin:0;letter-spacing:-0.02em}
+  .pill{font-size:12px;border:1.5px solid var(--line);border-radius:99px;padding:3px 10px;background:var(--card);font-weight:600}
   .grid{display:grid;grid-template-columns:1fr;gap:16px}
-  @media(min-width:660px){.grid{grid-template-columns:1.25fr 1fr}}
-  .card{background:var(--card);border:2px solid var(--line);padding:16px;box-shadow:4px 4px 0 var(--line)}
-  h2{font-size:15px;text-transform:uppercase;letter-spacing:0.05em;margin:0 0 10px 0}
-  .drop{border:2px dashed var(--line);padding:18px;text-align:center;cursor:pointer;background:#faf9f5;display:block}
-  .drop:hover{background:#efede6}
+  @media(min-width:700px){.grid{grid-template-columns:1.22fr 1fr}}
+  .card{background:var(--card);border:2px solid var(--line);border-radius:10px;padding:15px;box-shadow:3px 3px 0 var(--line);margin-bottom:16px}
+  h2{font-size:13.5px;text-transform:uppercase;letter-spacing:0.05em;margin:0 0 10px 0}
+  .drop{border:2px dashed var(--line);border-radius:8px;padding:15px;text-align:center;cursor:pointer;background:var(--soft);display:block}
+  .drop:hover{background:#eceae2}
   input[type=file]{display:none}
-  input[type=text],input[type=password],textarea{
-    width:100%;border:1.5px solid var(--line);padding:8px 10px;font:inherit;background:#fff;margin-bottom:8px}
-  button{border:1.5px solid var(--line);background:var(--ink);color:#fff;padding:7px 13px;
-         font:600 13px inherit;cursor:pointer}
-  button.sec{background:#fff;color:var(--ink)}
-  .bar{height:10px;border:1.5px solid var(--line);margin-top:10px;display:none}
+  input[type=text],input[type=password],select,textarea{
+    width:100%;border:1.5px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit;background:#fff;margin-bottom:8px}
+  button,.btn{border:1.5px solid var(--line);border-radius:6px;background:var(--ink);color:#fff;padding:6px 12px;
+         font:600 12.5px inherit;cursor:pointer;text-decoration:none;display:inline-block}
+  button.sec,.btn.sec{background:#fff;color:var(--ink)}
+  .bar{height:10px;border:1.5px solid var(--line);border-radius:5px;margin-top:8px;display:none;overflow:hidden}
   .bar>div{height:100%;background:var(--ink);width:0%}
   ul.books{list-style:none;padding:0;margin:8px 0 0 0}
   ul.books li{display:flex;justify-content:space-between;align-items:center;gap:6px;
-              padding:7px 0;border-top:1px solid #ddd;font-size:13px}
-  .screen{width:100%;border:1.5px solid var(--line);image-rendering:pixelated;background:#fff}
-  .muted{color:var(--muted);font-size:12.5px}
+              padding:7px 0;border-top:1px solid #e2e0d8;font-size:13px}
+  .screen{width:100%;border:1.5px solid var(--line);border-radius:6px;image-rendering:pixelated;background:#fff}
+  .muted{color:var(--muted);font-size:12px}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 </style>
 </head>
@@ -115,26 +158,27 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
     <span class="pill" id="statPill">Connecting...</span>
   </header>
 
+  <div id="pinWrap" class="card" style="display:none">
+    <input type="password" id="pinIn" placeholder="LAN Upload PIN" style="margin:0">
+  </div>
+
   <div class="grid">
     <div>
-      <div class="card" style="margin-bottom:16px">
-        <h2>Upload EPUB / TXT / Markdown</h2>
-        <div id="pinWrap" style="display:none">
-          <input type="password" id="pinIn" placeholder="LAN Upload PIN">
-        </div>
+      <div class="card">
+        <h2>Upload EPUB / TXT / Markdown Books</h2>
         <label class="drop" id="dropZone">
           <input type="file" id="fileIn" accept=".epub,.txt,.md">
           <strong>Click or drop an .epub, .txt, or .md file</strong><br>
-          <span class="muted">Streams via <code>PUT /book</code> or <code>/api/books</code> to LittleFS</span>
+          <span class="muted">Streams directly into 4 MB LittleFS library</span>
         </label>
-        <div class="row" style="margin-top:10px">
-          <label class="muted"><input type="checkbox" id="keepLib" checked> Save in multi-book library (<code>/files/books/</code>)</label>
+        <div class="row" style="margin-top:8px">
+          <label class="muted"><input type="checkbox" id="keepLib" checked> Keep in multi-book library (<code>/files/books/</code>)</label>
         </div>
         <div class="bar" id="pBar"><div id="pFill"></div></div>
         <div class="muted" id="upMsg" style="margin-top:6px"></div>
       </div>
 
-      <div class="card" style="margin-bottom:16px">
+      <div class="card">
         <div class="row" style="justify-content:space-between">
           <h2 style="margin:0">On-Device Library</h2>
           <span class="muted" id="fsInfo"></span>
@@ -143,12 +187,22 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
       </div>
 
       <div class="card">
-        <h2>Desk Sticky Memo</h2>
-        <textarea id="memoTxt" rows="4" maxlength="900" placeholder="Push a checklist, formula, or desk reminder to e-paper..."></textarea>
+        <h2>Desk Sticky Memo &amp; Interactive Checklist</h2>
+        <textarea id="memoTxt" rows="4" maxlength="2000" placeholder="- [ ] Review chapter 3&#10;- [x] Flash NOTE4 v3.6"></textarea>
         <div class="row">
-          <button onclick="pushMemo(true)">Push &amp; Show on Screen</button>
+          <button onclick="pushMemo(true)">Push &amp; Open Checklist</button>
           <button class="sec" onclick="pushMemo(false)">Save Quietly</button>
           <span class="muted" id="memoMsg"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Push Full-Screen Rich Markdown</h2>
+        <input type="text" id="mdTitle" placeholder="Optional Title (e.g. Study Sheet)">
+        <textarea id="mdBody" rows="4" maxlength="16000" placeholder="Supports # Headings, **bold**, `code`, - [ ] tasks, and | pipe | tables..."></textarea>
+        <div class="row">
+          <button onclick="pushMd()">Render Full-Screen on E-Paper</button>
+          <span class="muted" id="mdMsg"></span>
         </div>
       </div>
     </div>
@@ -157,17 +211,59 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:8px">
           <h2 style="margin:0">Live E-Paper Frame</h2>
-          <button class="sec" onclick="reloadBmp()">Refresh</button>
+          <div class="row">
+            <a class="btn sec" href="/api/chat.md" download="note4-chat.md">Export Chat .md</a>
+            <button class="sec" onclick="reloadBmp()">Refresh</button>
+          </div>
         </div>
         <img class="screen" id="epdImg" src="/api/screen.bmp" alt="E-paper preview">
         <p class="muted" style="margin:10px 0 0 0">
-          Buttons on NOTE4: <strong>OK</strong> switches FACE &harr; TEXT &middot;
-          <strong>2&times; OK</strong> switches Muse &harr; eBook &middot;
-          <strong>Hold OK</strong> talks via mic &middot;
-          <strong>UP / DOWN</strong> adjusts volume or scrolls pages &middot;
-          <strong>Hold UP + OK</strong> opens Menu &middot;
-          <strong>Hold UP + DOWN</strong> resets device.
+          <strong>1&times; OK</strong> Face &harr; Text &middot;
+          <strong>2&times; OK</strong> Muse &harr; eBook &middot;
+          <strong>Hold OK</strong> Talk (incl. eBook page Q&amp;A!) &middot;
+          <strong>UP+OK</strong> Menu &middot;
+          <strong>UP+DOWN</strong> Reset.
         </p>
+      </div>
+
+      <div class="card">
+        <h2>Clock, Timezone &amp; Zero-mW Standby</h2>
+        <div class="row" style="margin-bottom:8px">
+          <select id="tzSel" style="flex:1;margin:0">
+            <option value="-480">UTC-8 (PST)</option>
+            <option value="-300">UTC-5 (EST)</option>
+            <option value="0">UTC+0 (GMT)</option>
+            <option value="60">UTC+1 (CET / DE)</option>
+            <option value="120">UTC+2 (CEST)</option>
+            <option value="330">UTC+5:30 (IST)</option>
+            <option value="420">UTC+7 (ICT)</option>
+            <option value="480" selected>UTC+8 (HKT / CST)</option>
+            <option value="540">UTC+9 (JST / KST)</option>
+            <option value="600">UTC+10 (AEST)</option>
+          </select>
+          <select id="stbySel" style="width:135px;margin:0">
+            <option value="0">Standby: OFF</option>
+            <option value="3">Standby: 3m</option>
+            <option value="5" selected>Standby: 5m</option>
+            <option value="15">Standby: 15m</option>
+          </select>
+        </div>
+        <div class="row">
+          <button onclick="syncClock(true)">Sync Browser Time to RTC</button>
+          <button class="sec" onclick="syncClock(false)">Save Settings</button>
+          <span class="muted" id="cfgMsg"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Wi-Fi Firmware OTA Update</h2>
+        <label class="drop" id="otaDrop">
+          <input type="file" id="otaIn" accept=".bin">
+          <strong>Drop signed <code>homehub.bin</code> here</strong><br>
+          <span class="muted">Verifies RSA signature &amp; reboots automatically</span>
+        </label>
+        <div class="bar" id="otaBar"><div id="otaFill"></div></div>
+        <div class="muted" id="otaMsg" style="margin-top:6px"></div>
       </div>
     </div>
   </div>
@@ -179,10 +275,14 @@ function reloadBmp(){$('epdImg').src='/api/screen.bmp?t='+Date.now();}
 async function refreshStatus(){
   try{
     const r=await fetch('/api/status');const s=await r.json();
-    $('statPill').textContent=`Bat ${s.battery_pct}% (${s.battery_mv}mV) · ${s.rotation_deg}° · ${s.mode}`;
+    $('statPill').textContent=`${s.local_time} · Bat ${s.battery_pct}% · ${s.rotation_deg}° · ${s.mode}`;
     $('fsInfo').textContent=`${(s.fs_used/1048576).toFixed(2)} / ${(s.fs_total/1048576).toFixed(2)} MB`;
     if(s.pin_required)$('pinWrap').style.display='block';
     if(s.memo && !$('memoTxt').dataset.loaded){$('memoTxt').value=s.memo;$('memoTxt').dataset.loaded='1';}
+    if(!document.activeElement || (document.activeElement.id!=='tzSel' && document.activeElement.id!=='stbySel')){
+      if(s.tz_offset_min!==undefined)$('tzSel').value=String(s.tz_offset_min);
+      if(s.standby_minutes!==undefined)$('stbySel').value=String(s.standby_minutes);
+    }
   }catch(e){$('statPill').textContent='Offline';}
   try{
     const rb=await fetch('/api/books');const b=await rb.json();
@@ -212,7 +312,23 @@ async function pushMemo(show){
   $('memoMsg').textContent='Saving...';
   const r=await fetch('/api/memo?show='+(show?'1':'0'),{method:'POST',headers:pinHdr(),body:$('memoTxt').value});
   $('memoMsg').textContent=r.ok?'Updated!':'Failed ('+r.status+')';
-  await refreshStatus();if(show)setTimeout(reloadBmp,700);
+  await refreshStatus();if(show)setTimeout(reloadBmp,650);
+}
+async function pushMd(){
+  $('mdMsg').textContent='Rendering...';
+  const t=encodeURIComponent($('mdTitle').value.trim());
+  const r=await fetch('/api/markdown?title='+t,{method:'POST',headers:pinHdr(),body:$('mdBody').value});
+  $('mdMsg').textContent=r.ok?'Displayed!':'Failed ('+r.status+')';
+  if(r.ok)setTimeout(reloadBmp,650);
+}
+async function syncClock(withEpoch){
+  $('cfgMsg').textContent='Syncing...';
+  const ep=withEpoch?Math.floor(Date.now()/1000):0;
+  const tz=parseInt($('tzSel').value,10);
+  const sb=parseInt($('stbySel').value,10);
+  const r=await fetch(`/api/config?epoch=${ep}&tz=${tz}&standby=${sb}`,{method:'POST',headers:pinHdr()});
+  $('cfgMsg').textContent=r.ok?'Synced to RTC!':'Failed';
+  await refreshStatus();setTimeout(reloadBmp,600);
 }
 function uploadFile(file){
   if(!file)return;
@@ -231,10 +347,30 @@ function uploadFile(file){
   xhr.onerror=()=>{$('upMsg').textContent='Network error during upload';};
   xhr.send(file);
 }
+function uploadOta(file){
+  if(!file)return;
+  if(!confirm('Flash firmware '+file.name+' ('+(file.size/1048576).toFixed(2)+' MB) and reboot NOTE4?'))return;
+  $('otaBar').style.display='block';$('otaFill').style.width='0%';
+  $('otaMsg').textContent='Streaming & verifying signature...';
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/ota',true);
+  const p=$('pinIn').value.trim();if(p)xhr.setRequestHeader('X-Note4-Pin',p);
+  xhr.upload.onprogress=e=>{if(e.lengthComputable)$('otaFill').style.width=Math.round(e.loaded*100/e.total)+'%';};
+  xhr.onload=()=>{
+    $('otaMsg').textContent=xhr.status===200?'Verified! Rebooting NOTE4...':('OTA failed ('+xhr.status+'): '+xhr.responseText);
+    if(xhr.status===200)setTimeout(refreshStatus,5500);
+  };
+  xhr.onerror=()=>{$('otaMsg').textContent='Network error during OTA';};
+  xhr.send(file);
+}
 $('fileIn').onchange=e=>uploadFile(e.target.files[0]);
 const dz=$('dropZone');
-dz.ondragover=e=>{e.preventDefault();};
+dz.ondragover=e=>e.preventDefault();
 dz.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length)uploadFile(e.dataTransfer.files[0]);};
+$('otaIn').onchange=e=>uploadOta(e.target.files[0]);
+const od=$('otaDrop');
+od.ondragover=e=>e.preventDefault();
+od.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length)uploadOta(e.dataTransfer.files[0]);};
 refreshStatus();
 </script>
 </body>
@@ -270,19 +406,7 @@ bool CheckPinAuth(httpd_req_t *req)
 std::string SanitizeBookFilename(const char *raw)
 {
     if (!raw) return "book.epub";
-    std::string decoded;
-    for (size_t i = 0; raw[i] != '\0'; ++i) {
-        if (raw[i] == '%' && std::isxdigit(static_cast<unsigned char>(raw[i + 1])) &&
-            std::isxdigit(static_cast<unsigned char>(raw[i + 2]))) {
-            char hex[3] = { raw[i + 1], raw[i + 2], 0 };
-            decoded.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
-            i += 2;
-        } else if (raw[i] == '+') {
-            decoded.push_back('_');
-        } else {
-            decoded.push_back(raw[i]);
-        }
-    }
+    std::string decoded = UrlDecode(raw);
 
     std::string clean;
     for (char ch : decoded) {
@@ -398,17 +522,27 @@ esp_err_t HandleGetStatus(httpd_req_t *req)
     (void)esp_littlefs_info("files", &fs_total, &fs_used);
 
     std::string json = "{";
-    char num_buf[256];
+    char num_buf[384];
     std::snprintf(num_buf, sizeof(num_buf),
                   "\"battery_pct\":%d,\"battery_mv\":%d,\"charging\":%s,\"rotation_deg\":%d,"
-                  "\"chapter\":%d,\"chapter_total\":%d,\"fs_total\":%zu,\"fs_used\":%zu,"
-                  "\"pin_required\":%s,",
+                  "\"tz_offset_min\":%d,\"standby_minutes\":%d,\"standby_active\":%s,"
+                  "\"voice_boost\":%s,\"chat_turns\":%d,"
+                  "\"chapter\":%d,\"chapter_total\":%d,\"page\":%d,\"page_total\":%d,"
+                  "\"fs_total\":%zu,\"fs_used\":%zu,\"pin_required\":%s,",
                   st.battery_pct, st.battery_mv, st.charging ? "true" : "false",
-                  st.rotation_deg, st.chapter_index + 1, st.chapter_total,
+                  st.rotation_deg, st.tz_offset_min, st.standby_minutes,
+                  st.standby_active ? "true" : "false",
+                  st.voice_boost_on ? "true" : "false", st.chat_turn_count,
+                  st.chapter_index + 1, st.chapter_total,
+                  st.page_index + 1, st.page_total,
                   fs_total, fs_used,
                   (CONFIG_NOTE4_UPLOAD_SERVER_PIN[0] != '\0') ? "true" : "false");
     json += num_buf;
-    json += "\"mode\":\"" + std::string(st.companion_active ? "Companion/Reader" : "Muse Voice") + "\",";
+    const char *mode_str = st.standby_active
+                               ? "Standby Clock"
+                               : (st.companion_active ? "eBook Reader" : "Muse Companion");
+    json += "\"mode\":\"" + std::string(mode_str) + "\",";
+    json += "\"local_time\":\"" + JsonEscape(st.local_time_str) + "\",";
     json += "\"active_book\":\"" + JsonEscape(st.active_book_path) + "\",";
     json += "\"book_title\":\"" + JsonEscape(st.book_title) + "\",";
     json += "\"memo\":\"" + JsonEscape(st.memo_preview) + "\"}";
@@ -529,8 +663,8 @@ esp_err_t HandleDeleteBook(httpd_req_t *req)
 esp_err_t HandlePostMemo(httpd_req_t *req)
 {
     if (!CheckPinAuth(req)) return ESP_OK;
-    if (req->content_len > 2048) {
-        return httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "Memo > 2 KB");
+    if (req->content_len > 3072) {
+        return httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "Memo > 3 KB");
     }
 
     std::string body(req->content_len, '\0');
@@ -552,6 +686,189 @@ esp_err_t HandlePostMemo(httpd_req_t *req)
     note4_companion_set_memo(body.c_str(), show_now);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+esp_err_t HandlePostMarkdown(httpd_req_t *req)
+{
+    if (!CheckPinAuth(req)) return ESP_OK;
+    if (req->content_len == 0 || req->content_len > 24576) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Markdown must be 1..24576 bytes");
+    }
+
+    std::string body(req->content_len, '\0');
+    size_t got_total = 0;
+    while (got_total < req->content_len) {
+        int r = httpd_req_recv(req, &body[got_total], req->content_len - got_total);
+        if (r <= 0) return ESP_FAIL;
+        got_total += static_cast<size_t>(r);
+    }
+
+    char query[256] = {0};
+    char raw_title[128] = {0};
+    char save_val[8] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        (void)httpd_query_key_value(query, "title", raw_title, sizeof(raw_title));
+        (void)httpd_query_key_value(query, "save_memo", save_val, sizeof(save_val));
+    }
+    const std::string title = UrlDecode(raw_title);
+    note4_agent_show_markdown(title.c_str(), body.c_str(), save_val[0] == '1');
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+esp_err_t HandleGetChatMarkdown(httpd_req_t *req)
+{
+    constexpr size_t kExportCap = 65536;
+    char *buf = static_cast<char *>(heap_caps_malloc(kExportCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) {
+        buf = static_cast<char *>(heap_caps_malloc(16384, MALLOC_CAP_8BIT));
+        if (!buf) return httpd_resp_send_500(req);
+        const size_t n = note4_companion_export_chat_markdown(buf, 16384);
+        httpd_resp_set_type(req, "text/markdown; charset=utf-8");
+        httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"note4-chat.md\"");
+        esp_err_t err = httpd_resp_send(req, buf, static_cast<ssize_t>(n));
+        heap_caps_free(buf);
+        return err;
+    }
+    const size_t n = note4_companion_export_chat_markdown(buf, kExportCap);
+    httpd_resp_set_type(req, "text/markdown; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"note4-chat.md\"");
+    esp_err_t err = httpd_resp_send(req, buf, static_cast<ssize_t>(n));
+    heap_caps_free(buf);
+    return err;
+}
+
+esp_err_t HandlePostConfig(httpd_req_t *req)
+{
+    if (!CheckPinAuth(req)) return ESP_OK;
+
+    int64_t epoch = 0;
+    int tz_min = 9999;
+    int standby_min = -1;
+
+    char query[192] = {0};
+    char v_ep[32] = {0}, v_tz[16] = {0}, v_sb[16] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "epoch", v_ep, sizeof(v_ep)) == ESP_OK) {
+            epoch = std::strtoll(v_ep, nullptr, 10);
+        }
+        if (httpd_query_key_value(query, "tz", v_tz, sizeof(v_tz)) == ESP_OK) {
+            tz_min = static_cast<int>(std::strtol(v_tz, nullptr, 10));
+        }
+        if (httpd_query_key_value(query, "standby", v_sb, sizeof(v_sb)) == ESP_OK) {
+            standby_min = static_cast<int>(std::strtol(v_sb, nullptr, 10));
+        }
+    }
+
+    note4_companion_set_clock_config(epoch, tz_min, standby_min);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+/*
+ * Streaming Signed Wi-Fi Firmware OTA (`POST /api/ota` / `PUT /api/ota`):
+ * - Coordinates with BLE MCUmgr SMP via `ota_claim(OTA_OWNER_WIFI)`
+ * - Verifies ESP32-S3 magic byte (0xE9) & partition capacity
+ * - Verifies SHA-256 + RSA signature inside `esp_ota_end()`
+ * - Schedules clean 800-ms reboot with `GPIO17` battery latch held HIGH
+ */
+esp_err_t HandlePostOta(httpd_req_t *req)
+{
+    if (!CheckPinAuth(req)) return ESP_OK;
+    if (req->content_len < 65536) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid firmware binary size");
+    }
+
+    const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
+    if (!part || req->content_len > part->size) {
+        return httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "Firmware exceeds 4 MB OTA slot");
+    }
+
+    if (!ota_claim(OTA_OWNER_WIFI)) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Another OTA update is already running");
+    }
+
+    constexpr size_t kChunk = 4096;
+    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!buf) {
+        ota_release(OTA_OWNER_WIFI);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of internal RAM");
+    }
+
+    esp_ota_handle_t ota_h = 0;
+    bool begun = false;
+    size_t remaining = req->content_len;
+    bool first_chunk = true;
+
+    while (remaining > 0) {
+        const int to_recv = static_cast<int>(std::min(remaining, kChunk));
+        const int got = httpd_req_recv(req, reinterpret_cast<char *>(buf), to_recv);
+        if (got <= 0) {
+            if (begun) (void)esp_ota_abort(ota_h);
+            heap_caps_free(buf);
+            ota_release(OTA_OWNER_WIFI);
+            return httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "OTA stream interrupted");
+        }
+
+        if (first_chunk) {
+            first_chunk = false;
+            if (buf[0] != ESP_IMAGE_HEADER_MAGIC) {
+                heap_caps_free(buf);
+                ota_release(OTA_OWNER_WIFI);
+                return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                           "Not an ESP-IDF app image (upload build-muse-zectrix-note4/homehub.bin)");
+            }
+            if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &ota_h) != ESP_OK) {
+                heap_caps_free(buf);
+                ota_release(OTA_OWNER_WIFI);
+                return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
+            }
+            begun = true;
+        }
+
+        if (esp_ota_write(ota_h, buf, static_cast<size_t>(got)) != ESP_OK) {
+            (void)esp_ota_abort(ota_h);
+            heap_caps_free(buf);
+            ota_release(OTA_OWNER_WIFI);
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Flash write error");
+        }
+        remaining -= static_cast<size_t>(got);
+    }
+
+    heap_caps_free(buf);
+
+    esp_err_t end_err = esp_ota_end(ota_h);
+    if (end_err != ESP_OK) {
+        ota_release(OTA_OWNER_WIFI);
+        ESP_LOGE(TAG, "esp_ota_end verification failed: %s", esp_err_to_name(end_err));
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                   "Firmware SHA-256 / signature verification failed");
+    }
+
+    esp_err_t boot_err = esp_ota_set_boot_partition(part);
+    if (boot_err != ESP_OK) {
+        ota_release(OTA_OWNER_WIFI);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_set_boot_partition failed");
+    }
+
+    ESP_LOGI(TAG, "Wi-Fi OTA verified & installed to partition '%s' (%u bytes); rebooting in 800 ms",
+             part->label, static_cast<unsigned>(req->content_len));
+
+    httpd_resp_set_type(req, "application/json");
+    (void)httpd_resp_sendstr(req, "{\"ok\":true,\"rebooting\":true}");
+
+    if (!s_ota_reboot_timer) {
+        esp_timer_create_args_t targs;
+        std::memset(&targs, 0, sizeof(targs));
+        targs.callback = &OnOtaRebootTimer;
+        targs.dispatch_method = ESP_TIMER_TASK;
+        targs.name = "note4_ota_rst";
+        (void)esp_timer_create(&targs, &s_ota_reboot_timer);
+    }
+    if (s_ota_reboot_timer) {
+        (void)esp_timer_start_once(s_ota_reboot_timer, 800ULL * 1000ULL);
+    }
+    return ESP_OK;
 }
 
 esp_err_t HandleGetScreenBmp(httpd_req_t *req)
@@ -635,9 +952,9 @@ extern "C" esp_err_t note4_http_server_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = CONFIG_NOTE4_UPLOAD_SERVER_PORT;
-    cfg.max_uri_handlers = 12;
+    cfg.max_uri_handlers = 18;
     cfg.stack_size = 8192;
-    cfg.recv_wait_timeout = 25;
+    cfg.recv_wait_timeout = 30;
     cfg.send_wait_timeout = 15;
     cfg.lru_purge_enable = true;
 
@@ -658,19 +975,24 @@ extern "C" esp_err_t note4_http_server_start(void)
         r.user_ctx = nullptr;
         (void)httpd_register_uri_handler(s_server, &r);
     };
-    register_route("/",                HTTP_GET,    HandleGetRoot);
-    register_route("/book",            HTTP_PUT,    HandlePutDefaultBook);
-    register_route("/book",            HTTP_POST,   HandlePutDefaultBook);
-    register_route("/api/status",      HTTP_GET,    HandleGetStatus);
-    register_route("/api/books",       HTTP_GET,    HandleGetBooks);
-    register_route("/api/books",       HTTP_PUT,    HandlePutNamedBook);
-    register_route("/api/books",       HTTP_POST,   HandlePutNamedBook);
-    register_route("/api/books",       HTTP_DELETE, HandleDeleteBook);
-    register_route("/api/books/select",HTTP_POST,   HandleSelectBook);
-    register_route("/api/memo",        HTTP_POST,   HandlePostMemo);
-    register_route("/api/screen.bmp",  HTTP_GET,    HandleGetScreenBmp);
+    register_route("/",                 HTTP_GET,    HandleGetRoot);
+    register_route("/book",             HTTP_PUT,    HandlePutDefaultBook);
+    register_route("/book",             HTTP_POST,   HandlePutDefaultBook);
+    register_route("/api/status",       HTTP_GET,    HandleGetStatus);
+    register_route("/api/books",        HTTP_GET,    HandleGetBooks);
+    register_route("/api/books",        HTTP_PUT,    HandlePutNamedBook);
+    register_route("/api/books",        HTTP_POST,   HandlePutNamedBook);
+    register_route("/api/books",        HTTP_DELETE, HandleDeleteBook);
+    register_route("/api/books/select", HTTP_POST,   HandleSelectBook);
+    register_route("/api/memo",         HTTP_POST,   HandlePostMemo);
+    register_route("/api/markdown",     HTTP_POST,   HandlePostMarkdown);
+    register_route("/api/chat.md",      HTTP_GET,    HandleGetChatMarkdown);
+    register_route("/api/config",       HTTP_POST,   HandlePostConfig);
+    register_route("/api/ota",          HTTP_POST,   HandlePostOta);
+    register_route("/api/ota",          HTTP_PUT,    HandlePostOta);
+    register_route("/api/screen.bmp",   HTTP_GET,    HandleGetScreenBmp);
 
-    ESP_LOGI(TAG, "NOTE4 Book Upload & Desk Portal listening on http://%s:%d/",
+    ESP_LOGI(TAG, "NOTE4 Desk Companion & OTA Portal listening on http://%s:%d/",
              s_lan_ip[0] ? s_lan_ip : "0.0.0.0", cfg.server_port);
     return ESP_OK;
 #endif

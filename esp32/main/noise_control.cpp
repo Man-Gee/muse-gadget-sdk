@@ -2084,6 +2084,7 @@ static cJSON *int_param(const char *description) {
 }
 #endif
 
+
 #if CONFIG_HOMEHUB_NET_FORWARD && CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
 static cJSON *integer_param(void) {
     cJSON *param = cJSON_CreateObject();
@@ -2272,11 +2273,7 @@ static char *build_register_json(void) {
                  "picture until display.show_animation.",
                  disp_w, disp_h, disp_w * 2, disp_w, disp_h);
 #else
-#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        bool mono = true;
-#else
         bool mono = bits == 1;
-#endif
         bool epaper = bits == 1 || bits == 2 || bits == 4;
         restore = epaper ? "Clear the image and bring back the status screen "
                            "and the agent's name."
@@ -2502,49 +2499,62 @@ static char *build_register_json(void) {
 
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     {
+        #define NOTE4_ADD_BOOL_OPT(obj, key, desc_text) do { \
+            cJSON *_bp = cJSON_CreateObject(); \
+            cJSON_AddStringToObject(_bp, "type", "boolean"); \
+            cJSON_AddStringToObject(_bp, "description", (desc_text)); \
+            cJSON_AddItemToObject((obj), (key), _bp); \
+        } while (0)
         cJSON *md_req = cJSON_CreateObject();
         cJSON_AddItemToObject(md_req, "markdown",
-                              string_param("Full-screen UTF-8 Markdown document (supports #/##/### headings, "
-                                           "**bold**, `code`, fenced code blocks, bullets, - [ ] checkboxes, "
-                                           "numbered steps, > quotes, | pipe | tables, and English/Chinese)."));
+                              string_param("UTF-8 Markdown (# headings, **bold**, `code`, - [ ] tasks, | tables |, EN/ZH)."));
         cJSON *md_opt = cJSON_CreateObject();
-        cJSON_AddItemToObject(md_opt, "title",
-                              string_param("Optional document H1 title if not already in `markdown`."));
-        cJSON *md_memo = cJSON_CreateObject();
-        cJSON_AddStringToObject(md_memo, "type", "boolean");
-        cJSON_AddStringToObject(md_memo, "description",
-                                "If true, also saves as the persistent Desk Sticky Memo.");
-        cJSON_AddItemToObject(md_opt, "save_memo", md_memo);
+        cJSON_AddItemToObject(md_opt, "title", string_param("Optional H1 title."));
+        NOTE4_ADD_BOOL_OPT(md_opt, "save_memo", "Also save to Desk Sticky Memo.");
         add_command(commands, "display.show_markdown",
-                    "Push a full-screen rich Markdown document onto the ZecTrix NOTE4 4.2-inch e-paper "
-                    "screen with crisp typographic headings, bold text, checkboxes, code blocks, tables, "
-                    "and UP/DOWN multi-page scrolling. Always prefer this over display.draw_file/draw_url "
-                    "for text, notes, lists, tables, plans, or study sheets.",
+                    "Render a full-screen rich Markdown document on the 4.2-inch e-paper screen with "
+                    "proportional Montserrat typography and UP/DOWN page scrolling. Prefer over images for text/tables.",
                     md_req, md_opt);
 
         cJSON *txt_req = cJSON_CreateObject();
-        cJSON_AddItemToObject(txt_req, "text",
-                              string_param("UTF-8 / Markdown text (English or Chinese) to render full-screen."));
+        cJSON_AddItemToObject(txt_req, "text", string_param("UTF-8 / Markdown text."));
         cJSON *txt_opt = cJSON_CreateObject();
-        cJSON_AddItemToObject(txt_opt, "title",
-                              string_param("Optional short heading."));
-        cJSON *memo_p = cJSON_CreateObject();
-        cJSON_AddStringToObject(memo_p, "type", "boolean");
-        cJSON_AddStringToObject(memo_p, "description",
-                                "If true, also saves as the persistent Desk Sticky Memo.");
-        cJSON_AddItemToObject(txt_opt, "save_memo", memo_p);
-        add_command(commands, "display.show_text",
-                    "Alias for display.show_markdown accepting `text`.",
-                    txt_req, txt_opt);
+        cJSON_AddItemToObject(txt_opt, "title", string_param("Optional heading."));
+        NOTE4_ADD_BOOL_OPT(txt_opt, "save_memo", "Also save to Desk Sticky Memo.");
+        add_command(commands, "display.show_text", "Alias for display.show_markdown.", txt_req, txt_opt);
 
         cJSON *mode_req = cJSON_CreateObject();
-        cJSON_AddItemToObject(mode_req, "mode",
-                              string_param("Target device mode: 'ebook' (open offline EPUB/book reader) "
-                                           "or 'muse' (return to Muse assistant view)."));
+        cJSON_AddItemToObject(mode_req, "mode", string_param("'ebook' or 'muse'."));
         add_command(commands, "device.set_mode",
-                    "Switch the ZecTrix NOTE4 between 'ebook' (offline book reader) and 'muse' mode "
-                    "when the user asks to switch to ebook mode, open their book, or return to Muse.",
+                    "Switch NOTE4 between 'ebook' reader mode and 'muse' companion mode.",
                     mode_req, nullptr);
+
+        add_command(commands, "ebook.get_current_page",
+                    "Read the currently open eBook title, chapter, page number, and visible page text on NOTE4.",
+                    nullptr, nullptr);
+
+        cJSON *sn_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(sn_req, "title", string_param("Book/note title."));
+        cJSON_AddItemToObject(sn_req, "markdown", string_param("UTF-8 Markdown content to save in /files/books/."));
+        cJSON *sn_opt = cJSON_CreateObject();
+        NOTE4_ADD_BOOL_OPT(sn_opt, "open_now", "Open immediately in eBook Reader.");
+        add_command(commands, "ebook.save_note",
+                    "Save a Markdown article, summary, or study guide permanently to NOTE4's offline eBook library.",
+                    sn_req, sn_opt);
+
+        add_command(commands, "memo.get",
+                    "Read the current Desk Sticky Memo & interactive - [ ] checklist from NOTE4.",
+                    nullptr, nullptr);
+
+        cJSON *mu_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(mu_req, "markdown", string_param("Sticky memo or - [ ] checklist Markdown."));
+        cJSON *mu_opt = cJSON_CreateObject();
+        NOTE4_ADD_BOOL_OPT(mu_opt, "append", "Append instead of replacing.");
+        NOTE4_ADD_BOOL_OPT(mu_opt, "show", "Open interactive Desk Memo view now.");
+        #undef NOTE4_ADD_BOOL_OPT
+        add_command(commands, "memo.update",
+                    "Update or append items to NOTE4's persistent Desk Sticky Memo & Standby Clock checklist.",
+                    mu_req, mu_opt);
     }
 #endif
 

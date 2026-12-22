@@ -116,6 +116,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include <stdbool.h>
 extern void note4_companion_sync_boot_rotation(void);
 extern void note4_companion_notify_muse_image(bool active, int duration_ms);
+extern void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h);
 extern bool note4_companion_should_show_user_transcript(void);
 extern bool note4_companion_should_show_agent_transcript(void);
 static lv_obj_t *s_note4_status_row = NULL;
@@ -2770,7 +2771,7 @@ static void build_screen(void)
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     s_note4_status_row = status;
     lv_obj_set_style_pad_column(status, 8, 0);
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 4);
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 10);
     s_mute_icon = muse_board->audio_init ? make_label(status, &lv_font_montserrat_20, 0xffffff) : NULL;
     s_wifi_icon = make_label(status, &lv_font_montserrat_20, 0xffffff);
     s_ble_icon  = make_label(status, &lv_font_montserrat_20, 0xffffff);
@@ -2783,11 +2784,11 @@ static void build_screen(void)
 
     s_state_lbl = make_label(face, &lv_font_montserrat_20, 0xffffff);
     lv_obj_set_style_text_letter_space(s_state_lbl, 0, 0);
-    lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 28);
+    lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 34);
     lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, false);
 
     s_name_lbl = make_label(face, &lv_font_montserrat_14, 0xffffff);
-    lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, 52);
+    lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, 58);
 #else
     lv_obj_set_style_pad_column(status, s_small ? 4 : 8, 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 40 : s_small ? 1 : 20 + s_dy);
@@ -2867,18 +2868,18 @@ static void build_screen(void)
         const int note4_lines = (s_h > s_w) ? 5 : 3;
         const int note4_lh = lv_font_get_line_height(&s_note4_cap_font);
         lv_obj_set_style_text_font(s_caption_lbl, &s_note4_cap_font, 0);
-        lv_obj_set_size(s_caption_lbl, s_w - 16, note4_lines * (note4_lh + 2) + 8);
-        lv_obj_set_style_pad_hor(s_caption_lbl, 6, 0);
-        lv_obj_set_style_pad_ver(s_caption_lbl, 4, 0);
+        lv_obj_set_size(s_caption_lbl, s_w - 24, note4_lines * (note4_lh + 2) + 10);
+        lv_obj_set_style_pad_hor(s_caption_lbl, 8, 0);
+        lv_obj_set_style_pad_ver(s_caption_lbl, 5, 0);
         lv_obj_set_style_text_line_space(s_caption_lbl, 2, 0);
         lv_obj_set_style_bg_color(s_caption_lbl, lv_color_white(), 0);
         lv_obj_set_style_bg_opa(s_caption_lbl, LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(s_caption_lbl, lv_color_black(), 0);
         lv_obj_set_style_border_width(s_caption_lbl, 1, 0);
-        lv_obj_set_style_radius(s_caption_lbl, 6, 0);
+        lv_obj_set_style_radius(s_caption_lbl, 7, 0);
         lv_obj_set_style_text_color(s_caption_lbl, lv_color_black(), 0);
         lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, -4);
+        lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, -10);
         lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
 #else
         /* Two lines over the bottom of the face, on a dark band so they stay
@@ -5682,34 +5683,6 @@ static void dither_gray4_565(uint16_t *px, int w, int h, int16_t *err)
     }
 }
 
-#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-/* True 1-bit Floyd-Steinberg error diffusion directly to black (0x0000) and
- * white (0xFFFF) so monochrome SSD2683 avoids double-dithering artifacts. */
-static void dither_mono1_565(uint16_t *px, int w, int h, int16_t *err)
-{
-    int16_t *cur = err, *next = err + w + 2;
-    memset(err, 0, 2 * (size_t)(w + 2) * sizeof(*err));
-    for (int y = 0; y < h; y++) {
-        memset(next, 0, (size_t)(w + 2) * sizeof(*next));
-        for (int x = 0; x < w; x++) {
-            uint16_t p = px[(size_t)y * w + x];
-            int r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
-            int v = ((77 * (r * 255 / 31) + 150 * (g * 255 / 63) + 29 * (b * 255 / 31)) >> 8) + cur[x + 1];
-            int out_v = v >= 128 ? 255 : 0;
-            int e = v - out_v;
-            cur[x + 2]  += (int16_t)(e * 7 / 16);
-            next[x]     += (int16_t)(e * 3 / 16);
-            next[x + 1] += (int16_t)(e * 5 / 16);
-            next[x + 2] += (int16_t)(e / 16);
-            px[(size_t)y * w + x] = out_v ? 0xFFFF : 0x0000;
-        }
-        int16_t *t = cur;
-        cur = next;
-        next = t;
-    }
-}
-#endif
-
 void muse_ui_image_done(void)
 {
     if (!s_ready) {
@@ -5725,10 +5698,9 @@ void muse_ui_image_done(void)
     }
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
     if (s_image_buf) {
-#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        dither_mono1_565(s_image_buf, s_w, s_h, err);
-#else
         dither_gray4_565(s_image_buf, s_w, s_h, err);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        note4_board_submit_gray4_rgb565(s_image_buf, s_w, s_h);
 #endif
         s_image_area = (lv_area_t){ 0, 0, s_w - 1, s_h - 1 };
         s_image_dirty = true;
@@ -5935,21 +5907,21 @@ void muse_ui_note4_on_resize(int new_w, int new_h)
     if (s_canvas) lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_big_y);
     if (s_mic_icon) lv_obj_align(s_mic_icon, muse_board->talk_hint.align, muse_board->talk_hint.x, muse_board->talk_hint.y);
     if (s_aux_icon) lv_obj_align(s_aux_icon, muse_board->aux_hint.align, muse_board->aux_hint.x, muse_board->aux_hint.y);
-    if (s_note4_status_row) lv_obj_align(s_note4_status_row, LV_ALIGN_TOP_MID, 0, 4);
-    if (s_state_lbl) lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 28);
-    if (s_name_lbl) lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, 52);
+    if (s_note4_status_row) lv_obj_align(s_note4_status_row, LV_ALIGN_TOP_MID, 0, 10);
+    if (s_state_lbl) lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 34);
+    if (s_name_lbl) lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, 58);
 
     if (s_caption_lbl && s_note4_cap_font.get_glyph_dsc) {
         const int note4_lines = (s_h > s_w) ? 5 : 3;
         const int note4_lh = lv_font_get_line_height(&s_note4_cap_font);
-        lv_obj_set_size(s_caption_lbl, s_w - 16, note4_lines * (note4_lh + 2) + 8);
-        lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, -4);
+        lv_obj_set_size(s_caption_lbl, s_w - 24, note4_lines * (note4_lh + 2) + 10);
+        lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, -10);
     }
     if (s_bar) {
         lv_obj_align(s_bar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     }
     if (s_volume_hint) {
-        lv_obj_align(s_volume_hint, LV_ALIGN_RIGHT_MID, -8, 0);
+        lv_obj_align(s_volume_hint, LV_ALIGN_RIGHT_MID, -12, 0);
     }
     if (s_pair) {
         lv_obj_set_width(s_pair, s_w - 8);

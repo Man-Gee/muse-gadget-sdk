@@ -1,5 +1,5 @@
 /*
- * NT3H2111 / NT3H2211 NFC Tag NDEF URL Writer (I2C 0x55)
+ * NT3H2111 / NT3H2211 Two-Way NFC Tag Driver (I2C 0x55 + GPIO7 Field Detect)
  */
 #include "note4_nfc_nt3h.h"
 
@@ -9,6 +9,7 @@
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/task.h"
 #include "note4_pins.h"
 
@@ -17,7 +18,22 @@ static const char *TAG = "note4_nfc";
 static i2c_master_dev_handle_t s_nfc_dev = NULL;
 static SemaphoreHandle_t s_bus_lock = NULL;
 static bool s_nfc_ready = false;
+static bool s_nfc_powered = false;
 static char s_last_url[64] = {0};
+static char s_last_beamed[192] = {0};
+static bool s_field_was_present = false;
+static int64_t s_field_released_ms = 0;
+
+static const char *uri_prefix_for_code(uint8_t code)
+{
+    switch (code) {
+        case 0x01: return "http://www.";
+        case 0x02: return "https://www.";
+        case 0x03: return "http://";
+        case 0x04: return "https://";
+        default:   return "";
+    }
+}
 
 esp_err_t note4_nfc_init(i2c_master_bus_handle_t bus, SemaphoreHandle_t bus_lock)
 {
@@ -27,9 +43,23 @@ esp_err_t note4_nfc_init(i2c_master_bus_handle_t bus, SemaphoreHandle_t bus_lock
     const gpio_config_t pwr_cfg = {
         .pin_bit_mask = (1ULL << NOTE4_PIN_NFC_POWER),
         .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&pwr_cfg), TAG, "nfc pwr gpio");
+
+    const gpio_config_t fd_cfg = {
+        .pin_bit_mask = (1ULL << NOTE4_PIN_NFC_FD),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&fd_cfg), TAG, "nfc fd gpio");
+
     gpio_set_level(NOTE4_PIN_NFC_POWER, 1);
+    s_nfc_powered = true;
     vTaskDelay(pdMS_TO_TICKS(10));
 
     const i2c_device_config_t dev_cfg = {
@@ -50,13 +80,26 @@ esp_err_t note4_nfc_init(i2c_master_bus_handle_t bus, SemaphoreHandle_t bus_lock
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "NT3H NFC tag not detected (%s)", esp_err_to_name(err));
         gpio_set_level(NOTE4_PIN_NFC_POWER, 0);
+        s_nfc_powered = false;
         s_nfc_ready = false;
         return err;
     }
 
     s_nfc_ready = true;
-    ESP_LOGI(TAG, "NT3H NFC tag initialized at 0x%02X", NOTE4_NFC_NT3H_ADDR);
+    ESP_LOGI(TAG, "NT3H2111 two-way NFC ready at 0x%02X (FD=GPIO%d)",
+             NOTE4_NFC_NT3H_ADDR, (int)NOTE4_PIN_NFC_FD);
     return ESP_OK;
+}
+
+void note4_nfc_set_power(bool on)
+{
+    if (!s_nfc_ready) return;
+    if (s_nfc_powered == on) return;
+    gpio_set_level(NOTE4_PIN_NFC_POWER, on ? 1 : 0);
+    s_nfc_powered = on;
+    if (on) {
+        vTaskDelay(pdMS_TO_TICKS(8));
+    }
 }
 
 esp_err_t note4_nfc_write_http_url(const char *http_url)
@@ -64,18 +107,20 @@ esp_err_t note4_nfc_write_http_url(const char *http_url)
     if (!s_nfc_ready || !s_nfc_dev || !http_url || http_url[0] == '\0') {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!s_nfc_powered) {
+        note4_nfc_set_power(true);
+    }
     if (strncmp(s_last_url, http_url, sizeof(s_last_url) - 1) == 0) {
         return ESP_OK;
     }
 
-    /* Strip leading http:// or https:// and select NFC Forum URI prefix code. */
     uint8_t uri_code = 0x00;
     const char *body = http_url;
     if (strncmp(http_url, "http://", 7) == 0) {
-        uri_code = 0x03; /* "http://" */
+        uri_code = 0x03;
         body = http_url + 7;
     } else if (strncmp(http_url, "https://", 8) == 0) {
-        uri_code = 0x04; /* "https://" */
+        uri_code = 0x04;
         body = http_url + 8;
     }
 
@@ -84,17 +129,6 @@ esp_err_t note4_nfc_write_http_url(const char *http_url)
         return ESP_ERR_INVALID_SIZE;
     }
 
-    /*
-     * Build Type 2 Tag TLV in User Memory (blocks 1..3 = 48 bytes):
-     *   0x03 <ndef_len>
-     *     0xD1 (MB=1, ME=1, SR=1, TNF=0x01 Well-Known)
-     *     0x01 (Type Length = 1)
-     *     <payload_len = 1 + body_len>
-     *     'U'  (URI Record)
-     *     <uri_code>
-     *     <body bytes...>
-     *   0xFE (Terminator TLV)
-     */
     uint8_t mem[48];
     memset(mem, 0, sizeof(mem));
     const uint8_t payload_len = (uint8_t)(1U + body_len);
@@ -116,17 +150,167 @@ esp_err_t note4_nfc_write_http_url(const char *http_url)
     esp_err_t err = ESP_OK;
     for (uint8_t blk = 0; blk < 3 && err == ESP_OK; ++blk) {
         uint8_t frame[17];
-        frame[0] = (uint8_t)(1U + blk); /* User blocks start at block 1 */
+        frame[0] = (uint8_t)(1U + blk);
         memcpy(frame + 1, mem + blk * 16, 16);
         err = i2c_master_transmit(s_nfc_dev, frame, sizeof(frame), 50);
-        /* NT3H EEPROM block write takes ~4.5 ms internally. */
         vTaskDelay(pdMS_TO_TICKS(8));
     }
     if (s_bus_lock) xSemaphoreGiveRecursive(s_bus_lock);
 
     if (err == ESP_OK) {
         snprintf(s_last_url, sizeof(s_last_url), "%s", http_url);
+        s_last_beamed[0] = '\0';
         ESP_LOGI(TAG, "Programmed NFC tag with portal URL: %s", http_url);
     }
     return err;
+}
+
+static bool decode_ndef_from_user_mem(const uint8_t *mem, size_t mem_len,
+                                      char *out_text, size_t max_len)
+{
+    if (!mem || !out_text || max_len < 4) return false;
+    out_text[0] = '\0';
+
+    size_t i = 0;
+    while (i < mem_len) {
+        const uint8_t tag = mem[i++];
+        if (tag == 0x00) continue; /* NULL TLV */
+        if (tag == 0xFE) break;    /* Terminator TLV */
+        if (i >= mem_len) break;
+
+        size_t tlv_len = mem[i++];
+        if (tlv_len == 0xFF) {
+            if (i + 2 > mem_len) break;
+            tlv_len = ((size_t)mem[i] << 8) | (size_t)mem[i + 1];
+            i += 2;
+        }
+        if (i + tlv_len > mem_len) {
+            tlv_len = mem_len - i;
+        }
+        if (tag != 0x03) { /* Skip non-NDEF TLV */
+            i += tlv_len;
+            continue;
+        }
+
+        /* Parse first NDEF record inside TLV */
+        if (tlv_len < 4) return false;
+        const uint8_t hdr = mem[i];
+        const bool sr = (hdr & 0x10U) != 0;
+        const bool il = (hdr & 0x08U) != 0;
+        const uint8_t tnf = hdr & 0x07U;
+        size_t p = i + 1;
+        if (p >= i + tlv_len) return false;
+        const uint8_t type_len = mem[p++];
+
+        uint32_t payload_len = 0;
+        if (sr) {
+            if (p >= i + tlv_len) return false;
+            payload_len = mem[p++];
+        } else {
+            if (p + 4 > i + tlv_len) return false;
+            payload_len = ((uint32_t)mem[p] << 24) | ((uint32_t)mem[p + 1] << 16) |
+                          ((uint32_t)mem[p + 2] << 8) | (uint32_t)mem[p + 3];
+            p += 4;
+        }
+        uint8_t id_len = 0;
+        if (il) {
+            if (p >= i + tlv_len) return false;
+            id_len = mem[p++];
+        }
+        if (p + type_len + id_len + payload_len > i + tlv_len) {
+            return false;
+        }
+        const uint8_t *rec_type = mem + p;
+        const uint8_t *payload = mem + p + type_len + id_len;
+
+        if (tnf == 0x01 && type_len == 1 && rec_type[0] == 'T' && payload_len >= 1) {
+            /* NFC Forum Well-Known Text Record: [status][lang...][UTF-8/16 text] */
+            const uint8_t lang_len = payload[0] & 0x3FU;
+            if ((size_t)(1U + lang_len) <= payload_len) {
+                const size_t txt_len = payload_len - 1U - lang_len;
+                const size_t copy_n = txt_len < (max_len - 1) ? txt_len : (max_len - 1);
+                memcpy(out_text, payload + 1U + lang_len, copy_n);
+                out_text[copy_n] = '\0';
+                return copy_n > 0;
+            }
+        } else if (tnf == 0x01 && type_len == 1 && rec_type[0] == 'U' && payload_len >= 1) {
+            /* NFC Forum Well-Known URI Record: [prefix_code][uri_body] */
+            const char *pfx = uri_prefix_for_code(payload[0]);
+            const size_t pfx_len = strlen(pfx);
+            const size_t body_len = payload_len - 1U;
+            int n = snprintf(out_text, max_len, "%s", pfx);
+            if (n < 0) n = 0;
+            const size_t avail = (size_t)n < (max_len - 1) ? (max_len - 1 - (size_t)n) : 0;
+            const size_t copy_n = body_len < avail ? body_len : avail;
+            memcpy(out_text + n, payload + 1U, copy_n);
+            out_text[(size_t)n + copy_n] = '\0';
+            return ((size_t)n + copy_n) > pfx_len;
+        } else if (tnf == 0x02 && payload_len > 0) {
+            /* MIME text/plain or text/markdown record */
+            const size_t copy_n = payload_len < (max_len - 1) ? payload_len : (max_len - 1);
+            memcpy(out_text, payload, copy_n);
+            out_text[copy_n] = '\0';
+            return copy_n > 0;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool note4_nfc_poll_incoming_ndef(char *out_text, size_t max_len)
+{
+    if (!s_nfc_ready || !s_nfc_powered || !s_nfc_dev || !out_text || max_len < 8) {
+        return false;
+    }
+
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    /* GPIO7 FD is active LOW while an RF reader/phone field is coupled to the antenna */
+    const bool field_now = (gpio_get_level(NOTE4_PIN_NFC_FD) == 0);
+    if (field_now) {
+        s_field_was_present = true;
+        s_field_released_ms = 0;
+        return false; /* Wait until phone finishes writing & leaves RF field */
+    }
+    if (!s_field_was_present) {
+        return false;
+    }
+    if (s_field_released_ms == 0) {
+        s_field_released_ms = now_ms;
+        return false;
+    }
+    if ((now_ms - s_field_released_ms) < 220) {
+        return false;
+    }
+    s_field_was_present = false;
+    s_field_released_ms = 0;
+
+    /* Read NT3H user memory blocks 1..12 (192 bytes) over I2C */
+    uint8_t user_mem[192];
+    memset(user_mem, 0, sizeof(user_mem));
+    esp_err_t err = ESP_OK;
+
+    if (s_bus_lock) xSemaphoreTakeRecursive(s_bus_lock, portMAX_DELAY);
+    for (uint8_t blk = 0; blk < 12 && err == ESP_OK; ++blk) {
+        const uint8_t reg = (uint8_t)(1U + blk);
+        err = i2c_master_transmit_receive(s_nfc_dev, &reg, 1, user_mem + blk * 16, 16, 40);
+    }
+    if (s_bus_lock) xSemaphoreGiveRecursive(s_bus_lock);
+
+    if (err != ESP_OK) {
+        return false;
+    }
+
+    if (!decode_ndef_from_user_mem(user_mem, sizeof(user_mem), out_text, max_len)) {
+        return false;
+    }
+
+    /* Ignore our own portal URL or an unchanged payload already beamed */
+    if ((s_last_url[0] != '\0' && strcmp(out_text, s_last_url) == 0) ||
+        (s_last_beamed[0] != '\0' && strcmp(out_text, s_last_beamed) == 0)) {
+        return false;
+    }
+
+    snprintf(s_last_beamed, sizeof(s_last_beamed), "%s", out_text);
+    ESP_LOGI(TAG, "Received NFC NDEF beam (%u bytes)", (unsigned)strlen(out_text));
+    return true;
 }

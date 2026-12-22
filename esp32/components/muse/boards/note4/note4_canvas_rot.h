@@ -1,6 +1,6 @@
 /*
- * Logical-Coordinate 1bpp Canvas with 0/90/180/270 deg Rotation Transform
- * & UTF-8 + Chinese (CJK 16x16 LVGL Unifont) Glyph Renderer
+ * Logical-Coordinate 1bpp & 2bpp (4-Gray) Canvas with 0/90/180/270 deg Rotation,
+ * Proportional LVGL Montserrat Typography + CJK Fallback, and Vector UI Primitives
  */
 #ifndef NOTE4_CANVAS_ROT_H_
 #define NOTE4_CANVAS_ROT_H_
@@ -13,10 +13,17 @@
 extern "C" {
 #endif
 
-#define NOTE4_PHYS_W        400
-#define NOTE4_PHYS_H        300
-#define NOTE4_PHYS_STRIDE   (NOTE4_PHYS_W / 8)
-#define NOTE4_PHYS_BYTES    (NOTE4_PHYS_STRIDE * NOTE4_PHYS_H)
+#define NOTE4_PHYS_W            400
+#define NOTE4_PHYS_H            300
+#define NOTE4_PHYS_STRIDE       (NOTE4_PHYS_W / 8)
+#define NOTE4_PHYS_BYTES        (NOTE4_PHYS_STRIDE * NOTE4_PHYS_H)
+
+#define NOTE4_PHYS_2BPP_STRIDE  (NOTE4_PHYS_W / 4)
+#define NOTE4_PHYS_2BPP_BYTES   (NOTE4_PHYS_2BPP_STRIDE * NOTE4_PHYS_H)
+
+/* Bezel-safe inset padding so UI elements never collide with recessed bezel shadows */
+#define NOTE4_SAFE_PAD_X        12
+#define NOTE4_SAFE_PAD_Y        8
 
 typedef enum {
     NOTE4_ROT_0   = 0, /* 400x300 Landscape (side buttons on right) */
@@ -25,10 +32,24 @@ typedef enum {
     NOTE4_ROT_270 = 3, /* 300x400 Portrait  (side buttons on bottom: L=GPIO18, R=GPIO39) */
 } note4_rotation_t;
 
+typedef enum {
+    NOTE4_FONT_UI_SMALL = 0, /* Montserrat 14 (captions, footer hints, pill badges) */
+    NOTE4_FONT_UI_BODY  = 1, /* Montserrat 16 (menus, chat, reader 1x, body prose) */
+    NOTE4_FONT_UI_TITLE = 2, /* Montserrat 20 (H1 headings, section & modal titles) */
+    NOTE4_FONT_UI_HERO  = 3, /* Montserrat 28 (reader 2x, big clock/volume/timer numerals) */
+    NOTE4_FONT_UI_MONO  = 4, /* 8x16 monospace bitmap (inline `code` pills & fenced blocks) */
+} note4_font_role_t;
+
 typedef struct {
     note4_rotation_t rotation;
-    uint8_t phys[NOTE4_PHYS_BYTES]; /* 1 = white, 0 = black (SSD2683 native) */
+    uint8_t phys[NOTE4_PHYS_BYTES]; /* 1 = white, 0 = black (SSD2683 1bpp native) */
 } note4_canvas_t;
+
+typedef struct {
+    note4_rotation_t rotation;
+    /* 4 pixels/byte MSB-first: 00 = black, 01 = dark gray, 10 = light gray, 11 = white */
+    uint8_t phys_2bpp[NOTE4_PHYS_2BPP_BYTES];
+} note4_gray4_canvas_t;
 
 void note4_canvas_init(note4_canvas_t *c, note4_rotation_t rot);
 void note4_canvas_set_rotation(note4_canvas_t *c, note4_rotation_t rot);
@@ -43,15 +64,65 @@ void note4_canvas_set_pixel(note4_canvas_t *c, int lx, int ly, bool black);
 bool note4_canvas_get_pixel(const note4_canvas_t *c, int lx, int ly);
 void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565);
 
+/* 4-grayscale (2bpp) canvas helpers */
+void note4_gray4_init(note4_gray4_canvas_t *g, note4_rotation_t rot);
+void note4_gray4_clear(note4_gray4_canvas_t *g, uint8_t level_0_to_3);
+void note4_gray4_set_pixel(note4_gray4_canvas_t *g, int lx, int ly, uint8_t level_0_to_3);
+uint8_t note4_gray4_get_pixel(const note4_gray4_canvas_t *g, int lx, int ly);
+void note4_gray4_from_rgb565_buffer(note4_gray4_canvas_t *g,
+                                    note4_rotation_t rot,
+                                    const uint16_t *rgb565,
+                                    int logical_w,
+                                    int logical_h);
+
+/* Geometric & Vector UI Primitives */
 void note4_canvas_fill_rect(note4_canvas_t *c, int x, int y, int w, int h, bool black);
 void note4_canvas_hline(note4_canvas_t *c, int x, int y, int w, bool black);
+void note4_canvas_dotted_hline(note4_canvas_t *c, int x, int y, int w, int step);
 void note4_canvas_vline(note4_canvas_t *c, int x, int y, int h, bool black);
 void note4_canvas_rect(note4_canvas_t *c, int x, int y, int w, int h, bool black);
+void note4_canvas_round_rect(note4_canvas_t *c, int x, int y, int w, int h, int r, bool black);
+void note4_canvas_fill_round_rect(note4_canvas_t *c, int x, int y, int w, int h, int r, bool black);
 void note4_canvas_line(note4_canvas_t *c, int x0, int y0, int x1, int y1, bool black);
 void note4_canvas_progress_bar(note4_canvas_t *c, int x, int y, int w, int h, int permille);
+void note4_canvas_round_progress_bar(note4_canvas_t *c, int x, int y, int w, int h, int permille);
+void note4_canvas_draw_scrollbar(note4_canvas_t *c, int x, int y, int h,
+                                 size_t first_idx, size_t visible_count, size_t total_count);
 
-/* UTF-8 decoding & glyph width / drawing (ASCII + CJK via muse_font_cjk_16) */
+/* Vector Hardware Status Icons & Tactile Pill Badges */
+int note4_canvas_draw_battery_icon(note4_canvas_t *c, int x, int y,
+                                   int pct, bool charging, bool inverted);
+int note4_canvas_draw_speaker_icon(note4_canvas_t *c, int x, int y,
+                                   bool muted, int vol_pct, bool inverted);
+int note4_canvas_draw_wifi_icon(note4_canvas_t *c, int x, int y,
+                                bool connected, bool inverted);
+int note4_canvas_draw_pill_badge(note4_canvas_t *c, int right_x, int y,
+                                 const char *text, bool filled_active, bool row_selected);
+
+/* Role-based Proportional Typography (Montserrat 14/16/20/28 + CJK 16 + Mono 8x16) */
 uint32_t note4_utf8_next(const char *s, size_t rem, size_t *out_consumed);
+int note4_font_role_line_height(note4_font_role_t role);
+int note4_font_role_codepoint_width(note4_font_role_t role, uint32_t cp, bool bold);
+int note4_font_role_text_n_width(note4_font_role_t role, const char *text, size_t len, bool bold);
+int note4_font_role_text_width(note4_font_role_t role, const char *text, bool bold);
+int note4_font_role_text_width_scaled(note4_font_role_t role, int mult, const char *text, bool bold);
+
+int note4_canvas_draw_role_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                     note4_font_role_t role, int mult, bool bold, bool inverted);
+int note4_canvas_draw_role_text_n(note4_canvas_t *c, int x, int y,
+                                  const char *text, size_t len,
+                                  note4_font_role_t role, bool bold, bool inverted);
+int note4_canvas_draw_role_text(note4_canvas_t *c, int x, int y, const char *text,
+                                note4_font_role_t role, bool bold, bool inverted);
+int note4_canvas_draw_role_text_scaled(note4_canvas_t *c, int x, int y, const char *text,
+                                       note4_font_role_t role, int mult, bool bold, bool inverted);
+void note4_canvas_draw_role_text_clipped(note4_canvas_t *c, int x, int y,
+                                         const char *text, int max_px,
+                                         note4_font_role_t role, bool bold, bool inverted);
+void note4_canvas_draw_role_text_centered(note4_canvas_t *c, int y, const char *text,
+                                          note4_font_role_t role, bool bold, bool inverted);
+
+/* Scale-based wrappers (scale 1 = NOTE4_FONT_UI_BODY Montserrat 16, scale 2 = NOTE4_FONT_UI_HERO Montserrat 28) */
 int note4_font_codepoint_width(uint32_t cp, int scale);
 int note4_font_codepoint_styled_width(uint32_t cp, int scale, bool bold);
 int note4_font_char_width(char ch, int scale);

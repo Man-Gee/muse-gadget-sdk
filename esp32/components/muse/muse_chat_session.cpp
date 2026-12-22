@@ -87,6 +87,7 @@ void note4_companion_on_agent_transcript(const char *utf8_text);
 void note4_companion_on_agent_message(const char *msg_id, const char *utf8_text, bool is_final);
 bool note4_companion_should_show_user_transcript(void);
 bool note4_companion_should_show_agent_transcript(void);
+size_t note4_companion_build_ebook_context(char *out_utf8, size_t cap);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 bool muse_subs_band_shown(void);
 #endif
@@ -1808,6 +1809,42 @@ static bool send_note_part(bool last)
  */
 static bool open_note(void)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    static char s_ebook_ctx[960];
+    const size_t ctx_len = note4_companion_build_ebook_context(s_ebook_ctx, sizeof(s_ebook_ctx));
+    if (ctx_len > 0) {
+        cJSON *hdr_obj = cJSON_CreateObject();
+        const char *node = muse_chat_node_id();
+        if (hdr_obj && node && node[0]) {
+            cJSON_AddStringToObject(hdr_obj, "node_id", node);
+            cJSON_AddStringToObject(hdr_obj, "message", s_ebook_ctx);
+            cJSON_AddStringToObject(hdr_obj, "output_modality", "text");
+            char *prefix = cJSON_PrintUnformatted(hdr_obj);
+            cJSON_Delete(hdr_obj);
+            if (prefix) {
+                const size_t plen = strlen(prefix);
+                if (plen > 2 && prefix[plen - 1] == '}') {
+                    static const char kItemsOpen[] =
+                        ",\"items\":[{\"type\":\"file\",\"mime_type\":\"audio/wav\","
+                        "\"filename\":\"voice_note.wav\",\"data_base64\":\"";
+                    s_turn.chat_id = open_stream(K_CHAT, "POST", "/chat/stream", "application/json", nullptr, nullptr, false);
+                    bool sent_ok = s_turn.chat_id != 0 &&
+                        send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(prefix), plen - 1, false) &&
+                        send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(kItemsOpen), sizeof(kItemsOpen) - 1, false);
+                    s_turn.body_sent = (plen - 1) + (sizeof(kItemsOpen) - 1);
+                    cJSON_free(prefix);
+                    if (!sent_ok) return false;
+                    muse_chat_wav_header(s_turn.note, MIC_RATE);
+                    s_turn.note_len = MUSE_CHAT_WAV_HEADER;
+                    return true;
+                }
+                cJSON_free(prefix);
+            }
+        } else {
+            cJSON_Delete(hdr_obj);
+        }
+    }
+#endif
     char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
     size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
     if (!head_len) {
@@ -1984,7 +2021,18 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
         return;
     }
     if (!provided) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        static char s_chat_ebook_ctx[1920];
+        const size_t ecx = note4_companion_build_ebook_context(s_chat_ebook_ctx, 960);
+        if (ecx > 0 && ecx + strlen(text) + 2 < sizeof(s_chat_ebook_ctx)) {
+            strlcpy(s_chat_ebook_ctx + ecx, text, sizeof(s_chat_ebook_ctx) - ecx);
+            cJSON_AddStringToObject(body, "message", s_chat_ebook_ctx);
+        } else {
+            cJSON_AddStringToObject(body, "message", text);
+        }
+#else
         cJSON_AddStringToObject(body, "message", text);
+#endif
         cJSON_AddStringToObject(body, "output_modality", modality);
     }
 #if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4

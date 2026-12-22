@@ -1,6 +1,6 @@
 /*
- * UTF-8 + CJK Preserving Normalizer, Structured Markdown Formatter &
- * Character-Offset Reflow Word-Wrap Engine
+ * UTF-8 + CJK Preserving Normalizer, Rich Proportional Markdown Layout Engine,
+ * Interactive Checklist Helpers & Character-Offset Reflow Word-Wrap Engine
  */
 #ifndef NOTE4_TEXT_LAYOUT_H_
 #define NOTE4_TEXT_LAYOUT_H_
@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "note4_canvas_rot.h" 
+#include "note4_canvas_rot.h"
 
 namespace note4 {
 
@@ -22,31 +22,41 @@ struct TextLineSpan {
 struct PageMetrics {
     int max_width_px;
     int max_lines;
-    int font_scale; /* 1 or 2 */
+    int font_scale; /* 1 (Montserrat 16) or 2 (Montserrat 28) */
 };
 
-/**
- * Normalize UTF-8 text into clean displayable UTF-8 + CJK text:
- * - Normalizes `\r\n` and `\r` to `\n`, collapses 3+ blank lines to `\n\n`.
- * - Preserves CJK characters and centered bullet/middle-dot codepoints (`U+2022`, `U+00B7`).
- * - If `transliterate` is true, maps smart quotes/dashes/ellipses and Latin-1
- *   accents/umlauts to readable ASCII equivalents.
- */
 std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
                                         size_t len,
                                         bool transliterate);
 
 /**
- * Cleanly format structured multi-line LLM / Markdown responses for 1-bit e-paper:
- * - Strips internal `[[hatch_widget:...]]` markers.
- * - Formats `# / ## / ### Heading` lines as `[Heading]`.
- * - Formats `- ` / `* ` / `+ ` list items as crisp `• ` bullet items (preserving indent).
- * - Unwraps paired `**bold**`, `__bold__`, and inline `` `code` `` markers cleanly
- *   while preserving numbered lists, paragraph breaks, and CJK text.
+ * Strip `[[hatch_widget:...]]` markers and normalize UTF-8/CJK while PRESERVING
+ * raw Markdown syntax (`#`, `**bold**`, `` `code` ``, `- [ ]`, `| table |`) so
+ * `LayoutRichMarkdown` and interactive checklist toggling work natively on stored
+ * chat turns and memos.
+ */
+std::string NormalizeMarkdownPreservingSyntax(const char *utf8,
+                                              size_t len,
+                                              bool transliterate);
+
+/**
+ * Plain-text structured Markdown formatter (used for single-line caption snippets).
  */
 std::string FormatStructuredMarkdown(const char *utf8,
                                      size_t len,
                                      bool transliterate);
+
+/**
+ * Count `- [ ] ` / `- [x] ` (or `* [ ]`, `+ [ ]`) task lines outside fenced code
+ * blocks inside `markdown_utf8`.
+ */
+size_t CountMarkdownCheckboxes(const std::string &markdown_utf8);
+
+/**
+ * Toggle the `target_idx`-th (`0`-based) task checkbox (`[ ]` <-> `[x]`) in-place
+ * inside `markdown_utf8`. Returns true when toggled.
+ */
+bool ToggleMarkdownCheckboxAtIndex(std::string *markdown_utf8, size_t target_idx);
 
 enum class MdLineKind : uint8_t {
     kSpacer = 0,
@@ -77,16 +87,18 @@ struct MdTableCellLine {
 
 struct MdVisualLine {
     MdLineKind kind = MdLineKind::kParagraph;
-    int height_px = 18;
+    note4_font_role_t font_role = NOTE4_FONT_UI_BODY;
+    int height_px = 20;
     int indent_px = 0;
     uint8_t nest_level = 0;
+    int checkbox_index = -1;
     bool first_of_item = true;
     bool last_of_block = true;
     bool checked = false;
     bool table_header = false;
     bool table_top_border = false;
     bool table_bottom_border = false;
-    std::string marker; /* e.g. "1." for numbered items */
+    std::string marker;
     std::vector<MdInlineRun> runs;
     std::vector<MdTableCellLine> cells;
 };
@@ -104,8 +116,9 @@ struct MdDocumentLayout {
 };
 
 /**
- * Parse and lay out rich Markdown (headings, **bold**, `code`, fenced code blocks,
- * nested bullets, task checkboxes, numbered steps, blockquotes, dividers, pipe tables,
+ * Parse and lay out rich Markdown (Montserrat 20 `# H1`, bold Montserrat 16 `## H2`/`### H3`,
+ * `**bold**`, monospace `` `code` `` pills, fenced code cards, nested bullets, rounded
+ * `- [ ]`/`- [x]` checkboxes, numbered steps, blockquotes, dividers, pipe tables,
  * and English/Chinese UTF-8) into pixel-exact e-paper pages.
  */
 void LayoutRichMarkdown(const char *utf8,
@@ -115,37 +128,26 @@ void LayoutRichMarkdown(const char *utf8,
                         MdDocumentLayout *out);
 
 /**
- * Draw one page (`page_idx`) of a laid-out `MdDocumentLayout` onto `note4_canvas_t`.
+ * Draw one page (`page_idx`) of `MdDocumentLayout`. If `focused_checkbox_idx >= 0`,
+ * highlights that interactive checklist row with a rounded selection frame.
  */
 void RenderRichMarkdownPage(note4_canvas_t *c,
                             const MdDocumentLayout &doc,
                             size_t page_idx,
                             int x0,
                             int y0,
-                            int max_width_px);
+                            int max_width_px,
+                            int focused_checkbox_idx = -1);
 
-/**
- * Compute one page of word-wrapped lines starting at `start_offset` inside
- * `text`. Returns the character offset immediately following the last rendered
- * character on this page (`next_page_offset`).
- */
 size_t WrapSinglePage(const std::string &text,
                       size_t start_offset,
                       const PageMetrics &metrics,
                       std::vector<TextLineSpan> *out_lines);
 
-/**
- * Build the start-offset table for every page in `text` under `metrics`.
- * Always contains at least one entry (`0`).
- */
 void PaginateChapter(const std::string &text,
                      const PageMetrics &metrics,
                      std::vector<size_t> *out_page_offsets);
 
-/**
- * Find the 0-based page index whose span covers `anchor_char_offset`.
- * Enables seamless reflow when rotating the screen or toggling 1x/2x font scale.
- */
 size_t FindPageForOffset(const std::vector<size_t> &page_offsets,
                          size_t anchor_char_offset);
 

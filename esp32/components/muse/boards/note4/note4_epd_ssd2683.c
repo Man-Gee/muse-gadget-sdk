@@ -1,11 +1,13 @@
 /*
  * SSD2683 4.2" 400x300 Monochrome E-Paper Driver for ZecTrix NOTE4 (PCB 1.0)
  *
- * Command sequences, OTP temperature compensation, 2bpp expansion, and partial
- * transition framing derived from Zectrix Lab's MIT-licensed reference driver
+ * Command sequences, OTP temperature compensation, calibrated vendor 4-gray
+ * external LUT loading, 2bpp expansion, and partial transition framing derived
+ * from Zectrix Lab's MIT-licensed reference driver
  * (https://github.com/itopinion/zectrix-note4-epd-demo).
  */
 #include "note4_epd_ssd2683.h"
+#include "note4_waveform_c.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,8 +25,12 @@
 static const char *TAG = "note4_epd";
 
 #define EPD_MAX_XFER_BYTES      1024
-#define EPD_BUSY_TIMEOUT_MS     3500
+#define EPD_BUSY_TIMEOUT_MS     4500
 #define EPD_LINE_2BPP_BYTES     (NOTE4_EPD_WIDTH / 4) /* 100 bytes per 400px row */
+#define EPD_LUT_TABLE_COUNT     6
+#define EPD_LUT_TABLE_BYTES     88
+#define EPD_ANALOG_CFG_BYTES    7
+#define EPD_WAVEFORM_TOTAL      (EPD_ANALOG_CFG_BYTES + EPD_LUT_TABLE_COUNT * EPD_LUT_TABLE_BYTES)
 
 struct note4_epd_s {
     spi_device_handle_t spi;
@@ -34,6 +40,7 @@ struct note4_epd_s {
     bool powered;
     bool internal_power_on;
     bool has_base_frame;
+    bool pending_clean;
     int partial_since_full;
     volatile uint32_t refresh_count;
 };
@@ -132,7 +139,7 @@ static esp_err_t select_otp(note4_epd_handle_t h)
 
 static esp_err_t prepare_otp_refresh(note4_epd_handle_t h)
 {
-    /* SSD2683 requires a fresh hardware reset + OTP selection after 0x02 power-off. */
+    /* SSD2683 requires a fresh hardware reset + PSR setup after 0x02 power-off. */
     ESP_RETURN_ON_ERROR(hardware_reset(), TAG, "hw reset");
     return select_otp(h);
 }
@@ -160,7 +167,7 @@ static esp_err_t set_temperature_for_otp(note4_epd_handle_t h)
     return ESP_OK;
 }
 
-static esp_err_t trigger_otp_refresh(note4_epd_handle_t h)
+static esp_err_t trigger_panel_refresh(note4_epd_handle_t h)
 {
     ESP_RETURN_ON_ERROR(send_cmd(h, 0x04), TAG, "PON 0x04");
     ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "PON busy");
@@ -212,6 +219,27 @@ static esp_err_t power_off_locked(note4_epd_handle_t h)
     return ESP_OK;
 }
 
+static esp_err_t refresh_full_white_otp_locked(note4_epd_handle_t h)
+{
+    ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "power on white");
+    ESP_RETURN_ON_ERROR(prepare_otp_refresh(h), TAG, "prepare otp white");
+    ESP_RETURN_ON_ERROR(set_temperature_for_otp(h), TAG, "set temp white");
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0x10), TAG, "DTM 0x10 white");
+
+    uint8_t white_row[EPD_LINE_2BPP_BYTES];
+    memset(white_row, 0x55, sizeof(white_row)); /* 1bpp bit=1 -> 2bpp code 01 across 4 pixels */
+    for (int y = 0; y < NOTE4_EPD_HEIGHT; ++y) {
+        ESP_RETURN_ON_ERROR(send_data(h, white_row, sizeof(white_row)), TAG, "white row %d", y);
+    }
+    ESP_RETURN_ON_ERROR(trigger_panel_refresh(h), TAG, "trigger white");
+    memset(h->shadow, 0xFF, NOTE4_EPD_1BPP_BYTES);
+    h->has_base_frame = true;
+    h->partial_since_full = 0;
+    h->pending_clean = false;
+    h->refresh_count++;
+    return ESP_OK;
+}
+
 static esp_err_t refresh_full_locked(note4_epd_handle_t h, const uint8_t *fb)
 {
     ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "power on");
@@ -242,10 +270,69 @@ static esp_err_t refresh_full_locked(note4_epd_handle_t h, const uint8_t *fb)
         ESP_RETURN_ON_ERROR(send_data(h, row_2bpp, sizeof(row_2bpp)), TAG, "full row %d", y);
     }
 
-    ESP_RETURN_ON_ERROR(trigger_otp_refresh(h), TAG, "trigger full");
+    ESP_RETURN_ON_ERROR(trigger_panel_refresh(h), TAG, "trigger full");
     memcpy(h->shadow, fb, NOTE4_EPD_1BPP_BYTES);
     h->has_base_frame = true;
     h->partial_since_full = 0;
+    h->pending_clean = false;
+    h->refresh_count++;
+    return ESP_OK;
+}
+
+static esp_err_t init_external_waveform_locked(note4_epd_handle_t h,
+                                               const uint8_t *wf,
+                                               size_t wf_len)
+{
+    ESP_RETURN_ON_FALSE(wf && wf_len == EPD_WAVEFORM_TOTAL,
+                        ESP_ERR_INVALID_SIZE, TAG, "bad waveform size");
+
+    ESP_RETURN_ON_ERROR(hardware_reset(), TAG, "gray4 reset");
+
+    /* R00H PSR: 400x300, REG=1 (LUT from registers 0x20..0x25), KW mode */
+    static const uint8_t psr[] = { 0x2F, 0x0E };
+    static const uint8_t tres[] = {
+        (uint8_t)(NOTE4_EPD_WIDTH >> 8),  (uint8_t)(NOTE4_EPD_WIDTH & 0xFF),
+        (uint8_t)(NOTE4_EPD_HEIGHT >> 8), (uint8_t)(NOTE4_EPD_HEIGHT & 0xFF),
+    };
+
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x00, psr, sizeof(psr)), TAG, "gray4 PSR 0x00");
+    /* Bytes 0..4: PWR (0x01), Byte 5: VCOM (0x82), Byte 6: PLL (0x30) */
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x01, wf + 0, 5), TAG, "gray4 PWR 0x01");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x30, wf[6]), TAG, "gray4 PLL 0x30");
+    /* R50H CDI with DDX=1 so native 2bpp codes 00..11 select tables 1..4 */
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x50, 0x77), TAG, "gray4 CDI 0x50");
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x61, tres, sizeof(tres)), TAG, "gray4 TRES 0x61");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x82, wf[5]), TAG, "gray4 VCOM 0x82");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0xE9, 0x01), TAG, "gray4 0xE9");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "gray4 cfg busy");
+
+    /* Load 6 x 88-byte LUT tables into 0x20..0x25 (LUTC, codes 00..11, LUTBD) */
+    for (size_t t = 0; t < EPD_LUT_TABLE_COUNT; ++t) {
+        const uint8_t cmd = (uint8_t)(0x20U + t);
+        const uint8_t *tbl = wf + EPD_ANALOG_CFG_BYTES + t * EPD_LUT_TABLE_BYTES;
+        ESP_RETURN_ON_ERROR(send_cmd_data(h, cmd, tbl, EPD_LUT_TABLE_BYTES),
+                            TAG, "gray4 LUT 0x%02X", cmd);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t refresh_gray4_locked(note4_epd_handle_t h, const uint8_t *fb_2bpp)
+{
+    size_t wf_len = 0;
+    const uint8_t *wf = note4_ssd2683_vendor_gray4_waveform(&wf_len);
+
+    /* Calibrated vendor 4-gray LUT expects an OTP-white base first to eliminate ghosting */
+    ESP_RETURN_ON_ERROR(refresh_full_white_otp_locked(h), TAG, "gray4 white base");
+    ESP_RETURN_ON_ERROR(init_external_waveform_locked(h, wf, wf_len), TAG, "gray4 lut init");
+
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0x10), TAG, "gray4 DTM 0x10");
+    ESP_RETURN_ON_ERROR(send_data(h, fb_2bpp, NOTE4_EPD_2BPP_BYTES), TAG, "gray4 data");
+    ESP_RETURN_ON_ERROR(trigger_panel_refresh(h), TAG, "gray4 trigger");
+
+    /* Force next 1bpp UI frame to restore OTP LUT and clean base */
+    h->has_base_frame = false;
+    h->partial_since_full = 0;
+    h->pending_clean = false;
     h->refresh_count++;
     return ESP_OK;
 }
@@ -275,7 +362,6 @@ static esp_err_t refresh_region_locked(note4_epd_handle_t h,
         return refresh_full_locked(h, fb);
     }
 
-    /* Clamp and align X outward to 8-pixel boundaries required by SSD2683 0x83. */
     int x0 = rect->x < 0 ? 0 : rect->x;
     int y0 = rect->y < 0 ? 0 : rect->y;
     int x1_excl = rect->x + rect->width;
@@ -340,9 +426,8 @@ static esp_err_t refresh_region_locked(note4_epd_handle_t h,
                             TAG, "partial row %d", y);
     }
 
-    ESP_RETURN_ON_ERROR(trigger_otp_refresh(h), TAG, "trigger partial");
+    ESP_RETURN_ON_ERROR(trigger_panel_refresh(h), TAG, "trigger partial");
 
-    /* Commit updated sub-window into shadow buffer. */
     for (int y = y0; y <= y1_incl; ++y) {
         memcpy(h->shadow + y * src_stride + byte_start,
                fb + y * src_stride + byte_start,
@@ -414,7 +499,7 @@ esp_err_t note4_epd_init(note4_epd_handle_t *out_handle)
     const spi_device_interface_config_t dev_cfg = {
         .clock_speed_hz = NOTE4_EPD_SPI_HZ,
         .mode = 0,
-        .spics_io_num = -1, /* Manual CS toggling around chunks */
+        .spics_io_num = -1,
         .queue_size = 1,
     };
     ESP_RETURN_ON_ERROR(spi_bus_add_device(NOTE4_EPD_SPI_HOST, &dev_cfg, &h->spi),
@@ -422,7 +507,7 @@ esp_err_t note4_epd_init(note4_epd_handle_t *out_handle)
 
     ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "initial power on");
     *out_handle = h;
-    ESP_LOGI(TAG, "SSD2683 400x300 monochrome e-paper initialized on SPI3");
+    ESP_LOGI(TAG, "SSD2683 400x300 e-paper (1bpp OTP + 4-gray vendor LUT) ready on SPI3");
     return ESP_OK;
 }
 
@@ -456,6 +541,18 @@ esp_err_t note4_epd_refresh_full_1bpp(note4_epd_handle_t handle,
     return err;
 }
 
+esp_err_t note4_epd_refresh_gray4_2bpp(note4_epd_handle_t handle,
+                                       const uint8_t *physical_2bpp,
+                                       size_t fb_2bpp_size)
+{
+    ESP_RETURN_ON_FALSE(handle && physical_2bpp && fb_2bpp_size == NOTE4_EPD_2BPP_BYTES,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid gray4 refresh args");
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_err_t err = refresh_gray4_locked(handle, physical_2bpp);
+    xSemaphoreGive(handle->lock);
+    return err;
+}
+
 esp_err_t note4_epd_refresh_region_from_fb(note4_epd_handle_t handle,
                                            const note4_epd_rect_t *dirty_rect,
                                            const uint8_t *physical_fb,
@@ -470,12 +567,13 @@ esp_err_t note4_epd_refresh_region_from_fb(note4_epd_handle_t handle,
     return err;
 }
 
-esp_err_t note4_epd_refresh_smart_1bpp(note4_epd_handle_t handle,
-                                       const uint8_t *physical_fb,
-                                       size_t fb_size,
-                                       bool force_full,
-                                       int partial_limit,
-                                       bool *out_refreshed)
+esp_err_t note4_epd_refresh_smart_1bpp_ex(note4_epd_handle_t handle,
+                                          const uint8_t *physical_fb,
+                                          size_t fb_size,
+                                          bool force_full,
+                                          bool allow_auto_full,
+                                          int partial_limit,
+                                          bool *out_refreshed)
 {
     if (out_refreshed) {
         *out_refreshed = false;
@@ -497,32 +595,81 @@ esp_err_t note4_epd_refresh_smart_1bpp(note4_epd_handle_t handle,
     int min_y = NOTE4_EPD_HEIGHT, max_y = -1;
     size_t changed_bytes = 0;
 
+    /* Track largest clean horizontal band inside dirty Y span so top-bar + bottom-subtitle
+     * updates can skip an untouched middle avatar instead of flashing the whole screen! */
+    int prev_dirty_y = -1;
+    int best_gap_len = 0;
+    int best_gap_top_end = -1;
+    int best_gap_bot_start = -1;
+
     for (int y = 0; y < NOTE4_EPD_HEIGHT; ++y) {
         const uint8_t *s_row = handle->shadow + y * stride;
         const uint8_t *n_row = physical_fb + y * stride;
+        if (memcmp(s_row, n_row, (size_t)stride) == 0) {
+            continue;
+        }
+        if (prev_dirty_y >= 0 && (y - prev_dirty_y - 1) > best_gap_len) {
+            best_gap_len = y - prev_dirty_y - 1;
+            best_gap_top_end = prev_dirty_y;
+            best_gap_bot_start = y;
+        }
+        prev_dirty_y = y;
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+
         for (int bx = 0; bx < stride; ++bx) {
             if (s_row[bx] != n_row[bx]) {
                 changed_bytes++;
                 if (bx < min_bx) min_bx = bx;
                 if (bx > max_bx) max_bx = bx;
-                if (y < min_y)   min_y = y;
-                if (y > max_y)   max_y = y;
             }
         }
     }
 
     if (changed_bytes == 0) {
+        /* If no pixels changed, flush a deferred anti-ghosting clean only when allowed */
+        if (allow_auto_full && handle->pending_clean) {
+            esp_err_t err = refresh_full_locked(handle, physical_fb);
+            if (err == ESP_OK && out_refreshed) *out_refreshed = true;
+            xSemaphoreGive(handle->lock);
+            return err;
+        }
         xSemaphoreGive(handle->lock);
         return ESP_OK;
     }
 
-    const int limit = partial_limit > 0 ? partial_limit : 12;
+    const int limit = partial_limit > 0 ? partial_limit : 20;
     const int dirty_area_bytes = (max_bx - min_bx + 1) * (max_y - min_y + 1);
-    const bool large_change = dirty_area_bytes > (NOTE4_EPD_1BPP_BYTES * 70 / 100);
+    const bool large_change = changed_bytes > (NOTE4_EPD_1BPP_BYTES * 62 / 100) ||
+                              (dirty_area_bytes > (NOTE4_EPD_1BPP_BYTES * 78 / 100) && best_gap_len < 96);
+
+    if (handle->partial_since_full >= limit) {
+        handle->pending_clean = true;
+    }
 
     esp_err_t err;
-    if (handle->partial_since_full >= limit || large_change) {
+    if (allow_auto_full && (handle->pending_clean || large_change)) {
         err = refresh_full_locked(handle, physical_fb);
+    } else if (best_gap_len >= 120 &&
+               ((best_gap_top_end - min_y + 1) + (max_y - best_gap_bot_start + 1)) <= 110) {
+        /* Two compact disjoint bands (e.g. top status bar + bottom transcript) leaving
+         * the 120+ px middle avatar untouched -> refresh top & bottom sub-windows cleanly! */
+        const note4_epd_rect_t top_r = {
+            .x = min_bx * 8,
+            .y = min_y,
+            .width = (max_bx - min_bx + 1) * 8,
+            .height = (best_gap_top_end - min_y + 1),
+        };
+        const note4_epd_rect_t bot_r = {
+            .x = min_bx * 8,
+            .y = best_gap_bot_start,
+            .width = (max_bx - min_bx + 1) * 8,
+            .height = (max_y - best_gap_bot_start + 1),
+        };
+        err = refresh_region_locked(handle, &top_r, physical_fb);
+        if (err == ESP_OK) {
+            err = refresh_region_locked(handle, &bot_r, physical_fb);
+        }
     } else {
         const note4_epd_rect_t rect = {
             .x = min_bx * 8,
@@ -532,11 +679,29 @@ esp_err_t note4_epd_refresh_smart_1bpp(note4_epd_handle_t handle,
         };
         err = refresh_region_locked(handle, &rect, physical_fb);
     }
+
     if (err == ESP_OK && out_refreshed) {
         *out_refreshed = true;
     }
     xSemaphoreGive(handle->lock);
     return err;
+}
+
+esp_err_t note4_epd_refresh_smart_1bpp(note4_epd_handle_t handle,
+                                       const uint8_t *physical_fb,
+                                       size_t fb_size,
+                                       bool force_full,
+                                       int partial_limit,
+                                       bool *out_refreshed)
+{
+    return note4_epd_refresh_smart_1bpp_ex(handle, physical_fb, fb_size,
+                                           force_full, true, partial_limit,
+                                           out_refreshed);
+}
+
+bool note4_epd_needs_clean(note4_epd_handle_t handle)
+{
+    return handle ? handle->pending_clean : false;
 }
 
 esp_err_t note4_epd_clear_and_power_off(note4_epd_handle_t handle)
