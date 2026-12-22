@@ -2512,8 +2512,8 @@ static char *build_register_json(void) {
         cJSON_AddItemToObject(md_opt, "title", string_param("Optional H1 title."));
         NOTE4_ADD_BOOL_OPT(md_opt, "save_memo", "Also save to Desk Sticky Memo.");
         add_command(commands, "display.show_markdown",
-                    "Render a full-screen rich Markdown document on the 4.2-inch e-paper screen with "
-                    "proportional Montserrat typography and UP/DOWN page scrolling. Prefer over images for text/tables.",
+                    "ALWAYS call this to push full-screen Markdown (# headings, **bold**, `code`, - [ ] checklists, "
+                    "| tables |, multi-line notes) onto the 4.2-inch e-paper screen with UP/DOWN paging.",
                     md_req, md_opt);
 
         cJSON *txt_req = cJSON_CreateObject();

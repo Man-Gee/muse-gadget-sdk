@@ -92,7 +92,11 @@ bool muse_theme_lvgl_tick(void) {
     uint32_t epoch=muse_theme_epoch();
     if(epoch==s_epoch)return false;
     s_epoch=epoch;uint32_t hint=muse_theme_hint();
-    s_palette=muse_theme_palette(muse_theme_mode(),(hint&0x1000000u)!=0,hint);
+    muse_theme_mode_t mode=muse_theme_mode();
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    mode=MUSE_THEME_LIGHT;
+#endif
+    s_palette=muse_theme_palette(mode,(hint&0x1000000u)!=0,hint);
     atomic_store(&s_background,s_palette.background);
 #if LV_USE_THEME_DEFAULT
     if(!s_applied || s_palette.light!=s_light) {
@@ -107,8 +111,9 @@ bool muse_theme_lvgl_tick(void) {
     return true;
 }
 void muse_theme_lvgl_init(void) {
-    /* Never chosen: Dark on a self-lit panel, Automatic on an LCD. */
-    muse_settings_set_theme_default(muse_board && muse_board->oled ? MUSE_THEME_DARK : MUSE_THEME_AUTO);
+    /* Never chosen: Dark on a self-lit panel, Light on e-paper, Automatic on an LCD. */
+    muse_settings_set_theme_default(muse_board && muse_board->oled ? MUSE_THEME_DARK
+        : (muse_board && muse_board->epaper ? MUSE_THEME_LIGHT : MUSE_THEME_AUTO));
     muse_theme_start();muse_theme_lvgl_tick();
 }
 void muse_theme_set_style_bg_color(lv_obj_t *o,lv_color_t c,lv_style_selector_t s) {bind(o,LV_STYLE_BG_COLOR,c,s);}

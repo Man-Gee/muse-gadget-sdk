@@ -99,6 +99,8 @@ static rgb_t s_scheme[5];      /* live, blended: f0..f3, acc */
 static bool s_scheme_init;
 static uint32_t s_background;
 void muse_pixel_set_background(uint32_t rgb) {s_background=rgb&0xffffff;}
+static bool s_sleeping;
+void muse_pixel_set_sleeping(bool sleeping) {s_sleeping=sleeping;}
 static uint16_t s_pal[C_COUNT];
 static uint16_t s_pal_dim[C_COUNT];
 
@@ -992,6 +994,31 @@ static void draw_alert(int x, int y)
     stamp(BANG, 6, x - 2, y, C_ACC, C_ACC);
 }
 
+static void stamp_halo(const char *const *rows, int nrows, int x0, int y0, uint8_t fill)
+{
+    for (int r = 0; r < nrows; r++) {
+        for (int c = 0; rows[r][c]; c++) {
+            if (rows[r][c] != '#') continue;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (dx || dy) px(x0 + c + dx, y0 + r + dy, C_BG);
+                }
+            }
+        }
+    }
+    stamp(rows, nrows, x0, y0, fill, fill);
+}
+
+static void draw_sleep_zzz(int x0, int y0)
+{
+    static const char *const Z1[] = { "###", ".#.", "###" };
+    static const char *const Z2[] = { "####", "..#.", ".#..", "####" };
+    static const char *const Z3[] = { "#####", "...#.", "..#..", ".#...", "#####" };
+    stamp_halo(Z1, 3, x0,      y0,     C_OUT);
+    stamp_halo(Z2, 4, x0 + 5,  y0 - 5, C_OUT);
+    stamp_halo(Z3, 5, x0 + 11, y0 - 11, C_OUT);
+}
+
 /* ---------------------------------------------------------------------------
  * Frame
  * ------------------------------------------------------------------------- */
@@ -1068,13 +1095,14 @@ void muse_pixel_render(const muse_pose_t *p)
     float dt = s_eyes.last_t > 0 ? clampf(p->t - s_eyes.last_t, 0, 0.2f) : 0.04f;
     s_eyes.last_t = p->t;
 
-    muse_mode_t mode = p->mode;
+    const bool sleeping = s_sleeping;
+    muse_mode_t mode = sleeping ? MUSE_MODE_IDLE : p->mode;
     /* Powering down: the avatar waves, then nods off as the glow fades. */
-    float fade = mode == MUSE_MODE_OFF ? clampf(1.0f - p->mode_t / 1.3f, 0, 1) : 1.0f;
-    float happy = p->happy;
-    float level = p->level;
+    float fade = sleeping ? 1.0f : (mode == MUSE_MODE_OFF ? clampf(1.0f - p->mode_t / 1.3f, 0, 1) : 1.0f);
+    float happy = sleeping ? 0.0f : p->happy;
+    float level = sleeping ? 0.0f : p->level;
     float t = p->t;
-    bool working = mode == MUSE_MODE_THINKING && p->working > 0.5f;
+    bool working = !sleeping && mode == MUSE_MODE_THINKING && p->working > 0.5f;
     muse_speaking_update(&speech, mode == MUSE_MODE_SPEAKING, dt, p->mode_t, level);
 
     update_palette(working ? &WORKING_SCHEME : &SCHEMES[mode], dt);
@@ -1112,12 +1140,18 @@ void muse_pixel_render(const muse_pose_t *p)
         hop = fabsf(sinf(t * 9.0f)) * 3.0f * happy;
     }
 
+    if (sleeping) {
+        bob = 0.0f;
+        lean = 0.0f;
+        hop = 0.0f;
+    }
+
     /* Boot: the avatar pops up from a squash, then opens their eyes. */
     float boot = mode == MUSE_MODE_BOOT ? clampf(p->mode_t / 1.4f, 0, 1) : 1.0f;
     float pop = mode == MUSE_MODE_BOOT ? clampf(p->mode_t / 0.6f, 0, 1) : 1.0f;
-    float squash = 1.0f - (1.0f - pop) * 0.35f + sinf(pop * 3.1416f) * 0.06f;
+    float squash = sleeping ? 1.0f : (1.0f - (1.0f - pop) * 0.35f + sinf(pop * 3.1416f) * 0.06f);
 
-    float breathe = sinf(t * breathe_rate + 1.0f) * 0.03f;
+    float breathe = sleeping ? 0.0f : (sinf(t * breathe_rate + 1.0f) * 0.03f);
     avatar_t j;
     j.a = 16.0f * (1 + breathe) * (2.0f - squash) + level * 0.8f;
     j.b = 23.0f * (1 - breathe) * squash;
@@ -1130,19 +1164,21 @@ void muse_pixel_render(const muse_pose_t *p)
     if (mode == MUSE_MODE_SPEAKING) j.fy += speech.nod * .8f;
 
     /* ---- background layers ---- */
-    float aura_r = 29.0f + level * 4.0f + sinf(t * 1.5f) * 1.0f;
-    float aura_s = (0.75f * boot + level * 0.4f) * fade;
-    draw_aura(j.cx, j.cy - 3, aura_r, aura_s);
-    if (mode == MUSE_MODE_LISTENING) {
-        draw_rings(j.cx, j.fy + 2, t, level, 0.9f);
-    } else if (mode == MUSE_MODE_SPEAKING) {
-        draw_rings(j.cx, j.fy + 2, t, level, 0.6f);
+    if (!sleeping) {
+        float aura_r = 29.0f + level * 4.0f + sinf(t * 1.5f) * 1.0f;
+        float aura_s = (0.75f * boot + level * 0.4f) * fade;
+        draw_aura(j.cx, j.cy - 3, aura_r, aura_s);
+        if (mode == MUSE_MODE_LISTENING) {
+            draw_rings(j.cx, j.fy + 2, t, level, 0.9f);
+        } else if (mode == MUSE_MODE_SPEAKING) {
+            draw_rings(j.cx, j.fy + 2, t, level, 0.6f);
+        }
     }
     draw_shadow(j.cx, 58.5f, 13.0f - hop * 0.8f);
 
     float spk_speed = working ? 1.8f : mode == MUSE_MODE_THINKING ? 2.8f : mode == MUSE_MODE_LISTENING ? 1.2f
                     : mode == MUSE_MODE_SPEAKING ? 1.5f : 0.6f;
-    int spk_count = mode == MUSE_MODE_BOOT ? (int)(boot * 6) : working ? 3 : (int)(6 * fade);
+    int spk_count = sleeping ? 0 : (mode == MUSE_MODE_BOOT ? (int)(boot * 6) : working ? 3 : (int)(6 * fade));
     draw_sparkles(p, j.cx, j.cy, false, spk_speed, spk_count);
 
     /* ---- limbs ---- */
@@ -1191,7 +1227,10 @@ void muse_pixel_render(const muse_pose_t *p)
     }
     default: {
         float sway = sinf(t * 1.8f + 0.6f) * 0.08f;
-        if (happy > 0) {
+        if (sleeping) {
+            arms[0] = (limb_t){ j.cx - adx + 0.4f, ay + 1.5f, -0.16f };
+            arms[1] = (limb_t){ j.cx + adx - 0.4f, ay + 1.5f, 0.16f };
+        } else if (happy > 0) {
             /* Arms up and wiggling. */
             float wig = sinf(t * 14.0f) * 0.25f;
             arms[0] = (limb_t){ j.cx - adx - 1.0f, j.cy - 4.0f, 2.4f + wig };
@@ -1275,15 +1314,20 @@ void muse_pixel_render(const muse_pose_t *p)
     default:
         break;
     }
-    if (happy > 0.2f && mode != MUSE_MODE_ERROR) {
+    if (sleeping) {
+        open = 0.0f;
+        style = EYES_NORMAL;
+        mouth = MOUTH_SMILE;
+        mouth_open = 0.0f;
+    } else if (happy > 0.2f && mode != MUSE_MODE_ERROR) {
         style = EYES_HAPPY;
         mouth = MOUTH_GRIN;
     }
 
-    float gaze_x = s_eyes.gx;
+    float gaze_x = sleeping ? 0.0f : s_eyes.gx;
     if (mode == MUSE_MODE_SPEAKING) gaze_x = clampf(gaze_x + speech.gaze, -1, 1);
-    draw_eye(j.fx - eye_dx, eye_y, open, style, gaze_x, s_eyes.gy);
-    draw_eye(j.fx + eye_dx, eye_y, open, style, gaze_x, s_eyes.gy);
+    draw_eye(j.fx - eye_dx, eye_y, open, style, gaze_x, sleeping ? 0.0f : s_eyes.gy);
+    draw_eye(j.fx + eye_dx, eye_y, open, style, gaze_x, sleeping ? 0.0f : s_eyes.gy);
 
     /* Tiny brows for the expressive states. */
     int bl = iround(j.fx - eye_dx), br = iround(j.fx + eye_dx), by = iround(eye_y) - 4;
@@ -1325,7 +1369,9 @@ void muse_pixel_render(const muse_pose_t *p)
     if (happy > 0) {
         draw_hearts(j.cx, top + 1, t, happy);
     }
-    if (mode == MUSE_MODE_ERROR) {
+    if (sleeping) {
+        draw_sleep_zzz(iround(j.cx + 11), iround(top + 8));
+    } else if (mode == MUSE_MODE_ERROR) {
         draw_alert(iround(j.cx + 18), iround(top - 1));
     }
 

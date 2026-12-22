@@ -35,12 +35,14 @@
 
 extern "C" {
 #include "muse_audio.h"
+#include "muse_input.h"
 #include "muse_link.h"
 #include "muse_menu.h"
 #include "muse_settings.h"
 #include "muse_spk_dsp.h"
 #include "muse_state.h"
 #include "muse_ui.h"
+void muse_ui_note4_sync_caption_pager(void);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 bool muse_subs_band_shown(void);
 #endif
@@ -181,7 +183,7 @@ bool s_auto_tx_when_muted = true;
 bool s_muse_transcript_screen = false;
 bool s_voice_boost_on = true;
 int16_t s_tz_offset_min = 480; /* Default UTC+8 (Hong Kong) */
-uint8_t s_standby_minutes = 5; /* Default 5-min zero-mW Standby Desk Clock */
+uint8_t s_standby_minutes = 0; /* Default OFF so idle FACE shows sleeping Pixel Muse on e-ink */
 bool s_standby_active = false;
 int s_last_standby_min = -1;
 int64_t s_last_user_activity_ms = 0;
@@ -217,6 +219,9 @@ int64_t s_saved_badge_until_ms = 0;
 std::vector<ChatHistoryItem> s_chat_history;
 bool s_listening_turn_open = false;
 bool s_turn_has_user_entry = false;
+bool s_turn_has_agent_entry = false;
+bool s_auto_md_shown_this_turn = false;
+int64_t s_last_tx_update_ms = 0;
 uint16_t s_ble_subs_reply_id = 0;
 bool s_ble_subs_have_id = false;
 std::string s_ble_subs_accum;
@@ -507,7 +512,7 @@ void SaveCorePrefsToNvsNow()
     nvs_set_u8(h, "atx", s_show_agent_tx ? 1 : 0);
     nvs_set_u8(h, "mtx", s_auto_tx_when_muted ? 1 : 0);
     nvs_set_u8(h, "mlay", s_muse_transcript_screen ? 1 : 0);
-    nvs_set_u8(h, "stby", s_standby_minutes);
+    nvs_set_u8(h, "stby2", s_standby_minutes);
     nvs_set_i16(h, "tz_min", s_tz_offset_min);
     nvs_set_str(h, "book", s_active_book_path.c_str());
     nvs_set_u32(h, "chap", static_cast<uint32_t>(s_chapter_idx));
@@ -830,14 +835,291 @@ void SyncMuseCaptionPageSize()
         muse_state_set_latin_page(latin_cols, lines);
         muse_state_set_cjk_page(cjk_cols, lines);
     } else {
-        const bool portrait = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270);
-        const int lines = portrait ? 5 : 3;
-        const int latin_cols = std::max(24, (cw - 28) / 8);
-        const int cjk_cols = std::max(12, (cw - 28) / 16);
-        muse_state_set_page(latin_cols, lines);
-        muse_state_set_latin_page(latin_cols, lines);
-        muse_state_set_cjk_page(cjk_cols, lines);
+        muse_ui_note4_sync_caption_pager();
     }
+}
+
+size_t PrevUtf8Boundary(const std::string &s, size_t pos)
+{
+    if (pos >= s.size()) return s.size();
+    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0U) == 0x80U) {
+        --pos;
+    }
+    return pos;
+}
+
+size_t NextUtf8CharEnd(const std::string &s, size_t pos)
+{
+    if (pos >= s.size()) return s.size();
+    ++pos;
+    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0U) == 0x80U) {
+        ++pos;
+    }
+    return pos;
+}
+
+std::string CleanFaceCaptionPlainText(const std::string &raw_md, const char *prefix = nullptr)
+{
+    std::string out = note4::FormatStructuredMarkdown(raw_md.data(), raw_md.size(), NOTE4_DO_TRANSLIT);
+    /* Collapse excessive blank lines into single spaces/newlines for compact 3/5-line FACE card */
+    std::string compact;
+    compact.reserve(out.size() + (prefix ? std::strlen(prefix) : 0));
+    if (prefix && prefix[0] != '\0') {
+        compact.append(prefix);
+    }
+    bool last_space = false;
+    int nl_streak = 0;
+    for (char ch : out) {
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            if (nl_streak == 0 && !compact.empty() && compact.back() != '\n') {
+                compact.push_back('\n');
+            }
+            ++nl_streak;
+            last_space = true;
+        } else if (ch == ' ' || ch == '\t') {
+            if (!last_space && !compact.empty()) {
+                compact.push_back(' ');
+                last_space = true;
+            }
+        } else {
+            compact.push_back(ch);
+            last_space = false;
+            nl_streak = 0;
+        }
+    }
+    while (!compact.empty() && (compact.back() == ' ' || compact.back() == '\n')) {
+        compact.pop_back();
+    }
+    return compact;
+}
+
+std::string WrapFaceCaptionTailLocked(const std::string &text, int max_width_px, int max_lines)
+{
+    if (text.empty() || max_lines <= 0) return std::string();
+    const int width_limit = std::max(120, max_width_px);
+
+    /* Bound input to the trailing ~900 bytes on a clean UTF-8 boundary for O(1) speed */
+    size_t start_ofs = 0;
+    if (text.size() > 900) {
+        start_ofs = PrevUtf8Boundary(text, text.size() - 900);
+        const size_t sp = text.find(' ', start_ofs);
+        if (sp != std::string::npos && sp - start_ofs < 48) {
+            start_ofs = sp + 1;
+        }
+    }
+
+    std::vector<std::string> lines;
+    std::string cur;
+    auto measure_w = [](const std::string &s) -> int {
+        return note4_font_role_text_width(NOTE4_FONT_UI_BODY, s.c_str(), false);
+    };
+
+    size_t i = start_ofs;
+    while (i < text.size()) {
+        if (text[i] == '\n') {
+            if (!cur.empty()) {
+                lines.push_back(std::move(cur));
+                cur.clear();
+            }
+            ++i;
+            continue;
+        }
+        while (i < text.size() && text[i] == ' ') ++i;
+        if (i >= text.size() || text[i] == '\n') continue;
+
+        /* Extract next word or single CJK glyph */
+        size_t w_end = i;
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        if (lead >= 0xE0U) {
+            w_end = NextUtf8CharEnd(text, i);
+        } else {
+            while (w_end < text.size() && text[w_end] != ' ' && text[w_end] != '\n') {
+                const unsigned char b = static_cast<unsigned char>(text[w_end]);
+                if (b >= 0xE0U && w_end > i) break;
+                w_end = NextUtf8CharEnd(text, w_end);
+            }
+        }
+        std::string token = text.substr(i, w_end - i);
+        const bool need_space = !cur.empty() &&
+                                static_cast<unsigned char>(cur.back()) < 0x80U &&
+                                lead < 0xE0U;
+        std::string cand = cur;
+        if (need_space) cand.push_back(' ');
+        cand.append(token);
+
+        if (cur.empty() && measure_w(token) > width_limit) {
+            /* Hard-split an overlong token (e.g. URL) by UTF-8 characters */
+            size_t p = 0;
+            while (p < token.size()) {
+                const size_t nend = NextUtf8CharEnd(token, p);
+                std::string g = token.substr(p, nend - p);
+                if (!cur.empty() && measure_w(cur + g) > width_limit) {
+                    lines.push_back(std::move(cur));
+                    cur.clear();
+                }
+                cur.append(g);
+                p = nend;
+            }
+        } else if (!cur.empty() && measure_w(cand) > width_limit) {
+            lines.push_back(std::move(cur));
+            cur = std::move(token);
+        } else {
+            cur = std::move(cand);
+        }
+        i = w_end;
+    }
+    if (!cur.empty()) {
+        lines.push_back(std::move(cur));
+    }
+    if (lines.empty()) return std::string();
+
+    const size_t keep = static_cast<size_t>(max_lines);
+    const size_t first = (lines.size() > keep) ? (lines.size() - keep) : 0;
+    std::string joined;
+    for (size_t k = first; k < lines.size(); ++k) {
+        if (k > first) joined.push_back('\n');
+        joined.append(lines[k]);
+    }
+    return joined;
+}
+
+bool LooksLikeRichMarkdownDocument(const std::string &md)
+{
+    if (md.size() < 28) return false;
+    bool at_line_start = true;
+    int heading_lines = 0;
+    int fence_lines = 0;
+    int pipe_lines = 0;
+    int checklist_lines = 0;
+    int list_or_quote_lines = 0;
+    int bold_pairs = 0;
+    int newline_count = 0;
+
+    for (size_t i = 0; i < md.size();) {
+        if (md[i] == '\n') {
+            ++newline_count;
+            at_line_start = true;
+            ++i;
+            continue;
+        }
+        if (at_line_start) {
+            size_t p = i;
+            while (p < md.size() && (md[p] == ' ' || md[p] == '\t')) ++p;
+            if (p < md.size()) {
+                if (md.compare(p, 3, "```") == 0) {
+                    ++fence_lines;
+                } else if (md[p] == '#') {
+                    size_t h = p;
+                    while (h < md.size() && md[h] == '#') ++h;
+                    if (h > p && h - p <= 4 && h < md.size() && md[h] == ' ') {
+                        ++heading_lines;
+                    }
+                } else if ((md[p] == '-' || md[p] == '*' || md[p] == '+') &&
+                           p + 1 < md.size() && md[p + 1] == ' ') {
+                    if (p + 5 <= md.size() && md[p + 2] == '[' &&
+                        (md[p + 3] == ' ' || md[p + 3] == 'x' || md[p + 3] == 'X') &&
+                        md[p + 4] == ']') {
+                        ++checklist_lines;
+                    } else {
+                        ++list_or_quote_lines;
+                    }
+                } else if (md[p] == '>' && p + 1 < md.size() && md[p + 1] == ' ') {
+                    ++list_or_quote_lines;
+                } else if (md[p] >= '1' && md[p] <= '9') {
+                    size_t d = p;
+                    while (d < md.size() && md[d] >= '0' && md[d] <= '9') ++d;
+                    if (d + 1 < md.size() && (md[d] == '.' || md[d] == ')') && md[d + 1] == ' ') {
+                        ++list_or_quote_lines;
+                    }
+                } else if (md[p] == '|') {
+                    const size_t eol = md.find('\n', p);
+                    const size_t next_pipe = md.find('|', p + 1);
+                    if (next_pipe != std::string::npos && (eol == std::string::npos || next_pipe < eol)) {
+                        ++pipe_lines;
+                    }
+                }
+            }
+            at_line_start = false;
+        }
+        if (i + 1 < md.size() && md[i] == '*' && md[i + 1] == '*') {
+            ++bold_pairs;
+            i += 2;
+            continue;
+        }
+        ++i;
+    }
+
+    if (heading_lines >= 1 || fence_lines >= 1 || checklist_lines >= 1 || pipe_lines >= 2) {
+        return true;
+    }
+    if (list_or_quote_lines >= 3) {
+        return true;
+    }
+    if (list_or_quote_lines >= 2 && md.size() >= 120) {
+        return true;
+    }
+    if (bold_pairs >= 4 && newline_count >= 3 && md.size() >= 220) {
+        return true;
+    }
+    return false;
+}
+
+void ShowRichMarkdownOverlayLocked(const char *title,
+                                   const char *markdown_utf8,
+                                   bool save_memo)
+{
+    if (!markdown_utf8 || markdown_utf8[0] == '\0') return;
+    s_standby_active = false;
+    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) note4_nfc_set_power(true);
+
+    s_muse_image_active = false;
+    s_muse_image_until_ms = 0;
+    s_pending_hide_lvgl_image = true;
+
+    s_info_title = (title && title[0]) ? std::string(title) : std::string();
+    std::string combined;
+    const char *lead = markdown_utf8;
+    while (*lead == ' ' || *lead == '\n' || *lead == '\r' || *lead == '\t') ++lead;
+    if (!s_info_title.empty() && *lead != '#') {
+        combined.append("# ");
+        combined.append(s_info_title);
+        combined.append("\n\n");
+    }
+    combined.append(markdown_utf8);
+    s_info_raw_md = std::move(combined);
+    s_info_page_idx = 0;
+    ReflowInfoCard();
+
+    if (save_memo) {
+        s_memo_text = note4::NormalizeMarkdownPreservingSyntax(
+            markdown_utf8, std::strlen(markdown_utf8), NOTE4_DO_TRANSLIT);
+        s_pending_memo_save = true;
+    }
+
+    s_primary_mode = NOTE4_MODE_MUSE;
+    s_overlay = OverlayView::kAgentInfoCard;
+    s_auto_md_shown_this_turn = true;
+    RequestRenderLocked(true);
+}
+
+void MaybeAutoShowRichMarkdownLocked(const std::string &md_text)
+{
+    if (s_auto_md_shown_this_turn ||
+        s_ebook_voice_active ||
+        s_primary_mode != NOTE4_MODE_MUSE ||
+        s_muse_transcript_screen ||
+        s_overlay != OverlayView::kNone ||
+        !IsEffectiveAgentTranscriptOn() ||
+        CheckMuseImageShown()) {
+        return;
+    }
+    if (!LooksLikeRichMarkdownDocument(md_text)) {
+        return;
+    }
+    muse_input_wake("agent markdown");
+    ShowRichMarkdownOverlayLocked(nullptr, md_text.c_str(), false);
 }
 
 bool HasSavableAssistantReplyLocked(std::string *out_title, std::string *out_md)
@@ -2205,7 +2487,7 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
 
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READONLY, &h) == ESP_OK) {
-        uint8_t rot = 0, fsc = 1, utx = 1, atx = 1, mtx = 1, mlay = 0, stby = 5;
+        uint8_t rot = 0, fsc = 1, utx = 1, atx = 1, mtx = 1, mlay = 0, stby = 0;
         int16_t tz = 480;
         uint32_t ch = 0, ofs = 0;
         if (nvs_get_u8(h, "rot", &rot) == ESP_OK) s_rotation = static_cast<note4_rotation_t>(rot & 3U);
@@ -2214,7 +2496,7 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         if (nvs_get_u8(h, "atx", &atx) == ESP_OK) s_show_agent_tx = (atx != 0);
         if (nvs_get_u8(h, "mtx", &mtx) == ESP_OK) s_auto_tx_when_muted = (mtx != 0);
         if (nvs_get_u8(h, "mlay", &mlay) == ESP_OK) s_muse_transcript_screen = (mlay != 0);
-        if (nvs_get_u8(h, "stby", &stby) == ESP_OK && stby <= 60) s_standby_minutes = stby;
+        if (nvs_get_u8(h, "stby2", &stby) == ESP_OK && stby <= 60) s_standby_minutes = stby;
         if (nvs_get_i16(h, "tz_min", &tz) == ESP_OK && tz >= -720 && tz <= 840) s_tz_offset_min = tz;
         if (nvs_get_u32(h, "chap", &ch) == ESP_OK) s_chapter_idx = ch;
         if (nvs_get_u32(h, "ofs", &ofs) == ESP_OK) s_char_offset = ofs;
@@ -2351,6 +2633,21 @@ extern "C" bool note4_companion_is_active(void)
     return s_primary_mode == NOTE4_MODE_EBOOK;
 }
 
+extern "C" bool note4_companion_is_text_layout(void)
+{
+    return s_muse_transcript_screen;
+}
+
+extern "C" bool note4_companion_has_pending_render(void)
+{
+    return s_comp_needs_render;
+}
+
+extern "C" bool note4_companion_is_agent_card_shown(void)
+{
+    return s_overlay == OverlayView::kAgentInfoCard;
+}
+
 extern "C" bool note4_companion_should_mute_pa(void)
 {
     if (s_standby_active) return true;
@@ -2480,6 +2777,117 @@ extern "C" bool note4_companion_should_show_user_transcript(void)
 extern "C" bool note4_companion_should_show_agent_transcript(void)
 {
     return IsEffectiveAgentTranscriptOn();
+}
+
+extern "C" bool note4_companion_get_face_caption(const char *live_muse_caption,
+                                                 int muse_mode,
+                                                 bool activity_busy,
+                                                 const char *activity_text,
+                                                 int max_width_px,
+                                                 int max_lines,
+                                                 char *out_utf8,
+                                                 size_t out_cap)
+{
+    if (!out_utf8 || out_cap == 0) return false;
+    out_utf8[0] = '\0';
+    if (muse_state_asleep()) return false;
+
+    Lock();
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    const bool show_user = s_show_user_tx;
+    const bool show_agent = IsEffectiveAgentTranscriptOn();
+
+    const std::string *latest_user = nullptr;
+    const std::string *latest_agent = nullptr;
+    bool latest_is_user = false;
+    for (size_t i = s_chat_history.size(); i > 0; --i) {
+        const auto &it = s_chat_history[i - 1];
+        if (it.text.empty()) continue;
+        if (!latest_user && !latest_agent) {
+            latest_is_user = it.is_user;
+        }
+        if (it.is_user && !latest_user) {
+            latest_user = &it.text;
+        } else if (!it.is_user && !latest_agent) {
+            latest_agent = &it.text;
+        }
+        if (latest_user && latest_agent) break;
+    }
+
+    auto is_noise_status_caption = [](const char *s) -> bool {
+        if (!s || !s[0]) return true;
+        return std::strncmp(s, "Recording", 9) == 0 ||
+               std::strncmp(s, "Note sent", 9) == 0 ||
+               std::strncmp(s, "You:", 4) == 0 ||
+               std::strncmp(s, "you:", 4) == 0 ||
+               (s[0] == '"' && s[std::strlen(s) > 0 ? std::strlen(s) - 1 : 0] == '"');
+    };
+
+    std::string chosen;
+    const muse_mode_t mm = static_cast<muse_mode_t>(muse_mode);
+
+    if (mm == MUSE_MODE_LISTENING) {
+        if (show_user && s_turn_has_user_entry && latest_user && latest_is_user) {
+            chosen = CleanFaceCaptionPlainText(*latest_user, "You: ");
+        }
+    } else if (mm == MUSE_MODE_THINKING) {
+        if (s_turn_has_agent_entry && latest_agent && !latest_is_user) {
+            if (show_agent) {
+                chosen = CleanFaceCaptionPlainText(*latest_agent);
+            }
+        } else if (show_user && s_turn_has_user_entry && latest_user) {
+            chosen = CleanFaceCaptionPlainText(*latest_user, "You: ");
+        } else if (activity_busy && activity_text && activity_text[0] != '\0') {
+            chosen = activity_text;
+        }
+    } else if (mm == MUSE_MODE_SPEAKING) {
+        if (show_agent) {
+            if (live_muse_caption && !is_noise_status_caption(live_muse_caption)) {
+                /* Wi-Fi voice turn audio-paced 3/5-line page from muse_chat_turn_caption */
+                chosen = CleanFaceCaptionPlainText(std::string(live_muse_caption));
+            } else if (s_turn_has_agent_entry && latest_agent) {
+                /* BLE phone turn / muse_subs / muted reply */
+                chosen = CleanFaceCaptionPlainText(*latest_agent);
+            }
+        } else if (show_user && !s_turn_has_agent_entry && s_turn_has_user_entry && latest_user) {
+            chosen = CleanFaceCaptionPlainText(*latest_user, "You: ");
+        }
+    } else if (mm == MUSE_MODE_ERROR) {
+        if (live_muse_caption && live_muse_caption[0] != '\0') {
+            chosen = live_muse_caption;
+        }
+    } else {
+        /* MUSE_MODE_IDLE (or BOOT): show transient hints (volume/error), active work,
+         * or linger the most recent turn's transcript for 30 s on e-paper. */
+        const bool recent_turn = (s_last_tx_update_ms > 0) && ((now_ms - s_last_tx_update_ms) <= 30000LL);
+        if (muse_state_hint_pending() && live_muse_caption && live_muse_caption[0] != '\0') {
+            chosen = live_muse_caption;
+        } else if (activity_busy && activity_text && activity_text[0] != '\0') {
+            chosen = activity_text;
+        } else if (recent_turn) {
+            if (!latest_is_user && latest_agent) {
+                if (show_agent) {
+                    chosen = CleanFaceCaptionPlainText(*latest_agent);
+                }
+            } else if (latest_is_user && latest_user && show_user) {
+                chosen = CleanFaceCaptionPlainText(*latest_user, "You: ");
+            }
+        } else if (live_muse_caption && !is_noise_status_caption(live_muse_caption) && show_agent) {
+            chosen = CleanFaceCaptionPlainText(std::string(live_muse_caption));
+        }
+    }
+
+    std::string wrapped = WrapFaceCaptionTailLocked(chosen, max_width_px, max_lines);
+    Unlock();
+
+    if (wrapped.empty()) return false;
+    size_t copy_n = std::min(wrapped.size(), out_cap - 1);
+    if (copy_n < wrapped.size()) {
+        copy_n = PrevUtf8Boundary(wrapped, copy_n);
+    }
+    std::memcpy(out_utf8, wrapped.data(), copy_n);
+    out_utf8[copy_n] = '\0';
+    return copy_n > 0;
 }
 
 extern "C" bool note4_companion_is_image_shown(void)
@@ -2659,6 +3067,7 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
     }
 
     s_turn_has_user_entry = true;
+    s_last_tx_update_ms = s_last_user_activity_ms;
     if (is_final) {
         s_listening_turn_open = false;
         s_pending_history_save = true;
@@ -2749,6 +3158,8 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
     }
 
     s_listening_turn_open = false;
+    s_turn_has_agent_entry = true;
+    s_last_tx_update_ms = now_ms;
     if (is_final) {
         s_pending_history_save = true;
     }
@@ -2756,6 +3167,11 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
         TrimChatHistoryLocked();
         s_chat_doc_dirty = true;
         s_muse_dirty = true;
+    }
+    if (is_final && !s_chat_history.empty() && !s_chat_history.back().is_user) {
+        MaybeAutoShowRichMarkdownLocked(s_chat_history.back().text);
+    }
+    if (changed) {
         note4_board_notify_epd();
     }
     Unlock();
@@ -2840,10 +3256,15 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
         s_chat_history.push_back(std::move(aitem));
     }
 
+    s_turn_has_agent_entry = true;
+    s_last_tx_update_ms = now_ms;
     if (is_final) {
         s_pending_history_save = true;
     }
     TrimChatHistoryLocked();
+    if (is_final && !s_chat_history.empty() && !s_chat_history.back().is_user) {
+        MaybeAutoShowRichMarkdownLocked(s_chat_history.back().text);
+    }
     s_chat_doc_dirty = true;
     s_muse_dirty = true;
     note4_board_notify_epd();
@@ -3030,7 +3451,15 @@ extern "C" bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
             }
             s_listening_turn_open = true;
             s_turn_has_user_entry = false;
+            s_turn_has_agent_entry = false;
+            s_auto_md_shown_this_turn = false;
             s_chat_user_scrolled = false;
+            s_chat_doc_dirty = true;
+        } else if (cur_mode == static_cast<int>(MUSE_MODE_THINKING) &&
+                   s_last_muse_mode == static_cast<int>(MUSE_MODE_IDLE)) {
+            /* Phone/remote-initiated turn without local PTT listening phase */
+            s_turn_has_agent_entry = false;
+            s_auto_md_shown_this_turn = false;
             s_chat_doc_dirty = true;
         } else if (cur_mode == static_cast<int>(MUSE_MODE_IDLE) &&
                    s_last_muse_mode != static_cast<int>(MUSE_MODE_IDLE)) {
@@ -3044,6 +3473,9 @@ extern "C" bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
             s_listening_turn_open = false;
             if (finalized_any) {
                 s_pending_history_save = true;
+                if (s_turn_has_agent_entry && !s_chat_history.empty() && !s_chat_history.back().is_user) {
+                    MaybeAutoShowRichMarkdownLocked(s_chat_history.back().text);
+                }
             }
             if (s_ebook_voice_active && s_ebook_voice_hide_ms == 0) {
                 s_ebook_voice_hide_ms = now_ms + 12000LL;
@@ -3142,42 +3574,18 @@ extern "C" bool note4_agent_show_markdown(const char *title,
                                           const char *markdown_utf8,
                                           bool save_memo)
 {
-    if (!markdown_utf8) markdown_utf8 = "";
+    if (!markdown_utf8 || markdown_utf8[0] == '\0') return false;
+    muse_input_wake("agent markdown");
     muse_state_set_asleep(false);
     muse_state_poke();
 
     Lock();
-    s_standby_active = false;
-    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
-    if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) note4_nfc_set_power(true);
-
-    s_muse_image_active = false;
-    s_muse_image_until_ms = 0;
-    s_pending_hide_lvgl_image = true;
-
-    s_info_title = (title && title[0]) ? std::string(title) : std::string();
-    std::string combined;
-    const char *lead = markdown_utf8;
-    while (*lead == ' ' || *lead == '\n' || *lead == '\r' || *lead == '\t') ++lead;
-    if (!s_info_title.empty() && *lead != '#') {
-        combined.append("# ");
-        combined.append(s_info_title);
-        combined.append("\n\n");
+    std::string norm = note4::NormalizeMarkdownPreservingSyntax(
+        markdown_utf8, std::strlen(markdown_utf8), NOTE4_DO_TRANSLIT);
+    if (norm.empty()) {
+        norm = markdown_utf8;
     }
-    combined.append(markdown_utf8);
-    s_info_raw_md = std::move(combined);
-    s_info_page_idx = 0;
-    ReflowInfoCard();
-
-    if (save_memo && markdown_utf8[0] != '\0') {
-        s_memo_text = note4::NormalizeMarkdownPreservingSyntax(
-            markdown_utf8, std::strlen(markdown_utf8), NOTE4_DO_TRANSLIT);
-        s_pending_memo_save = true;
-    }
-
-    s_primary_mode = NOTE4_MODE_MUSE;
-    s_overlay = OverlayView::kAgentInfoCard;
-    RequestRenderLocked(true);
+    ShowRichMarkdownOverlayLocked(title, norm.c_str(), save_memo);
     Unlock();
     return true;
 }

@@ -34,8 +34,10 @@
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_menu.h"
+#include "muse_input.h"
 #include "muse_settings.h"
 #include "muse_state.h"
+#include "muse_ui.h"
 
 #include "note4/note4_canvas_rot.h"
 #include "note4/note4_companion.h"
@@ -85,6 +87,7 @@ static SemaphoreHandle_t s_lv_lock = NULL;
 static SemaphoreHandle_t s_fb_lock = NULL;
 static SemaphoreHandle_t s_started = NULL;
 static TaskHandle_t s_epd_worker = NULL;
+static TaskHandle_t s_lvgl_task = NULL;
 static lv_display_t *s_display = NULL;
 static int s_lvgl_w = NOTE4_EPD_WIDTH;
 static int s_lvgl_h = NOTE4_EPD_HEIGHT;
@@ -102,6 +105,7 @@ static volatile int s_dirty_min_y = 9999;
 static volatile int s_dirty_max_y = -1;
 static volatile bool s_force_full_next = true;
 static volatile bool s_display_paused = false;
+static volatile bool s_sleep_panel_armed = false;
 static volatile bool s_shutdown_requested = false;
 
 /* Hardware Speaker PA (GPIO46) zero-hiss gate */
@@ -226,6 +230,17 @@ void note4_board_notify_epd(void)
     }
 }
 
+void note4_board_notify_sleep_state(bool sleeping_drawn)
+{
+    s_sleep_panel_armed = sleeping_drawn;
+    if (!sleeping_drawn && s_lvgl_task) {
+        xTaskNotifyGive(s_lvgl_task);
+    }
+    if (s_epd_worker) {
+        xTaskNotifyGive(s_epd_worker);
+    }
+}
+
 /*
  * Called from `muse_ui_image_done()` after 4-level Floyd-Steinberg dithering:
  * stages the logical w*h RGB565 buffer into the 30 KB 2bpp 4-grayscale buffer
@@ -252,8 +267,11 @@ static void display_unlock(void);
 
 void note4_board_request_lvgl_full_refresh(void)
 {
+    s_display_paused = false;
+    s_sleep_panel_armed = false;
     s_gray4_dirty = false;
     s_gray4_on_panel = false;
+    s_force_full_next = true;
     s_pending_lvgl_rot = (int)note4_companion_get_rotation();
     if (display_lock(200)) {
         if (s_display) {
@@ -263,10 +281,11 @@ void note4_board_request_lvgl_full_refresh(void)
         }
         display_unlock();
     }
-    s_force_full_next = true;
-    s_frame_dirty = true;
-    if (s_epd_worker) {
-        xTaskNotifyGive(s_epd_worker);
+    /* Do NOT set s_frame_dirty before LVGL renders! Wake lvgl_loop_task immediately
+     * so lv_timer_handler() renders the white FACE canvas and lvgl_flush_cb() marks
+     * s_frame_dirty = true only after the complete frame is staged. */
+    if (s_lvgl_task) {
+        xTaskNotifyGive(s_lvgl_task);
     }
 }
 
@@ -315,7 +334,9 @@ static void on_companion_rotation_changed(note4_rotation_t rot)
     s_gray4_on_panel = false;
     s_pending_lvgl_rot = (int)rot;
     s_force_full_next = true;
-    s_frame_dirty = true;
+    if (s_lvgl_task) {
+        xTaskNotifyGive(s_lvgl_task);
+    }
     if (s_epd_worker) {
         xTaskNotifyGive(s_epd_worker);
     }
@@ -349,10 +370,14 @@ static void epd_worker_task(void *arg)
 
         const bool turn_busy = note4_companion_is_turn_busy();
 
+        if (s_display_paused && note4_companion_has_pending_render()) {
+            s_display_paused = false;
+        }
+
         /* 1. Service companion (deferred NVS/LittleFS writes, menus, Markdown, eBook, TEXT, Standby) */
         bool comp_force_full = false;
         bool enter_standby_poweroff = false;
-        if (!s_display_paused &&
+        if ((!s_display_paused || note4_companion_owns_screen()) &&
             note4_companion_service_worker_ex(s_epd_pending, &comp_force_full, &enter_standby_poweroff)) {
             s_gray4_on_panel = false;
             bool did_refresh = false;
@@ -417,8 +442,11 @@ static void epd_worker_task(void *arg)
             continue;
         }
 
-        /* 4. Service LVGL screen (FACE layout, Volume Bar, BLE Subtitles, Pairing) */
-        if (s_display_paused || note4_companion_owns_screen() || !s_frame_dirty || s_pending_lvgl_rot >= 0) {
+        /* 4. Service LVGL screen (FACE layout, Sleeping Muse, Volume Bar, Transcripts, Pairing) */
+        if (note4_companion_owns_screen() || !s_frame_dirty || s_pending_lvgl_rot >= 0) {
+            continue;
+        }
+        if (s_display_paused && !s_sleep_panel_armed) {
             continue;
         }
 
@@ -430,7 +458,7 @@ static void epd_worker_task(void *arg)
 
         vTaskDelay(pdMS_TO_TICKS(fast_hud ? NOTE4_HUD_FAST_COALESCE_MS : CONFIG_NOTE4_LVGL_COALESCE_MS));
         check_speaker_pa_idle_gate(esp_timer_get_time() / 1000LL);
-        if (s_display_paused || s_shutdown_requested || s_pending_lvgl_rot >= 0) {
+        if (s_shutdown_requested || s_pending_lvgl_rot >= 0 || (s_display_paused && !s_sleep_panel_armed)) {
             continue;
         }
 
@@ -482,6 +510,10 @@ static void epd_worker_task(void *arg)
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "SSD2683 LVGL refresh error: %s", esp_err_to_name(err));
             muse_display_fault();
+        } else if (muse_state_asleep() && s_sleep_panel_armed) {
+            /* Sleeping Pixel Muse is now drawn on e-paper: cut SSD2683 GPIO6 rail to 0 mW! */
+            s_sleep_panel_armed = false;
+            (void)note4_epd_power_off(s_epd);
         }
     }
 }
@@ -519,7 +551,7 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
 
     if (lv_display_flush_is_last(disp)) {
         s_frame_dirty = true;
-        if (s_epd_worker && !note4_companion_owns_screen() && !s_display_paused) {
+        if (s_epd_worker && !note4_companion_owns_screen() && (!s_display_paused || s_sleep_panel_armed)) {
             xTaskNotifyGive(s_epd_worker);
         }
     }
@@ -639,13 +671,19 @@ static void lvgl_loop_task(void *arg)
             apply_pending_lvgl_rotation();
         }
         if (note4_companion_is_standby()) {
-            vTaskDelay(pdMS_TO_TICKS(250));
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
             continue;
         }
         if (!s_display_paused && !note4_companion_owns_screen()) {
             xSemaphoreTakeRecursive(s_lv_lock, portMAX_DELAY);
             uint32_t ms = lv_timer_handler();
             xSemaphoreGiveRecursive(s_lv_lock);
+
+            if (muse_state_asleep() && muse_ui_dark()) {
+                /* Sleeping avatar is drawn; block cleanly until woken by input or turn */
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(400));
+                continue;
+            }
 
             /* Adaptive Idle Cadence: sleep 250 ms when FACE is idle, paired, clean & no menu open */
             const muse_link_state_t lst = muse_link_state();
@@ -656,13 +694,13 @@ static void lvgl_loop_task(void *arg)
                 lst != MUSE_LINK_PAIRING &&
                 lst != MUSE_LINK_CONFIRM;
             if (quiet_idle) {
-                vTaskDelay(pdMS_TO_TICKS(250));
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
             } else {
                 ms = ms < 20 ? 20 : (ms > 100 ? 100 : ms);
-                vTaskDelay(pdMS_TO_TICKS(ms));
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));
             }
         } else {
-            vTaskDelay(pdMS_TO_TICKS(120));
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(120));
         }
     }
 }
@@ -677,7 +715,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
         return NULL;
     }
     if (xTaskCreatePinnedToCore(lvgl_loop_task, "lvgl", 8192, NULL,
-                                MUSE_UI_PRIORITY, NULL, MUSE_UI_CORE) != pdPASS) {
+                                MUSE_UI_PRIORITY, &s_lvgl_task, MUSE_UI_CORE) != pdPASS) {
         return NULL;
     }
     xSemaphoreTake(s_started, portMAX_DELAY);
@@ -702,8 +740,17 @@ static void display_pause(bool pause)
 {
     s_display_paused = pause;
     if (!pause) {
+        s_sleep_panel_armed = false;
         s_force_full_next = true;
-        s_frame_dirty = true;
+        if (display_lock(100)) {
+            if (s_display) {
+                lv_obj_invalidate(lv_screen_active());
+                lv_obj_invalidate(lv_layer_top());
+                lv_obj_invalidate(lv_layer_sys());
+            }
+            display_unlock();
+        }
+        if (s_lvgl_task) xTaskNotifyGive(s_lvgl_task);
         if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
     }
 }
@@ -714,7 +761,7 @@ static bool set_rotation(int quarter_turns)
     note4_companion_set_rotation(rot, false);
     s_pending_lvgl_rot = (int)rot;
     s_force_full_next = true;
-    s_frame_dirty = true;
+    if (s_lvgl_task) xTaskNotifyGive(s_lvgl_task);
     if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
     return true;
 }
@@ -1001,6 +1048,7 @@ static int64_t s_chord_start_ms = 0;
 static bool s_reset_chord_active = false;
 static int64_t s_reset_chord_start_ms = 0;
 static bool s_standby_wake_consuming = false;
+static bool s_face_sleep_ok_woke = false;
 
 static bool s_ptt_active = false;
 static bool s_ok_waiting_second = false;
@@ -1084,7 +1132,26 @@ static unsigned poll_buttons(void)
     sample_button(&s_btn_gpio18, now_ms, &p18_dn, &p18_up, &p18_held);
 
     if (ok_dn || p39_dn || p18_dn) {
+        const bool was_face_asleep =
+            muse_state_asleep() &&
+            !note4_companion_owns_screen() &&
+            !note4_companion_is_standby();
         note4_companion_note_user_activity();
+        muse_input_wake("note4 button");
+        if (s_lvgl_task) xTaskNotifyGive(s_lvgl_task);
+        if (was_face_asleep) {
+            if (ok_dn) {
+                /* Wake sleeping Pixel Muse immediately; a short 1x OK tap stays on
+                 * awake FACE mode, while Hold OK (PTT), 2x OK (eBook), and UP+OK
+                 * (Menu) still work directly on the waking press! */
+                s_face_sleep_ok_woke = true;
+            } else {
+                s_standby_wake_consuming = true;
+                s_btn_gpio39.repeat_fired = true;
+                s_btn_gpio18.repeat_fired = true;
+                return muse_edges;
+            }
+        }
     }
 
     /* Instant Standby Wake: any button press wakes cleanly and consumes that press */
@@ -1213,9 +1280,15 @@ static unsigned poll_buttons(void)
                 if (!s_ptt_active) {
                     if (note4_companion_get_mode() == NOTE4_MODE_EBOOK) {
                         note4_companion_notify_ebook_ptt_started();
-                    } else if (note4_companion_is_image_shown()) {
-                        note4_companion_dismiss_image();
+                    } else {
+                        if (note4_companion_is_image_shown()) {
+                            note4_companion_dismiss_image();
+                        }
+                        if (note4_companion_is_agent_card_shown()) {
+                            note4_agent_clear_overlay();
+                        }
                     }
+                    s_face_sleep_ok_woke = false;
                     s_ptt_active = true;
                     s_ok_waiting_second = false;
                     set_status_led(true);
@@ -1234,6 +1307,7 @@ static unsigned poll_buttons(void)
                 muse_edges |= MUSE_BTN_TALK_RELEASE;
                 if (s_epd_worker) xTaskNotifyGive(s_epd_worker);
             } else if (s_ok_double_armed) {
+                s_face_sleep_ok_woke = false;
                 s_ok_double_armed = false;
                 (void)note4_companion_dispatch_event(NOTE4_EV_OK_DOUBLE);
             } else if (native_menu) {
@@ -1248,7 +1322,10 @@ static unsigned poll_buttons(void)
         if (s_ok_waiting_second && !s_btn_ok.stable_pressed &&
             (now_ms - s_ok_first_release_ms) > BTN_DBLCLICK_GAP_MS) {
             s_ok_waiting_second = false;
-            if (!note4_companion_dispatch_event(NOTE4_EV_OK_CLICK)) {
+            if (s_face_sleep_ok_woke) {
+                /* 1x OK woke sleeping Pixel Muse back to Ready on FACE mode */
+                s_face_sleep_ok_woke = false;
+            } else if (!note4_companion_dispatch_event(NOTE4_EV_OK_CLICK)) {
                 if (native_menu) {
                     muse_edges |= MUSE_BTN_ENTER;
                 } else {

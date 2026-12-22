@@ -114,16 +114,28 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 #include <stdbool.h>
+extern void muse_pixel_set_sleeping(bool sleeping);
 extern void note4_companion_sync_boot_rotation(void);
 extern void note4_companion_notify_muse_image(bool active, int duration_ms);
 extern void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h);
+extern void note4_board_notify_sleep_state(bool sleeping_drawn);
+extern bool note4_companion_is_text_layout(void);
 extern bool note4_companion_should_show_user_transcript(void);
 extern bool note4_companion_should_show_agent_transcript(void);
+extern bool note4_companion_get_face_caption(const char *live_muse_caption,
+                                             int muse_mode,
+                                             bool activity_busy,
+                                             const char *activity_text,
+                                             int max_width_px,
+                                             int max_lines,
+                                             char *out_utf8,
+                                             size_t out_cap);
+void muse_ui_note4_sync_caption_pager(void);
 static lv_obj_t *s_note4_status_row = NULL;
 static lv_font_t s_note4_cap_font;
-MUSE_CAPTION_BSS static char s_note4_held_caption[MUSE_CAPTION_MAX];
-static int64_t s_note4_hold_until_us = 0;
-#define NOTE4_CAPTION_LINGER_US (20LL * 1000000LL)
+static bool s_note4_sleep_drawn = false;
+MUSE_CAPTION_BSS static char s_note4_face_caption[MUSE_CAPTION_MAX];
+MUSE_CAPTION_BSS static char s_note4_prev_caption[MUSE_CAPTION_MAX];
 #endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
@@ -2878,7 +2890,7 @@ static void build_screen(void)
         lv_obj_set_style_border_width(s_caption_lbl, 1, 0);
         lv_obj_set_style_radius(s_caption_lbl, 7, 0);
         lv_obj_set_style_text_color(s_caption_lbl, lv_color_black(), 0);
-        lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, -10);
         lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
 #else
@@ -3860,7 +3872,11 @@ static void apply_brightness(int pct)
 
 bool muse_ui_dark(void)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    return s_dark && s_note4_sleep_drawn;
+#else
     return s_dark;
+#endif
 }
 
 /* A Live call or the gadget's own talk turn is on: no passcode lock until
@@ -3880,6 +3896,43 @@ static bool passcode_busy(void)
 static bool update_sleep(void)
 {
     bool asleep = muse_state_asleep();
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    /* E-paper retains its image at 0 mW: never cover FACE mode with a solid black
+     * rectangle (s_cover). Render one peaceful sleeping Pixel Muse frame instead,
+     * then halt redraws until woken. */
+    if (s_cover && !lv_obj_has_flag(s_cover, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (asleep && !s_dark) {
+        muse_menu_close();
+        drop_held_touch();
+        prompt_hidden();
+        muse_pixel_set_sleeping(true);
+        s_shown_name = NULL;
+        s_dark = true;
+        s_note4_sleep_drawn = false;
+        if (s_canvas) lv_obj_invalidate(s_canvas);
+        if (s_state_lbl) lv_obj_invalidate(s_state_lbl);
+        return false;   /* allow this single frame_tick_body pass to draw sleeping Muse */
+    }
+    if (asleep && s_dark) {
+        if (!s_note4_sleep_drawn) {
+            s_note4_sleep_drawn = true;
+            note4_board_notify_sleep_state(true);
+        }
+        return true;
+    }
+    if (!asleep && s_dark) {
+        s_dark = false;
+        s_note4_sleep_drawn = false;
+        note4_board_notify_sleep_state(false);
+        muse_pixel_set_sleeping(false);
+        s_shown_name = NULL;
+        if (s_canvas) lv_obj_invalidate(s_canvas);
+        if (s_state_lbl) lv_obj_invalidate(s_state_lbl);
+    }
+    return false;
+#endif
     if (asleep && !s_dark) {
         if (s_home) {
             muse_passcode_screen_off(passcode_busy());   /* the lock at screen-off */
@@ -4514,6 +4567,13 @@ static void update_status(muse_mode_t mode, float now)
     }
     bool server_text = presence > MUSE_PRESENCE_IDLE && presence != MUSE_PRESENCE_BUSY && s_presence_text[0];
     if (server_text) name = s_presence_text;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (s_dark) {
+        name = "Sleeping";
+        server_text = false;
+        presence = MUSE_PRESENCE_UNKNOWN;
+    }
+#endif
 
     if (name != s_shown_name || (server_text && s_presence_version != s_shown_presence_version)) {
         const char *shown = server_text ? name : muse_lang_status(name);   /* the server's is translated already */
@@ -4718,38 +4778,24 @@ static void update_status(muse_mode_t mode, float now)
     }
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     {
-        const int64_t now_us = esp_timer_get_time();
-        static bool s_note4_was_subs_up = false;
-        bool subs_up = false;
-#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
-        subs_up = muse_subs_band_drawn();
-#endif
-        if (subs_up != s_note4_was_subs_up) {
-            s_note4_was_subs_up = subs_up;
-            fresh = true;
+        const int note4_lines = (s_h > s_w) ? 5 : 3;
+        const int note4_inner_w = (s_w > 56) ? (s_w - 40) : (s_w - 16);
+        s_note4_face_caption[0] = '\0';
+        if (!s_dark) {
+            (void)note4_companion_get_face_caption(
+                caption,
+                (int)mode,
+                activity,
+                shown,
+                note4_inner_w,
+                note4_lines,
+                s_note4_face_caption,
+                sizeof(s_note4_face_caption));
         }
-        if (mode == MUSE_MODE_LISTENING) {
-            if (s_note4_held_caption[0] != '\0') {
-                s_note4_held_caption[0] = '\0';
-                s_note4_hold_until_us = 0;
-                fresh = true;
-            }
-        } else if (shown[0] != '\0' && !activity &&
-                   strncmp(shown, "Recording", 9) != 0 &&
-                   strncmp(shown, "Note sent", 9) != 0) {
-            if (strcmp(s_note4_held_caption, shown) != 0) {
-                strlcpy(s_note4_held_caption, shown, sizeof(s_note4_held_caption));
-                fresh = true;
-            }
-            s_note4_hold_until_us = now_us + NOTE4_CAPTION_LINGER_US;
-        } else if (!shown[0] && s_note4_held_caption[0] != '\0') {
-            if (now_us < s_note4_hold_until_us) {
-                shown = s_note4_held_caption;
-            } else {
-                s_note4_held_caption[0] = '\0';
-                s_note4_hold_until_us = 0;
-                fresh = true;
-            }
+        shown = s_note4_face_caption;
+        if (strcmp(s_note4_prev_caption, shown) != 0) {
+            strlcpy(s_note4_prev_caption, shown, sizeof(s_note4_prev_caption));
+            fresh = true;
         }
     }
 #endif
@@ -4807,19 +4853,10 @@ static void update_status(muse_mode_t mode, float now)
         /* The home shows captions in its state line (muse_home.c). */
         bool hide_cap = !shown[0] || (s_home && lbl == s_caption_lbl);
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
-        if (muse_subs_band_drawn()) {
-            hide_cap = true;   /* avoid stacking two bottom subtitle boxes when BLE band is drawn */
-        }
-#endif
-        if (!hide_cap) {
-            const bool is_user_line = strncmp(shown, "You:", 4) == 0 || strncmp(shown, "you:", 4) == 0;
-            if (is_user_line && !note4_companion_should_show_user_transcript()) {
-                hide_cap = true;
-            } else if (!is_user_line && (mode == MUSE_MODE_SPEAKING || mode == MUSE_MODE_IDLE) &&
-                       !activity && !note4_companion_should_show_agent_transcript()) {
-                hide_cap = true;
-            }
+        (void)note4_companion_should_show_user_transcript;
+        (void)note4_companion_should_show_agent_transcript;
+        if (s_dark) {
+            hide_cap = true;
         }
 #endif
         lv_obj_set_flag(lbl, LV_OBJ_FLAG_HIDDEN, hide_cap);
@@ -5354,11 +5391,20 @@ static void frame_tick_body(void)
         lv_obj_swap(s_ring, s_canvas);
     }
 #endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    const muse_mode_t want_epaper_pose = s_dark ? (muse_mode_t)(MUSE_MODE_COUNT + 1) : mode;
+    if (render_builtin && want_epaper_pose != s_last_epaper_pose) {
+        muse_pixel_render(&pose);
+        invalidate_muse();
+        s_last_epaper_pose = want_epaper_pose;
+    }
+#else
     if (render_builtin && (!muse_board->epaper || mode != s_last_epaper_pose)) {
         muse_pixel_render(&pose);
         invalidate_muse();
         s_last_epaper_pose = mode;
     }
+#endif
 
     update_status(mode, now);
 }
@@ -5519,6 +5565,7 @@ esp_err_t muse_ui_start(void)
     s_muse_y = s_big_y;
     set_canvas_px(s_canvas_px);
     if (s_canvas) lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_big_y);
+    muse_ui_note4_sync_caption_pager();
 #endif
     if (s_home && s_status) {   /* the Status page is the home's */
         muse_status_build(s_status);
@@ -5881,6 +5928,30 @@ void muse_ui_redraw_cost(int n, uint32_t *min_us, uint32_t *avg_us, uint32_t *ma
 }
 
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+static int note4_cap_glyph_px(uint32_t letter, uint32_t next)
+{
+    const lv_font_t *f = s_note4_cap_font.get_glyph_dsc ? &s_note4_cap_font : &lv_font_montserrat_16;
+    return lv_font_get_glyph_width(f, letter, next);
+}
+
+void muse_ui_note4_sync_caption_pager(void)
+{
+    if (s_w <= 0 || s_h <= 0 || note4_companion_is_text_layout()) {
+        return;
+    }
+    const int lines = (s_h > s_w) ? 5 : 3;
+    const int inner_w = (s_w > 56) ? (s_w - 40) : (s_w - 16);
+    const int cols = MUSE_CAPTION_MAX * 2 / 3 / lines - 1;
+    muse_chat_set_caption_px(inner_w, note4_cap_glyph_px);
+    muse_state_set_page(cols, lines);
+#if CONFIG_MUSE_CJK_FONT
+    muse_state_set_cjk_page(inner_w / 16, lines);
+#endif
+#if CONFIG_MUSE_LATIN_FONT
+    muse_state_set_latin_page(inner_w / 9, lines);
+#endif
+}
+
 void muse_ui_note4_on_resize(int new_w, int new_h)
 {
     (void)dither_gray4_565;
@@ -5917,6 +5988,9 @@ void muse_ui_note4_on_resize(int new_w, int new_h)
         lv_obj_set_size(s_caption_lbl, s_w - 24, note4_lines * (note4_lh + 2) + 10);
         lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, -10);
     }
+    s_note4_prev_caption[0] = '\0';
+    s_last_epaper_pose = MUSE_MODE_COUNT;
+    muse_ui_note4_sync_caption_pager();
     if (s_bar) {
         lv_obj_align(s_bar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     }

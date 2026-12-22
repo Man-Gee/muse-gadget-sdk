@@ -839,9 +839,10 @@ void muse_subs_tick(void)
     int f = s_front;
     bool show = muse_subs_band_shows(f, s_video, muse_passcode_locked()) && !s_card;   /* never over a card */
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    if (show && !note4_companion_should_show_agent_transcript()) {
-        show = false;
-    }
+    (void)note4_companion_should_show_agent_transcript;
+    /* NOTE4 captures every BLE word via note4_companion_on_ble_subs_words() and
+     * renders all BLE + Wi-Fi transcripts in the unified bottom FACE card. */
+    show = false;
 #endif
     if (show) {
         tall_tick(f);

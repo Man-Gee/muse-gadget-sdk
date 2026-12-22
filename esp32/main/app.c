@@ -5114,18 +5114,55 @@ static cJSON *on_ws_command(
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     if (strcmp(command, "display.show_markdown") == 0 ||
         strcmp(command, "display.show_text") == 0) {
-        const char *text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "markdown"));
-        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "md"));
-        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "text"));
-        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "content"));
-        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "message"));
-        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "body"));
-        const char *title_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "title"));
-        const bool save_m = cJSON_IsTrue(cJSON_GetObjectItem(params, "save_memo"));
+        const cJSON *src = params;
+        if (cJSON_IsObject(src) && !cJSON_GetObjectItem(src, "markdown") && !cJSON_GetObjectItem(src, "text")) {
+            const cJSON *sub = cJSON_GetObjectItem(src, "params");
+            if (!cJSON_IsObject(sub)) sub = cJSON_GetObjectItem(src, "arguments");
+            if (!cJSON_IsObject(sub)) sub = cJSON_GetObjectItem(src, "data");
+            if (cJSON_IsObject(sub)) src = sub;
+        }
+        const char *text_v = cJSON_IsString(src) ? src->valuestring : NULL;
+        static const char *const kMdKeys[] = {
+            "markdown", "md", "text", "content", "message", "body", "value", "note"
+        };
+        for (size_t k = 0; !text_v && k < sizeof(kMdKeys) / sizeof(kMdKeys[0]); ++k) {
+            text_v = cJSON_GetStringValue(cJSON_GetObjectItem(src, kMdKeys[k]));
+        }
+        char *joined_arr = NULL;
+        if (!text_v) {
+            const cJSON *arr = cJSON_GetObjectItem(src, "lines");
+            if (!cJSON_IsArray(arr)) arr = cJSON_GetObjectItem(src, "items");
+            if (cJSON_IsArray(arr)) {
+                size_t total = 0;
+                cJSON *el = NULL;
+                cJSON_ArrayForEach(el, arr) {
+                    const char *s = cJSON_GetStringValue(el);
+                    if (s) total += strlen(s) + 2;
+                }
+                if (total > 0 && (joined_arr = calloc(1, total + 1)) != NULL) {
+                    size_t off = 0;
+                    cJSON_ArrayForEach(el, arr) {
+                        const char *s = cJSON_GetStringValue(el);
+                        if (!s) continue;
+                        const size_t sl = strlen(s);
+                        if (off > 0) joined_arr[off++] = '\n';
+                        memcpy(joined_arr + off, s, sl);
+                        off += sl;
+                    }
+                    text_v = joined_arr;
+                }
+            }
+        }
+        const char *title_v = cJSON_GetStringValue(cJSON_GetObjectItem(src, "title"));
+        if (!title_v) title_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "title"));
+        const bool save_m = cJSON_IsTrue(cJSON_GetObjectItem(src, "save_memo")) ||
+                            cJSON_IsTrue(cJSON_GetObjectItem(params, "save_memo"));
         if (!text_v || !text_v[0]) {
+            free(joined_arr);
             return command_error("invalid_args", "missing required parameter: markdown or text");
         }
         note4_agent_show_markdown(title_v, text_v, save_m);
+        free(joined_arr);
         cJSON *res = cJSON_CreateObject();
         cJSON_AddBoolToObject(res, "ok", true);
         return res;

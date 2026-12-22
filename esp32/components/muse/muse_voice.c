@@ -49,6 +49,9 @@
 #include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
 #include "muse_wdt.h"
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+extern void note4_companion_on_user_transcript(const char *utf8_text, bool is_final);
+#endif
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
 #include "muse_aec.h"
 #endif
@@ -1220,6 +1223,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         while (s_live && (ev = muse_chat_turn_event(text, sizeof(text))) != MUSE_CHAT_EV_NONE) {
             if (ev == MUSE_CHAT_EV_HEARD && text[0]) {
                 heard = true;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+                note4_companion_on_user_transcript(text, false);
+#endif
                 muse_state_set_caption("%s", text);
             } else if (ev == MUSE_CHAT_EV_ERROR) {
                 ESP_LOGW(TAG, "muse: %s", text);
@@ -1340,15 +1346,22 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
         while ((ev = muse_chat_turn_event(text, sizeof(text))) != MUSE_CHAT_EV_NONE) {
             switch (ev) {
             case MUSE_CHAT_EV_HEARD:
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+                if (text[0]) {
+                    note4_companion_on_user_transcript(text, false);
+                }
+#endif
                 if (!speaking && !replied) {
                     muse_state_set_caption("\"%s\"", text);
                 }
                 break;
             case MUSE_CHAT_EV_SENT:
                 *delivered = true;
+#if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
                 if (!speaking && !replied) {
                     muse_state_set_caption("Note sent, waiting for Muse");
                 }
+#endif
                 break;
             case MUSE_CHAT_EV_REPLY:
 #if CONFIG_MUSE_REPLY_NOTIFY
@@ -2676,7 +2689,9 @@ static void face_idle(void)
 {
     muse_state_set_progress(0);
     set_mode(MUSE_MODE_IDLE);
+#if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     muse_state_set_caption("%s", "");
+#endif
 }
 
 static void face_show(face_t face)
@@ -2685,7 +2700,9 @@ static void face_show(face_t face)
     int64_t now = esp_timer_get_time();
     switch (face) {
     case FACE_THINKING:
+#if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
         muse_state_set_caption("%s", "");
+#endif
         set_mode(MUSE_MODE_THINKING);
         s_face_until = now + FACE_TIMEOUT_US;
         break;

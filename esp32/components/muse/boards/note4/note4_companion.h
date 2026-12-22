@@ -73,6 +73,9 @@ void note4_companion_set_mode(note4_primary_mode_t mode, bool force_full_refresh
 void note4_companion_toggle_mode(void);
 
 bool note4_companion_is_active(void);
+bool note4_companion_is_text_layout(void);
+bool note4_companion_has_pending_render(void);
+bool note4_companion_is_agent_card_shown(void);
 bool note4_companion_should_mute_pa(void);
 bool note4_companion_owns_screen(void);
 bool note4_companion_is_standby(void);
@@ -85,9 +88,17 @@ bool note4_companion_is_menu_open(void);
 bool note4_companion_is_page_scroll_mode(void);
 bool note4_companion_is_native_menu_active(void);
 
-/* Transcript visibility queries */
+/* Transcript visibility & unified FACE caption provider */
 bool note4_companion_should_show_user_transcript(void);
 bool note4_companion_should_show_agent_transcript(void);
+bool note4_companion_get_face_caption(const char *live_muse_caption,
+                                      int muse_mode,
+                                      bool activity_busy,
+                                      const char *activity_text,
+                                      int max_width_px,
+                                      int max_lines,
+                                      char *out_utf8,
+                                      size_t out_cap);
 
 /* Agent image state queries & dismissal helper */
 bool note4_companion_is_image_shown(void);
