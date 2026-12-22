@@ -522,7 +522,7 @@ esp_err_t HandleGetStatus(httpd_req_t *req)
     (void)esp_littlefs_info("files", &fs_total, &fs_used);
 
     std::string json = "{";
-    char num_buf[384];
+    char num_buf[512];
     std::snprintf(num_buf, sizeof(num_buf),
                   "\"battery_pct\":%d,\"battery_mv\":%d,\"charging\":%s,\"rotation_deg\":%d,"
                   "\"tz_offset_min\":%d,\"standby_minutes\":%d,\"standby_active\":%s,"
@@ -1025,6 +1025,8 @@ extern "C" bool note4_http_get_lan_ip(char *out_ip, int max_len)
         out_ip[0] = '\0';
         return false;
     }
-    std::snprintf(out_ip, static_cast<size_t>(max_len), "%s", s_lan_ip);
+    const size_t copy_n = std::min(std::strlen(s_lan_ip), static_cast<size_t>(max_len - 1));
+    std::memcpy(out_ip, s_lan_ip, copy_n);
+    out_ip[copy_n] = '\0';
     return true;
 }

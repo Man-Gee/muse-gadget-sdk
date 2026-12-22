@@ -903,7 +903,9 @@ void QueueSaveNoteLocked(const char *title,
     s_pending_save_note_open = open_in_reader;
     s_pending_save_note = true;
     if (out_saved_path && path_cap > 0) {
-        std::snprintf(out_saved_path, path_cap, "%s", fname);
+        const size_t n = std::min(std::strlen(fname), path_cap - 1);
+        std::memcpy(out_saved_path, fname, n);
+        out_saved_path[n] = '\0';
     }
     note4_board_notify_epd();
 }
@@ -1087,11 +1089,12 @@ void DrawTopHeader(note4_canvas_t *c, const char *left_title, const char *right_
         } else {
             const int vol = muse_settings_volume();
             const bool muted = IsSpeakerEffectivelyMuted();
-            char vstr[12];
+            char vstr[20];
             if (muted) {
                 std::snprintf(vstr, sizeof(vstr), "Mute");
             } else {
-                std::snprintf(vstr, sizeof(vstr), "%d%%", vol);
+                const unsigned vclamp = static_cast<unsigned>(std::max(0, std::min(100, vol)));
+                std::snprintf(vstr, sizeof(vstr), "%u%%", vclamp);
             }
             const int vtw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, vstr, false);
             right_cursor -= (vtw + 8);
@@ -1106,8 +1109,10 @@ void DrawTopHeader(note4_canvas_t *c, const char *left_title, const char *right_
         /* 3. Live Local HH:MM Clock when synced and header has space */
         struct tm tmv;
         if (GetLocalBrokenTime(&tmv, nullptr)) {
-            char clk[12];
-            std::snprintf(clk, sizeof(clk), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+            char clk[20];
+            std::snprintf(clk, sizeof(clk), "%02u:%02u",
+                          static_cast<unsigned>(tmv.tm_hour) % 24u,
+                          static_cast<unsigned>(tmv.tm_min) % 60u);
             const int clkw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, clk, true);
             if (right_cursor - clkw - 16 >= NOTE4_SAFE_PAD_X + 108) {
                 right_cursor -= (clkw + 10);
@@ -1330,7 +1335,7 @@ void RenderTwoColMenu(note4_canvas_t *c,
                                     start, avail_rows, entries.size());
     }
 
-    char pos_lbl[20];
+    char pos_lbl[32];
     std::snprintf(pos_lbl, sizeof(pos_lbl), "%u/%u",
                   static_cast<unsigned>(entries.empty() ? 0 : (selected + 1)),
                   static_cast<unsigned>(entries.size()));
@@ -1476,7 +1481,7 @@ void RenderMuseTranscriptView(note4_canvas_t *c)
                                   NOTE4_SAFE_PAD_X, y, safe_w, -1);
 
     if (total_pages > 1) {
-        char pg_lbl[24];
+        char pg_lbl[32];
         std::snprintf(pg_lbl, sizeof(pg_lbl), "Pg %u/%u",
                       static_cast<unsigned>(s_chat_page_idx + 1),
                       static_cast<unsigned>(total_pages));
@@ -1517,7 +1522,7 @@ void RenderAgentInfoCard(note4_canvas_t *c)
 
     const bool portrait = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270);
     if (total_pages > 1) {
-        char pg_lbl[24];
+        char pg_lbl[32];
         std::snprintf(pg_lbl, sizeof(pg_lbl), "Pg %u/%u",
                       static_cast<unsigned>(s_info_page_idx + 1),
                       static_cast<unsigned>(total_pages));
@@ -1560,15 +1565,19 @@ void RenderStandbyClock(note4_canvas_t *c)
     bool synced = false;
     GetLocalBrokenTime(&tmv, &synced);
 
-    char hero_clock[16];
-    char date_sub[64];
+    char hero_clock[24];
+    char date_sub[96];
     if (synced) {
-        std::snprintf(hero_clock, sizeof(hero_clock), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+        std::snprintf(hero_clock, sizeof(hero_clock), "%02u:%02u",
+                      static_cast<unsigned>(tmv.tm_hour) % 24u,
+                      static_cast<unsigned>(tmv.tm_min) % 60u);
         char tzb[16];
         FormatTzBadge(s_tz_offset_min, tzb, sizeof(tzb));
-        std::snprintf(date_sub, sizeof(date_sub), "%s, %04d-%02d-%02d · %s",
+        std::snprintf(date_sub, sizeof(date_sub), "%s, %04u-%02u-%02u · %s",
                       WeekdayShort(tmv.tm_wday),
-                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tzb);
+                      static_cast<unsigned>(tmv.tm_year + 1900) % 10000u,
+                      static_cast<unsigned>(tmv.tm_mon + 1) % 100u,
+                      static_cast<unsigned>(tmv.tm_mday) % 100u, tzb);
     } else {
         std::snprintf(hero_clock, sizeof(hero_clock), "NOTE4");
         std::snprintf(date_sub, sizeof(date_sub), "Connect Wi-Fi or Web Portal to sync clock");
@@ -1773,7 +1782,7 @@ void RenderReaderPage(note4_canvas_t *c)
     }
 
     const size_t total_pages = std::max<size_t>(1, s_page_offsets.size());
-    char left_foot[48];
+    char left_foot[64];
     std::snprintf(left_foot, sizeof(left_foot), "Ch %u/%u · Pg %u/%u",
                   static_cast<unsigned>(s_chapter_idx + 1),
                   static_cast<unsigned>(s_book.ChapterCount()),
@@ -1814,11 +1823,14 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
     GetLocalBrokenTime(&tmv, &synced);
     char tzb[16];
     FormatTzBadge(s_tz_offset_min, tzb, sizeof(tzb));
-    char line1[80];
+    char line1[96];
     if (synced) {
-        std::snprintf(line1, sizeof(line1), "%04d-%02d-%02d %02d:%02d (%s)%s",
-                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                      tmv.tm_hour, tmv.tm_min, tzb,
+        std::snprintf(line1, sizeof(line1), "%04u-%02u-%02u %02u:%02u (%s)%s",
+                      static_cast<unsigned>(tmv.tm_year + 1900) % 10000u,
+                      static_cast<unsigned>(tmv.tm_mon + 1) % 100u,
+                      static_cast<unsigned>(tmv.tm_mday) % 100u,
+                      static_cast<unsigned>(tmv.tm_hour) % 24u,
+                      static_cast<unsigned>(tmv.tm_min) % 60u, tzb,
                       note4_rtc_is_ready() ? " · RTC" : "");
     } else {
         std::snprintf(line1, sizeof(line1), "Clock awaiting Wi-Fi / Portal sync (%s)", tzb);
@@ -1829,17 +1841,19 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
     char ip[24] = {0};
     size_t fs_tot = 0, fs_used = 0;
     (void)esp_littlefs_info("files", &fs_tot, &fs_used);
-    char line2[96];
+    const unsigned fs_used_t10 = static_cast<unsigned>(std::min<size_t>(9999, (fs_used * 10 + 524288) / 1048576));
+    const unsigned fs_tot_t10 = static_cast<unsigned>(std::min<size_t>(9999, (fs_tot * 10 + 524288) / 1048576));
+    char line2[128];
     if (note4_http_get_lan_ip(ip, static_cast<int>(sizeof(ip)))) {
-        std::snprintf(line2, sizeof(line2), "http://%s/ · %dmV · FS %.1f/%.1fMB",
+        std::snprintf(line2, sizeof(line2), "http://%s/ · %dmV · FS %u.%u/%u.%uMB",
                       ip, s_bat_mv,
-                      static_cast<double>(fs_used) / 1048576.0,
-                      static_cast<double>(fs_tot) / 1048576.0);
+                      fs_used_t10 / 10u, fs_used_t10 % 10u,
+                      fs_tot_t10 / 10u, fs_tot_t10 % 10u);
     } else {
-        std::snprintf(line2, sizeof(line2), "Wi-Fi Offline · %dmV · FS %.1f/%.1fMB",
+        std::snprintf(line2, sizeof(line2), "Wi-Fi Offline · %dmV · FS %u.%u/%u.%uMB",
                       s_bat_mv,
-                      static_cast<double>(fs_used) / 1048576.0,
-                      static_cast<double>(fs_tot) / 1048576.0);
+                      fs_used_t10 / 10u, fs_used_t10 % 10u,
+                      fs_tot_t10 / 10u, fs_tot_t10 % 10u);
     }
     note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 23,
                                         line2, safe_w - 18, NOTE4_FONT_UI_SMALL, false, false);
@@ -1890,7 +1904,7 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
 
     if (cb_count > 0) {
         if (s_memo_cursor < cb_count) {
-            char left_stat[24];
+            char left_stat[36];
             std::snprintf(left_stat, sizeof(left_stat), "Task %u/%u",
                           static_cast<unsigned>(s_memo_cursor + 1),
                           static_cast<unsigned>(cb_count));
@@ -2528,19 +2542,30 @@ extern "C" size_t note4_companion_build_ebook_context(char *out_utf8, size_t cap
         if (ch == '\r' || ch == '\n' || ch == ']') ch = ' ';
     }
 
-    const int n = std::snprintf(
-        out_utf8, cap,
-        "[eBook Context: Reading \"%s\", Ch %u/%u (\"%s\"), Pg %u/%u. Page excerpt: %s]\n",
-        s_book.Title().c_str(),
-        static_cast<unsigned>(s_chapter_idx + 1),
-        static_cast<unsigned>(s_book.ChapterCount()),
-        ch_meta.display_title.c_str(),
-        static_cast<unsigned>(s_page_idx + 1),
-        static_cast<unsigned>(std::max<size_t>(1, s_page_offsets.size())),
-        excerpt.c_str());
+    char num_hdr[64];
+    std::snprintf(num_hdr, sizeof(num_hdr), "Ch %u/%u",
+                  static_cast<unsigned>(s_chapter_idx + 1),
+                  static_cast<unsigned>(s_book.ChapterCount()));
+    char pg_hdr[64];
+    std::snprintf(pg_hdr, sizeof(pg_hdr), "Pg %u/%u",
+                  static_cast<unsigned>(s_page_idx + 1),
+                  static_cast<unsigned>(std::max<size_t>(1, s_page_offsets.size())));
+    std::string built = "[eBook Context: Reading \"";
+    built.append(s_book.Title());
+    built.append("\", ");
+    built.append(num_hdr);
+    built.append(" (\"");
+    built.append(ch_meta.display_title);
+    built.append("\"), ");
+    built.append(pg_hdr);
+    built.append(". Page excerpt: ");
+    built.append(excerpt);
+    built.append("]\n");
     Unlock();
-    if (n <= 0) return 0;
-    return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : (cap - 1);
+    const size_t copy_n = std::min(built.size(), cap - 1);
+    std::memcpy(out_utf8, built.data(), copy_n);
+    out_utf8[copy_n] = '\0';
+    return copy_n;
 }
 
 extern "C" void note4_companion_enter_reader(void)
@@ -3203,11 +3228,15 @@ extern "C" bool note4_agent_get_ebook_page(char *out_title, size_t title_cap,
         return false;
     }
     if (out_title && title_cap > 0) {
-        std::snprintf(out_title, title_cap, "%s", s_book.Title().c_str());
+        const size_t n = std::min(s_book.Title().size(), title_cap - 1);
+        std::memcpy(out_title, s_book.Title().data(), n);
+        out_title[n] = '\0';
     }
     const note4::EpubChapterInfo &ch_meta = s_book.ChapterMeta(s_chapter_idx);
     if (out_chapter && chap_cap > 0) {
-        std::snprintf(out_chapter, chap_cap, "%s", ch_meta.display_title.c_str());
+        const size_t n = std::min(ch_meta.display_title.size(), chap_cap - 1);
+        std::memcpy(out_chapter, ch_meta.display_title.data(), n);
+        out_chapter[n] = '\0';
     }
     if (out_ch_idx) *out_ch_idx = static_cast<int>(s_chapter_idx + 1);
     if (out_ch_total) *out_ch_total = static_cast<int>(s_book.ChapterCount());
@@ -3948,10 +3977,13 @@ extern "C" size_t note4_companion_export_chat_markdown(char *out_utf8, size_t ca
     if (GetLocalBrokenTime(&tmv, nullptr)) {
         char tzb[16];
         FormatTzBadge(s_tz_offset_min, tzb, sizeof(tzb));
-        char ts[64];
-        std::snprintf(ts, sizeof(ts), "_Exported %04d-%02d-%02d %02d:%02d (%s)_\n\n",
-                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                      tmv.tm_hour, tmv.tm_min, tzb);
+        char ts[80];
+        std::snprintf(ts, sizeof(ts), "_Exported %04u-%02u-%02u %02u:%02u (%s)_\n\n",
+                      static_cast<unsigned>(tmv.tm_year + 1900) % 10000u,
+                      static_cast<unsigned>(tmv.tm_mon + 1) % 100u,
+                      static_cast<unsigned>(tmv.tm_mday) % 100u,
+                      static_cast<unsigned>(tmv.tm_hour) % 24u,
+                      static_cast<unsigned>(tmv.tm_min) % 60u, tzb);
         doc.append(ts);
     }
     if (s_chat_history.empty()) {
@@ -4019,9 +4051,12 @@ extern "C" void note4_companion_get_status(note4_companion_status_t *out_status)
     struct tm tmv;
     if (GetLocalBrokenTime(&tmv, nullptr)) {
         std::snprintf(out_status->local_time_str, sizeof(out_status->local_time_str),
-                      "%04d-%02d-%02d %02d:%02d",
-                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                      tmv.tm_hour, tmv.tm_min);
+                      "%04u-%02u-%02u %02u:%02u",
+                      static_cast<unsigned>(tmv.tm_year + 1900) % 10000u,
+                      static_cast<unsigned>(tmv.tm_mon + 1) % 100u,
+                      static_cast<unsigned>(tmv.tm_mday) % 100u,
+                      static_cast<unsigned>(tmv.tm_hour) % 24u,
+                      static_cast<unsigned>(tmv.tm_min) % 60u);
     } else {
         std::snprintf(out_status->local_time_str, sizeof(out_status->local_time_str),
                       "Unsynced");

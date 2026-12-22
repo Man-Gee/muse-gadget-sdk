@@ -238,13 +238,13 @@ static bool decode_ndef_from_user_mem(const uint8_t *mem, size_t mem_len,
             const char *pfx = uri_prefix_for_code(payload[0]);
             const size_t pfx_len = strlen(pfx);
             const size_t body_len = payload_len - 1U;
-            int n = snprintf(out_text, max_len, "%s", pfx);
-            if (n < 0) n = 0;
-            const size_t avail = (size_t)n < (max_len - 1) ? (max_len - 1 - (size_t)n) : 0;
+            const size_t pcopy = pfx_len < (max_len - 1) ? pfx_len : (max_len - 1);
+            if (pcopy > 0) memcpy(out_text, pfx, pcopy);
+            const size_t avail = (max_len - 1) - pcopy;
             const size_t copy_n = body_len < avail ? body_len : avail;
-            memcpy(out_text + n, payload + 1U, copy_n);
-            out_text[(size_t)n + copy_n] = '\0';
-            return ((size_t)n + copy_n) > pfx_len;
+            if (copy_n > 0) memcpy(out_text + pcopy, payload + 1U, copy_n);
+            out_text[pcopy + copy_n] = '\0';
+            return (pcopy + copy_n) > pfx_len;
         } else if (tnf == 0x02 && payload_len > 0) {
             /* MIME text/plain or text/markdown record */
             const size_t copy_n = payload_len < (max_len - 1) ? payload_len : (max_len - 1);
