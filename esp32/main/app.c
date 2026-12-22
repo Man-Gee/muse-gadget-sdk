@@ -146,7 +146,9 @@
 #endif
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 #include <stdbool.h>
+extern bool note4_agent_show_markdown(const char *title, const char *markdown_utf8, bool save_memo);
 extern bool note4_agent_show_text(const char *title, const char *text, bool save_memo);
+extern void note4_agent_clear_overlay(void);
 extern bool note4_agent_set_mode(const char *mode_str);
 #endif
 #if CONFIG_MUSE_ENABLED
@@ -5086,6 +5088,9 @@ static cJSON *on_ws_command(
         return async;
     }
     if (strcmp(command, "display.show_animation") == 0) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        note4_agent_clear_overlay();
+#endif
         led_status_show_animation();
         cJSON *result = cJSON_CreateObject();
         cJSON_AddBoolToObject(result, "ok", true);
@@ -5098,17 +5103,20 @@ static cJSON *on_ws_command(
     }
 #endif
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    if (strcmp(command, "display.show_text") == 0) {
-        const char *text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "text"));
+    if (strcmp(command, "display.show_markdown") == 0 ||
+        strcmp(command, "display.show_text") == 0) {
+        const char *text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "markdown"));
+        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "md"));
+        if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "text"));
         if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "content"));
         if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "message"));
         if (!text_v) text_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "body"));
         const char *title_v = cJSON_GetStringValue(cJSON_GetObjectItem(params, "title"));
         const bool save_m = cJSON_IsTrue(cJSON_GetObjectItem(params, "save_memo"));
         if (!text_v || !text_v[0]) {
-            return command_error("invalid_args", "missing required parameter: text");
+            return command_error("invalid_args", "missing required parameter: markdown or text");
         }
-        note4_agent_show_text(title_v, text_v, save_m);
+        note4_agent_show_markdown(title_v, text_v, save_m);
         cJSON *res = cJSON_CreateObject();
         cJSON_AddBoolToObject(res, "ok", true);
         return res;

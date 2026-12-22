@@ -53,17 +53,23 @@ void note4_canvas_progress_bar(note4_canvas_t *c, int x, int y, int w, int h, in
 /* UTF-8 decoding & glyph width / drawing (ASCII + CJK via muse_font_cjk_16) */
 uint32_t note4_utf8_next(const char *s, size_t rem, size_t *out_consumed);
 int note4_font_codepoint_width(uint32_t cp, int scale);
+int note4_font_codepoint_styled_width(uint32_t cp, int scale, bool bold);
 int note4_font_char_width(char ch, int scale);
 int note4_font_text_n_width(const char *text, size_t len, int scale);
+int note4_font_text_n_styled_width(const char *text, size_t len, int scale, bool bold);
 int note4_font_text_width(const char *text, int scale);
 int note4_font_line_height(int scale);
 
 int note4_canvas_draw_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
                                 int scale, bool inverted);
+int note4_canvas_draw_codepoint_styled(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                       int scale, bool bold, bool inverted);
 void note4_canvas_draw_char(note4_canvas_t *c, int x, int y, char ch,
                             int scale, bool inverted);
 void note4_canvas_draw_text_n(note4_canvas_t *c, int x, int y, const char *text,
                               size_t len, int scale, bool inverted);
+int note4_canvas_draw_text_n_styled(note4_canvas_t *c, int x, int y, const char *text,
+                                    size_t len, int scale, bool bold, bool inverted);
 void note4_canvas_draw_text(note4_canvas_t *c, int x, int y, const char *text,
                             int scale, bool inverted);
 void note4_canvas_draw_text_clipped(note4_canvas_t *c, int x, int y,

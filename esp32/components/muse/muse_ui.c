@@ -2729,8 +2729,8 @@ static void build_screen(void)
     /* The 128 px avatar ends at y=159; Japanese captions start at y=164. */
     s_big_y = -25;
 #elif CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    /* Keep 200x200 1:1 square Muse clear of top header and bottom transcript card */
-    s_big_y = (s_h > s_w) ? -24 : -8;
+    /* Keep 1:1 square Muse (160px landscape / 192px vertical) clear of top header & bottom bar */
+    s_big_y = (s_h > s_w) ? -20 : -4;
 #endif
 
     /* The avatar face's picture: under everything on the face,
@@ -5453,12 +5453,12 @@ esp_err_t muse_ui_start(void)
         s_dy = 0;
     }
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    /* Always use compact 1:1 200x200 (5x integer grid) Pixel Muse in both
-     * 400x300 landscape and 300x400 vertical orientations. */
+    /* MUSE_PX_W is 64: allocate strip buffers for max 192x192 (3x grid in 300x400 vertical)
+     * and shrink active canvas to 160x160 in 400x300 horizontal after build_screen(). */
     s_small = true;
     s_tall = (s_h > s_w);
     s_long = false;
-    s_canvas_px = MUSE_PX_W * 5;
+    s_canvas_px = MUSE_PX_W * 3;
     s_dy = 0;
 #endif
 
@@ -5512,6 +5512,13 @@ esp_err_t muse_ui_start(void)
     muse_theme_lvgl_init();
     muse_pixel_set_background(muse_theme_background());
     build_screen();
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    s_canvas_px = (s_h > s_w) ? (MUSE_PX_W * 3) : 160;
+    s_big_y = (s_h > s_w) ? -20 : -4;
+    s_muse_y = s_big_y;
+    set_canvas_px(s_canvas_px);
+    if (s_canvas) lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_big_y);
+#endif
     if (s_home && s_status) {   /* the Status page is the home's */
         muse_status_build(s_status);
     }
@@ -5913,8 +5920,10 @@ void muse_ui_note4_on_resize(int new_w, int new_h)
     s_small = true;
     s_tall = (s_h > s_w);
     s_long = false;
-    s_big_y = (s_h > s_w) ? -24 : -8;
+    s_canvas_px = (s_h > s_w) ? (MUSE_PX_W * 3) : 160;
+    s_big_y = (s_h > s_w) ? -20 : -4;
     s_muse_y = s_big_y;
+    set_canvas_px(s_canvas_px);
 
     muse_mic_ring_init(s_w, s_h, muse_board->round, muse_board->corner_px);
     muse_turn_dot_init(s_w, s_h, muse_board->round, muse_board->corner_px);

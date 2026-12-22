@@ -110,8 +110,10 @@ void note4_companion_on_ble_subs_words(uint16_t reply_id,
                                        const char *chunk_utf8);
 void note4_companion_notify_muse_image(bool active, int duration_ms);
 
-/* Muse Agent gadget command handlers (`display.show_text` & `device.set_mode`) */
+/* Muse Agent gadget command handlers (`display.show_markdown`, `display.show_text`, `device.set_mode`) */
+bool note4_agent_show_markdown(const char *title, const char *markdown_utf8, bool save_memo);
 bool note4_agent_show_text(const char *title, const char *text, bool save_memo);
+void note4_agent_clear_overlay(void);
 bool note4_agent_set_mode(const char *mode_str);
 
 /* Legacy / HTTP Portal & CLI hooks (thread-safe) */

@@ -501,10 +501,56 @@ void note4_canvas_draw_char(note4_canvas_t *c, int x, int y, char ch,
     (void)note4_canvas_draw_codepoint(c, x, y, (unsigned char)ch, scale, inverted);
 }
 
-void note4_canvas_draw_text_n(note4_canvas_t *c, int x, int y, const char *text,
-                              size_t len, int scale, bool inverted)
+int note4_font_codepoint_styled_width(uint32_t cp, int scale, bool bold)
 {
-    if (!c || !text || len == 0) return;
+    const int base = note4_font_codepoint_width(cp, scale);
+    if (!bold || base <= 0 || cp == ' ') {
+        return base;
+    }
+    return base + 1;
+}
+
+int note4_font_text_n_styled_width(const char *text, size_t len, int scale, bool bold)
+{
+    if (!text || len == 0) return 0;
+    if (!bold) return note4_font_text_n_width(text, len, scale);
+    if (scale < 1) scale = 1;
+    int total = 0;
+    size_t pos = 0;
+    while (pos < len && text[pos] != '\0') {
+        size_t consumed = 0;
+        const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
+        if (consumed == 0) break;
+        total += note4_font_codepoint_styled_width(cp, scale, true);
+        pos += consumed;
+    }
+    return total;
+}
+
+int note4_canvas_draw_codepoint_styled(note4_canvas_t *c, int x, int y, uint32_t cp,
+                                       int scale, bool bold, bool inverted)
+{
+    if (!c) return 0;
+    if (!bold || cp == ' ') {
+        return note4_canvas_draw_codepoint(c, x, y, cp, scale, inverted);
+    }
+    if (scale < 1) scale = 1;
+    const int adv = note4_font_codepoint_styled_width(cp, scale, true);
+    if (inverted) {
+        note4_canvas_fill_rect(c, x, y, adv, 16 * scale, true);
+    }
+    (void)note4_canvas_draw_codepoint(c, x, y, cp, scale, inverted);
+    /* Second foreground strike shifted +1 px horizontally without re-filling background */
+    if (!inverted) {
+        (void)note4_canvas_draw_codepoint(c, x + 1, y, cp, scale, false);
+    }
+    return adv;
+}
+
+int note4_canvas_draw_text_n_styled(note4_canvas_t *c, int x, int y, const char *text,
+                                    size_t len, int scale, bool bold, bool inverted)
+{
+    if (!c || !text || len == 0) return 0;
     if (scale < 1) scale = 1;
     int cursor_x = x;
     size_t pos = 0;
@@ -512,9 +558,16 @@ void note4_canvas_draw_text_n(note4_canvas_t *c, int x, int y, const char *text,
         size_t consumed = 0;
         const uint32_t cp = note4_utf8_next(text + pos, len - pos, &consumed);
         if (consumed == 0) break;
-        cursor_x += note4_canvas_draw_codepoint(c, cursor_x, y, cp, scale, inverted);
+        cursor_x += note4_canvas_draw_codepoint_styled(c, cursor_x, y, cp, scale, bold, inverted);
         pos += consumed;
     }
+    return cursor_x - x;
+}
+
+void note4_canvas_draw_text_n(note4_canvas_t *c, int x, int y, const char *text,
+                              size_t len, int scale, bool inverted)
+{
+    (void)note4_canvas_draw_text_n_styled(c, x, y, text, len, scale, false, inverted);
 }
 
 void note4_canvas_draw_text(note4_canvas_t *c, int x, int y, const char *text,
@@ -591,11 +644,11 @@ const char *note4_orient_menu_hint(note4_rotation_t rot)
 const char *note4_orient_muse_hint(note4_rotation_t rot)
 {
     switch (rot & 3) {
-        case NOTE4_ROT_90:  return "OK:Talk 2x:Book | TopL+OK:Menu";
-        case NOTE4_ROT_180: return "Hold OK:Talk | 2xOK:Book | L-Up+OK:Menu";
-        case NOTE4_ROT_270: return "OK:Talk 2x:Book | BotL+OK:Menu";
+        case NOTE4_ROT_90:  return "OK:Face/Txt Hold:Talk 2x:Book";
+        case NOTE4_ROT_180: return "OK:Face/Txt | Hold:Talk | 2x:Book";
+        case NOTE4_ROT_270: return "OK:Face/Txt Hold:Talk 2x:Book";
         case NOTE4_ROT_0:
-        default:            return "Hold OK:Talk | 2xOK:Book | R-Up+OK:Menu";
+        default:            return "OK:Face/Txt | Hold:Talk | 2x:Book";
     }
 }
 

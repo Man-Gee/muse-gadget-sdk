@@ -2297,9 +2297,9 @@ static char *build_register_json(void) {
                  "is drawn. Hides the "
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
                  "avatar until display.show_animation or the Front OK button. "
-                 "For displaying text, notes, lists, or written answers "
-                 "(English or Chinese), call display.show_text instead of "
-                 "drawing an image.",
+                 "For displaying Markdown, notes, lists, tables, or written "
+                 "answers (English or Chinese), call display.show_markdown "
+                 "instead of drawing an image.",
 #elif CONFIG_HOMEHUB_LED_BACKEND_MUSE
                  "avatar until display.show_animation, a tap or the talk button. "
                  "Some Muse screens are round and cut off the corners, so keep "
@@ -2502,23 +2502,39 @@ static char *build_register_json(void) {
 
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     {
+        cJSON *md_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(md_req, "markdown",
+                              string_param("Full-screen UTF-8 Markdown document (supports #/##/### headings, "
+                                           "**bold**, `code`, fenced code blocks, bullets, - [ ] checkboxes, "
+                                           "numbered steps, > quotes, | pipe | tables, and English/Chinese)."));
+        cJSON *md_opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(md_opt, "title",
+                              string_param("Optional document H1 title if not already in `markdown`."));
+        cJSON *md_memo = cJSON_CreateObject();
+        cJSON_AddStringToObject(md_memo, "type", "boolean");
+        cJSON_AddStringToObject(md_memo, "description",
+                                "If true, also saves as the persistent Desk Sticky Memo.");
+        cJSON_AddItemToObject(md_opt, "save_memo", md_memo);
+        add_command(commands, "display.show_markdown",
+                    "Push a full-screen rich Markdown document onto the ZecTrix NOTE4 4.2-inch e-paper "
+                    "screen with crisp typographic headings, bold text, checkboxes, code blocks, tables, "
+                    "and UP/DOWN multi-page scrolling. Always prefer this over display.draw_file/draw_url "
+                    "for text, notes, lists, tables, plans, or study sheets.",
+                    md_req, md_opt);
+
         cJSON *txt_req = cJSON_CreateObject();
         cJSON_AddItemToObject(txt_req, "text",
-                              string_param("UTF-8 text (supports English and Chinese/CJK) "
-                                           "to display crisply on the 400x300 e-paper screen."));
+                              string_param("UTF-8 / Markdown text (English or Chinese) to render full-screen."));
         cJSON *txt_opt = cJSON_CreateObject();
         cJSON_AddItemToObject(txt_opt, "title",
-                              string_param("Optional short card title, e.g. 'Notes' or 'Schedule'."));
+                              string_param("Optional short heading."));
         cJSON *memo_p = cJSON_CreateObject();
         cJSON_AddStringToObject(memo_p, "type", "boolean");
         cJSON_AddStringToObject(memo_p, "description",
-                                "If true, also saves this text as the persistent Desk Sticky Memo.");
+                                "If true, also saves as the persistent Desk Sticky Memo.");
         cJSON_AddItemToObject(txt_opt, "save_memo", memo_p);
         add_command(commands, "display.show_text",
-                    "Display multi-page structured Markdown/UTF-8 text (headings, numbered steps, "
-                    "bullet lists, notes, or long answers in English or Chinese) on the ZecTrix NOTE4 "
-                    "e-paper screen with UP/DOWN page scrolling. Prefer this over display.draw_file "
-                    "and display.draw_url whenever showing text information.",
+                    "Alias for display.show_markdown accepting `text`.",
                     txt_req, txt_opt);
 
         cJSON *mode_req = cJSON_CreateObject();

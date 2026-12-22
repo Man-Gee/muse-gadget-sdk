@@ -22,6 +22,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -64,6 +65,7 @@ static const char *TAG = "board_note4";
 #define BTN_PTT_HOLD_MS         240
 #define BTN_DBLCLICK_GAP_MS     340
 #define BTN_CHORD_MENU_MS       450
+#define BTN_CHORD_RESET_MS      650
 #define BTN_REPEAT_DELAY_MS     360
 #define BTN_REPEAT_VOL_MS       180
 #define BTN_REPEAT_PAGE_MS      420
@@ -679,6 +681,32 @@ static esp_err_t read_power(muse_power_t *out)
     return ESP_OK;
 }
 
+static void note4_trigger_soft_reset(void)
+{
+    set_speaker_pa_hw(false);
+    /* Keep battery rail latched HIGH across esp_restart() so battery power stays on */
+    hold_pin(NOTE4_PIN_VBAT_LATCH, 1);
+    set_status_led(true);
+    ESP_LOGW(TAG, "UP+DOWN reset chord held -> restarting ZecTrix NOTE4");
+    esp_restart();
+}
+
+static void note4_reset_chord_watchdog_cb(void *arg)
+{
+    (void)arg;
+    static uint8_t s_up_dn_ticks = 0;
+    const bool up_low = (gpio_get_level(NOTE4_PIN_BTN_UP) == 0);
+    const bool dn_low = (gpio_get_level(NOTE4_PIN_BTN_DOWN) == 0);
+    const bool ok_hi  = (gpio_get_level(NOTE4_PIN_BTN_OK) != 0);
+    if (up_low && dn_low && ok_hi) {
+        if (++s_up_dn_ticks >= 8) {
+            note4_trigger_soft_reset();
+        }
+    } else {
+        s_up_dn_ticks = 0;
+    }
+}
+
 static esp_err_t board_init(void)
 {
     const gpio_config_t out_pins = {
@@ -740,6 +768,22 @@ static esp_err_t board_init(void)
 #if CONFIG_NOTE4_FEATURE_NFC_PORTAL
     (void)note4_nfc_init(s_i2c, s_i2c_lock);
 #endif
+
+    /* Independent internal-SRAM timer watchdog so holding UP + DOWN (~0.8 s)
+     * resets the device reliably even if an application/UI task ever stalls. */
+    static esp_timer_handle_t s_reset_watch_timer = NULL;
+    if (!s_reset_watch_timer) {
+        const esp_timer_create_args_t rst_args = {
+            .callback = note4_reset_chord_watchdog_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "note4_rst_wd",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&rst_args, &s_reset_watch_timer) == ESP_OK) {
+            (void)esp_timer_start_periodic(s_reset_watch_timer, 100ULL * 1000ULL);
+        }
+    }
 
     return ESP_OK;
 }
@@ -855,6 +899,9 @@ static bool s_chord_active = false;
 static bool s_chord_fired = false;
 static int64_t s_chord_start_ms = 0;
 
+static bool s_reset_chord_active = false;
+static int64_t s_reset_chord_start_ms = 0;
+
 static bool s_ptt_active = false;
 static bool s_ok_waiting_second = false;
 static bool s_ok_double_armed = false;
@@ -946,6 +993,31 @@ static unsigned poll_buttons(void)
     const int64_t up_held = swap_side_btns ? p18_held : p39_held;
     const bool dn_just_dn = swap_side_btns ? p39_dn : p18_dn;
     const int64_t dn_held = swap_side_btns ? p39_held : p18_held;
+
+    /* 0. Hold UP + DOWN Chord (without OK) -> Clean Device Reset (650 ms) */
+    if (!s_btn_ok.stable_pressed && !s_btn_ok.raw_last &&
+        s_btn_gpio39.stable_pressed && s_btn_gpio18.stable_pressed) {
+        if (!s_reset_chord_active) {
+            s_reset_chord_active = true;
+            s_reset_chord_start_ms = now_ms;
+            s_btn_gpio39.repeat_fired = true;
+            s_btn_gpio18.repeat_fired = true;
+            set_status_led(true);
+        }
+        if ((now_ms - s_reset_chord_start_ms) >= BTN_CHORD_RESET_MS) {
+            note4_trigger_soft_reset();
+        }
+        return muse_edges;
+    }
+    if (s_reset_chord_active) {
+        s_btn_gpio39.repeat_fired = true;
+        s_btn_gpio18.repeat_fired = true;
+        if (!s_btn_gpio39.stable_pressed && !s_btn_gpio18.stable_pressed) {
+            s_reset_chord_active = false;
+            set_status_led(false);
+        }
+        return muse_edges;
+    }
 
     /* 1. Hold UP + OK Chord -> Unified Menu (consistent across Muse & eBook modes) */
     if (s_btn_ok.stable_pressed && btn_up->stable_pressed) {
@@ -1116,7 +1188,7 @@ static const muse_board_t s_board = {
     .talk_button = "Front OK",
     .aux_button = "Side Up/Down",
     .wake_button = "Front OK",
-    .power_button = "Menu -> Power Off",
+    .power_button = "UP+DN:Reset | Menu:Power Off",
     .talk_hint = { LV_ALIGN_BOTTOM_MID, 0, -6 },
     .frame_ms = 100,
     .init = board_init,

@@ -211,10 +211,10 @@ bool s_muse_dirty = true;
 volatile bool s_muse_image_active = false;
 volatile int64_t s_muse_image_until_ms = 0;
 
-/* Agent `display.show_text` Info Card state */
+/* Agent `display.show_markdown` / `display.show_text` Full-Screen Rich Markdown state */
 std::string s_info_title;
-std::string s_info_body;
-std::vector<size_t> s_info_pages;
+std::string s_info_raw_md;
+note4::MdDocumentLayout s_md_doc;
 size_t s_info_page_idx = 0;
 
 /* eBook Reader state */
@@ -539,17 +539,14 @@ note4::PageMetrics CurrentReaderMetrics()
     return m;
 }
 
-note4::PageMetrics CurrentInfoCardMetrics()
+void CurrentFullScreenMdArea(int *out_w, int *out_h)
 {
-    note4::PageMetrics m;
     note4_canvas_set_rotation(s_comp_canvas, s_rotation);
     const int cw = note4_canvas_width(s_comp_canvas);
     const int ch = note4_canvas_height(s_comp_canvas);
-    m.font_scale = 1;
-    m.max_width_px = cw - 16;
-    const int usable_h = ch - 22 - 22 - 6;
-    m.max_lines = std::max(1, usable_h / note4_font_line_height(1));
-    return m;
+    /* True full-screen Markdown canvas: 6 px top margin down to 18 px micro-footer */
+    *out_w = cw - 16;
+    *out_h = ch - 6 - 19;
 }
 
 note4::PageMetrics CurrentChatMetricsLocked(int top_y, int bottom_limit)
@@ -565,10 +562,13 @@ note4::PageMetrics CurrentChatMetricsLocked(int top_y, int bottom_limit)
 
 void ReflowInfoCard()
 {
-    const note4::PageMetrics m = CurrentInfoCardMetrics();
-    note4::PaginateChapter(s_info_body, m, &s_info_pages);
-    if (s_info_page_idx >= s_info_pages.size()) {
-        s_info_page_idx = s_info_pages.empty() ? 0 : (s_info_pages.size() - 1);
+    int md_w = 384;
+    int md_h = 275;
+    CurrentFullScreenMdArea(&md_w, &md_h);
+    note4::LayoutRichMarkdown(s_info_raw_md.data(), s_info_raw_md.size(),
+                              md_w, md_h, &s_md_doc);
+    if (s_info_page_idx >= s_md_doc.pages.size()) {
+        s_info_page_idx = s_md_doc.pages.empty() ? 0 : (s_md_doc.pages.size() - 1);
     }
 }
 
@@ -1102,8 +1102,8 @@ void RenderMuseTranscriptView(note4_canvas_t *c)
             y += 20;
         } else {
             const char *vol_hint = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270)
-                ? "Side L/R: Scroll / Vol | Hold OK: Talk"
-                : "Side Up/Down: Scroll / Vol | Hold OK: Talk";
+                ? "OK:FACE/TEXT | 2xOK:Book | Hold OK:Talk"
+                : "OK: FACE/TEXT | 2xOK: eBook | Hold OK: Talk";
             note4_canvas_draw_text_clipped(c, 10, y, vol_hint, cw - 20, 1, false);
             y += 20;
         }
@@ -1178,9 +1178,9 @@ void RenderMuseTranscriptView(note4_canvas_t *c)
                       static_cast<unsigned>(s_chat_page_idx + 1),
                       static_cast<unsigned>(total_pages));
         const bool portrait = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270);
-        const char *hint = vol_toast
-            ? (portrait ? "L/R:Vol OK:Scroll" : "Up/Dn:Vol | OK:Scroll")
-            : (portrait ? "L/R:Scroll OK:Vol" : "Up/Dn:Scroll | OK:Vol");
+        const char *hint = portrait
+            ? "L/R:Pg OK:Face 2x:Bk"
+            : "Up/Dn:Page | OK:Face | 2x:Book";
         const int permille = static_cast<int>(((s_chat_page_idx + 1) * 1000) / total_pages);
         DrawBottomFooter(c, pg_lbl, hint, permille);
     } else {
@@ -1190,39 +1190,51 @@ void RenderMuseTranscriptView(note4_canvas_t *c)
 void RenderAgentInfoCard(note4_canvas_t *c)
 {
     note4_canvas_clear(c, true);
-    DrawTopHeader(c, s_info_title.empty() ? "Muse Info" : s_info_title.c_str());
+    const int cw = note4_canvas_width(c);
+    const int ch = note4_canvas_height(c);
+    const int md_w = cw - 16;
+    const int md_h = ch - 6 - 19;
 
-    const note4::PageMetrics m = CurrentInfoCardMetrics();
-    if (s_info_pages.empty()) {
-        ReflowInfoCard();
-    }
-    const size_t total_pages = std::max<size_t>(1, s_info_pages.size());
-    if (s_info_page_idx >= total_pages) s_info_page_idx = total_pages - 1;
-
-    std::vector<note4::TextLineSpan> lines;
-    note4::WrapSinglePage(s_info_body, s_info_pages[s_info_page_idx], m, &lines);
-
-    int y = 24;
-    const int lh = note4_font_line_height(1);
-    for (const auto &ln : lines) {
-        if (ln.length > 0) {
-            note4_canvas_draw_text_n(c, 8, y,
-                                     s_info_body.data() + ln.start_offset,
-                                     ln.length, 1, false);
-        }
-        y += lh;
+    if (s_md_doc.pages.empty() ||
+        s_md_doc.layout_width_px != md_w ||
+        s_md_doc.layout_height_px != md_h) {
+        note4::LayoutRichMarkdown(s_info_raw_md.data(), s_info_raw_md.size(),
+                                  md_w, md_h, &s_md_doc);
     }
 
-    char pg_lbl[32];
-    std::snprintf(pg_lbl, sizeof(pg_lbl), "Pg %u/%u",
-                  static_cast<unsigned>(s_info_page_idx + 1),
-                  static_cast<unsigned>(total_pages));
+    const size_t total_pages = std::max<size_t>(1, s_md_doc.pages.size());
+    if (s_info_page_idx >= total_pages) {
+        s_info_page_idx = total_pages - 1;
+    }
+
+    /* Full-screen Markdown body starting right at y=6 with zero wasted top header bar */
+    note4::RenderRichMarkdownPage(c, s_md_doc, s_info_page_idx, 8, 6, md_w);
+
+    /* Sleek 18 px bottom status micro-bar */
+    const int fy = ch - 18;
+    note4_canvas_hline(c, 0, fy, cw, true);
     const bool portrait = (s_rotation == NOTE4_ROT_90 || s_rotation == NOTE4_ROT_270);
-    const char *hint = (total_pages > 1)
-        ? (portrait ? "L/R:Scroll OK:Close" : "Up/Dn:Scroll | OK:Close")
-        : "Front OK: Close";
-    const int permille = static_cast<int>(((s_info_page_idx + 1) * 1000) / total_pages);
-    DrawBottomFooter(c, pg_lbl, hint, permille);
+    if (total_pages > 1) {
+        char pg_lbl[24];
+        std::snprintf(pg_lbl, sizeof(pg_lbl), "Pg %u/%u",
+                      static_cast<unsigned>(s_info_page_idx + 1),
+                      static_cast<unsigned>(total_pages));
+        note4_canvas_draw_text(c, 6, fy + 1, pg_lbl, 1, false);
+        const char *hint = portrait ? "L/R:Page OK:Exit" : "Up/Dn:Page | OK:Exit";
+        const int hw = note4_font_text_width(hint, 1);
+        const int hx = std::max(72, cw - hw - 6);
+        note4_canvas_draw_text_clipped(c, hx, fy + 1, hint, cw - hx - 4, 1, false);
+        const int bx = 6 + note4_font_text_width(pg_lbl, 1) + 8;
+        const int bw = hx - bx - 8;
+        if (bw >= 24) {
+            const int permille = static_cast<int>(((s_info_page_idx + 1) * 1000) / total_pages);
+            note4_canvas_progress_bar(c, bx, fy + 6, bw, 6, permille);
+        }
+    } else {
+        const char *hint = portrait ? "OK:Exit | Hold OK:Talk" : "OK: Exit  |  Hold OK: Talk";
+        const int hw = note4_font_text_width(hint, 1);
+        note4_canvas_draw_text(c, std::max(6, cw - hw - 6), fy + 1, hint, 1, false);
+    }
 }
 
 void RenderVolumeAdjustOverlay(note4_canvas_t *c)
@@ -1767,7 +1779,7 @@ extern "C" void note4_companion_set_rotation(note4_rotation_t rot, bool refresh_
     if (s_book.IsOpen()) {
         s_pending_reflow_chapter = true;
     }
-    if (!s_info_body.empty()) {
+    if (!s_info_raw_md.empty()) {
         ReflowInfoCard();
     }
     if (changed && s_rot_cb) {
@@ -1847,10 +1859,11 @@ extern "C" bool note4_companion_is_native_menu_active(void)
 
 extern "C" bool note4_companion_wants_immediate_ok(void)
 {
-    /* Only discrete overlays intercept single-click OK immediately; when an agent image
-     * or TEXT conversation view is shown, OK stays unblocked so holding OK starts PTT
-     * while a single tap dismisses the image or toggles quick volume adjust in TEXT view. */
-    return s_overlay != OverlayView::kNone;
+    /* Menus & dialogs intercept single-click OK immediately. On primary Muse views
+     * and Full-Screen Markdown (`kAgentInfoCard`), OK stays unblocked so Hold OK
+     * starts Push-to-Talk, 2x OK switches Muse <-> eBook, and 1x OK switches FACE <-> TEXT
+     * (or exits the Markdown/Image screen). */
+    return s_overlay != OverlayView::kNone && s_overlay != OverlayView::kAgentInfoCard;
 }
 
 extern "C" bool note4_companion_is_menu_open(void)
@@ -1875,7 +1888,7 @@ extern "C" bool note4_companion_is_menu_open(void)
 extern "C" bool note4_companion_is_page_scroll_mode(void)
 {
     if (s_overlay == OverlayView::kAgentInfoCard) {
-        return s_info_pages.size() > 1;
+        return s_md_doc.pages.size() > 1;
     }
     if (s_overlay != OverlayView::kNone) {
         return false;
@@ -2389,9 +2402,11 @@ extern "C" void note4_companion_poll_muse_transcript(void)
     /* Handled inside note4_companion_service_worker() */
 }
 
-extern "C" bool note4_agent_show_text(const char *title, const char *text, bool save_memo)
+extern "C" bool note4_agent_show_markdown(const char *title,
+                                          const char *markdown_utf8,
+                                          bool save_memo)
 {
-    if (!text) text = "";
+    if (!markdown_utf8) markdown_utf8 = "";
     /* Safe to call from noise_ctrl_task (PSRAM stack): zero flash/SPI I/O here! */
     muse_state_set_asleep(false);
     muse_state_poke();
@@ -2401,23 +2416,48 @@ extern "C" bool note4_agent_show_text(const char *title, const char *text, bool 
     s_muse_image_until_ms = 0;
     s_pending_hide_lvgl_image = true;
 
-    s_info_title = title && title[0]
-        ? note4::NormalizeUtf8ToDisplayAscii(title, std::strlen(title), NOTE4_DO_TRANSLIT)
-        : std::string("Muse Note");
-    s_info_body = note4::FormatStructuredMarkdown(text, std::strlen(text), NOTE4_DO_TRANSLIT);
+    s_info_title = (title && title[0]) ? std::string(title) : std::string();
+    std::string combined;
+    /* Prepend `# title` onto Page 1 only when explicitly supplied and not already a `#` heading */
+    const char *lead = markdown_utf8;
+    while (*lead == ' ' || *lead == '\n' || *lead == '\r' || *lead == '\t') ++lead;
+    if (!s_info_title.empty() && *lead != '#') {
+        combined.append("# ");
+        combined.append(s_info_title);
+        combined.append("\n\n");
+    }
+    combined.append(markdown_utf8);
+    s_info_raw_md = std::move(combined);
     s_info_page_idx = 0;
     ReflowInfoCard();
 
-    if (save_memo && !s_info_body.empty()) {
-        s_memo_text = s_info_body;
+    if (save_memo && markdown_utf8[0] != '\0') {
+        s_memo_text = note4::FormatStructuredMarkdown(
+            markdown_utf8, std::strlen(markdown_utf8), NOTE4_DO_TRANSLIT);
         s_pending_memo_save = true;
     }
 
     s_primary_mode = NOTE4_MODE_MUSE;
     s_overlay = OverlayView::kAgentInfoCard;
-    RequestRenderLocked(false);
+    RequestRenderLocked(true);
     Unlock();
     return true;
+}
+
+extern "C" bool note4_agent_show_text(const char *title, const char *text, bool save_memo)
+{
+    return note4_agent_show_markdown(title, text, save_memo);
+}
+
+extern "C" void note4_agent_clear_overlay(void)
+{
+    Lock();
+    if (s_overlay == OverlayView::kAgentInfoCard) {
+        s_overlay = OverlayView::kNone;
+        s_muse_dirty = true;
+        RequestReturnToActiveScreenLocked(true);
+    }
+    Unlock();
 }
 
 extern "C" bool note4_agent_set_mode(const char *mode_str)
@@ -2657,7 +2697,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
             }
 
             case OverlayView::kAgentInfoCard: {
-                const size_t total = std::max<size_t>(1, s_info_pages.size());
+                const size_t total = std::max<size_t>(1, s_md_doc.pages.size());
                 if (ev == NOTE4_EV_OK_CLICK) {
                     s_overlay = OverlayView::kNone;
                     s_muse_dirty = true;
@@ -2855,47 +2895,48 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
 
     /* 6. Primary Muse Mode:
      * - If native Muse LVGL menu or BLE setup confirm is active, pass keys through (`return false`).
-     * - In multi-page TEXT conversation view: UP/DOWN scrolls through past turns & long structured
-     *   responses, while single-clicking OK toggles the inline Volume Bar toast for quick volume tweaks!
-     * - Otherwise (FACE mode or 1-page TEXT view): UP/DOWN adjusts speaker volume with live Volume Bar. */
+     * - Single-press OK: switches directly between `FACE` and `TEXT` layouts!
+     *   (Double-press OK switches `Muse <-> eBook`; Hold OK talks to Muse.)
+     * - UP/DOWN: scrolls pages in multi-page TEXT conversation history, or adjusts volume
+     *   with the live Volume Bar in FACE mode and 1-page TEXT view. */
     SyncNativeMuseMenuFlag();
     if (s_native_muse_menu_active || !MusePairedReady()) {
         Unlock();
         return false;
     }
 
+    if (ev == NOTE4_EV_OK_CLICK) {
+        s_muse_transcript_screen = !s_muse_transcript_screen;
+        s_vol_toast_until_ms = 0;
+        SyncMuseCaptionPageSize();
+        s_pending_prefs_save = true;
+        s_chat_doc_dirty = true;
+        s_muse_dirty = true;
+        RequestReturnToActiveScreenLocked(true);
+        Unlock();
+        return true;
+    }
+
     if (s_muse_transcript_screen && s_chat_pages.size() > 1) {
-        const int64_t now_ms = esp_timer_get_time() / 1000LL;
-        const bool vol_mode = (s_vol_toast_until_ms > 0 && now_ms < s_vol_toast_until_ms);
-        if (ev == NOTE4_EV_OK_CLICK) {
-            s_vol_toast_until_ms = vol_mode ? 0 : (now_ms + 4000);
-            s_chat_doc_dirty = true;
-            s_muse_dirty = true;
-            RequestRenderLocked(false);
+        if (ev == NOTE4_EV_UP_STEP) {
+            if (s_chat_page_idx > 0) {
+                s_chat_page_idx--;
+                s_chat_user_scrolled = true;
+                RequestRenderLocked(false);
+            }
             Unlock();
             return true;
         }
-        if (!vol_mode) {
-            if (ev == NOTE4_EV_UP_STEP) {
-                if (s_chat_page_idx > 0) {
-                    s_chat_page_idx--;
-                    s_chat_user_scrolled = true;
-                    RequestRenderLocked(false);
+        if (ev == NOTE4_EV_DOWN_STEP) {
+            if (s_chat_page_idx + 1 < s_chat_pages.size()) {
+                s_chat_page_idx++;
+                if (s_chat_page_idx + 1 >= s_chat_pages.size()) {
+                    s_chat_user_scrolled = false;
                 }
-                Unlock();
-                return true;
+                RequestRenderLocked(false);
             }
-            if (ev == NOTE4_EV_DOWN_STEP) {
-                if (s_chat_page_idx + 1 < s_chat_pages.size()) {
-                    s_chat_page_idx++;
-                    if (s_chat_page_idx + 1 >= s_chat_pages.size()) {
-                        s_chat_user_scrolled = false;
-                    }
-                    RequestRenderLocked(false);
-                }
-                Unlock();
-                return true;
-            }
+            Unlock();
+            return true;
         }
     }
 

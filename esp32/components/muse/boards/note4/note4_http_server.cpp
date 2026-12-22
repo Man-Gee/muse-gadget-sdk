@@ -161,11 +161,12 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
         </div>
         <img class="screen" id="epdImg" src="/api/screen.bmp" alt="E-paper preview">
         <p class="muted" style="margin:10px 0 0 0">
-          Buttons on NOTE4: <strong>UP</strong> on Home opens Reader &middot;
-          <strong>Hold UP</strong> rotates 0/90/180/270&deg; &middot;
-          <strong>Hold DOWN (1.2s)</strong> toggles 1&times;/2&times; font &middot;
-          <strong>Hold DOWN (3s)</strong> powers off &middot;
-          <strong>Hold OK</strong> in Muse mode talks via ES8311 mic.
+          Buttons on NOTE4: <strong>OK</strong> switches FACE &harr; TEXT &middot;
+          <strong>2&times; OK</strong> switches Muse &harr; eBook &middot;
+          <strong>Hold OK</strong> talks via mic &middot;
+          <strong>UP / DOWN</strong> adjusts volume or scrolls pages &middot;
+          <strong>Hold UP + OK</strong> opens Menu &middot;
+          <strong>Hold UP + DOWN</strong> resets device.
         </p>
       </div>
     </div>
