@@ -120,6 +120,8 @@ extern void note4_companion_notify_muse_image(bool active, int duration_ms);
 extern void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h);
 extern void note4_board_notify_sleep_state(bool sleeping_drawn);
 extern bool note4_companion_is_text_layout(void);
+extern bool note4_companion_enter_sleep_standby(void);
+bool muse_ui_note4_avatar_dither_box(int *x0, int *y0, int *x1, int *y1);
 extern bool note4_companion_should_show_user_transcript(void);
 extern bool note4_companion_should_show_agent_transcript(void);
 extern bool note4_companion_get_face_caption(const char *live_muse_caption,
@@ -2742,8 +2744,8 @@ static void build_screen(void)
     /* The 128 px avatar ends at y=159; Japanese captions start at y=164. */
     s_big_y = -25;
 #elif CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    /* Keep 1:1 square Muse (160px landscape / 192px vertical) clear of top header & bottom bar */
-    s_big_y = (s_h > s_w) ? -20 : -4;
+    /* Keep exact 2x/3x integer Pixel Muse (128px landscape / 192px vertical) clear of header & caption */
+    s_big_y = (s_h > s_w) ? -22 : -18;
 #endif
 
     /* The avatar face's picture: under everything on the face,
@@ -3907,13 +3909,18 @@ static bool update_sleep(void)
         muse_menu_close();
         drop_held_touch();
         prompt_hidden();
+        if (note4_companion_enter_sleep_standby()) {
+            s_dark = true;
+            s_note4_sleep_drawn = true;
+            return true;
+        }
         muse_pixel_set_sleeping(true);
         s_shown_name = NULL;
         s_dark = true;
         s_note4_sleep_drawn = false;
         if (s_canvas) lv_obj_invalidate(s_canvas);
         if (s_state_lbl) lv_obj_invalidate(s_state_lbl);
-        return false;   /* allow this single frame_tick_body pass to draw sleeping Muse */
+        return false;   /* fallback when unpaired: draw sleeping Muse on LVGL */
     }
     if (asleep && s_dark) {
         if (!s_note4_sleep_drawn) {
@@ -5560,8 +5567,8 @@ esp_err_t muse_ui_start(void)
     muse_pixel_set_background(muse_theme_background());
     build_screen();
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    s_canvas_px = (s_h > s_w) ? (MUSE_PX_W * 3) : 160;
-    s_big_y = (s_h > s_w) ? -20 : -4;
+    s_canvas_px = (s_h > s_w) ? (MUSE_PX_W * 3) : (MUSE_PX_W * 2);
+    s_big_y = (s_h > s_w) ? -22 : -18;
     s_muse_y = s_big_y;
     set_canvas_px(s_canvas_px);
     if (s_canvas) lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_big_y);
@@ -5963,8 +5970,8 @@ void muse_ui_note4_on_resize(int new_w, int new_h)
     s_small = true;
     s_tall = (s_h > s_w);
     s_long = false;
-    s_canvas_px = (s_h > s_w) ? (MUSE_PX_W * 3) : 160;
-    s_big_y = (s_h > s_w) ? -20 : -4;
+    s_canvas_px = (s_h > s_w) ? (MUSE_PX_W * 3) : (MUSE_PX_W * 2);
+    s_big_y = (s_h > s_w) ? -22 : -18;
     s_muse_y = s_big_y;
     set_canvas_px(s_canvas_px);
 
@@ -6001,5 +6008,54 @@ void muse_ui_note4_on_resize(int new_w, int new_h)
         lv_obj_set_width(s_pair, s_w - 8);
         lv_obj_center(s_pair);
     }
+}
+
+bool muse_ui_note4_avatar_dither_box(int *x0, int *y0, int *x1, int *y1)
+{
+    if (!x0 || !y0 || !x1 || !y1 || !s_ready) {
+        return false;
+    }
+    if (muse_menu_is_open() || atomic_load(&s_card_shown) ||
+        (s_pair && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN))) {
+        return false;
+    }
+    if (s_image_dsc.data && s_image && !lv_obj_has_flag(s_image, LV_OBJ_FLAG_HIDDEN)) {
+        *x0 = 0;
+        *y0 = 0;
+        *x1 = s_w - 1;
+        *y1 = s_h - 1;
+        return true;
+    }
+    if (!s_canvas || lv_obj_has_flag(s_canvas, LV_OBJ_FLAG_HIDDEN)) {
+        return false;
+    }
+    lv_area_t a;
+    lv_obj_get_coords(s_canvas, &a);
+    int bx0 = a.x1;
+    int by0 = a.y1;
+    int bx1 = a.x2;
+    int by1 = a.y2;
+    if (s_caption_lbl && !lv_obj_has_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN)) {
+        lv_area_t ca;
+        lv_obj_get_coords(s_caption_lbl, &ca);
+        if (by1 >= ca.y1) {
+            by1 = ca.y1 - 1;
+        }
+    }
+    if (s_volume_hint && !lv_obj_has_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN)) {
+        lv_area_t va;
+        lv_obj_get_coords(s_volume_hint, &va);
+        if (bx1 >= va.x1 && by1 >= va.y1 && by0 <= va.y2) {
+            bx1 = va.x1 - 1;
+        }
+    }
+    if (bx1 < bx0 || by1 < by0) {
+        return false;
+    }
+    *x0 = bx0;
+    *y0 = by0;
+    *x1 = bx1;
+    *y1 = by1;
+    return true;
 }
 #endif

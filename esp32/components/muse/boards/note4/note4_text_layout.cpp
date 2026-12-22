@@ -360,6 +360,35 @@ std::string FormatStructuredMarkdown(const char *utf8,
     }
     StripHatchWidgetMarkers(&norm);
 
+    /* Unwrap multi-line inline `code` spans (outside ``` fences) so pre-wrapped captions
+     * like `title: "Markdown\nTest"` never leak raw backticks on the FACE screen */
+    {
+        std::string cleaned;
+        cleaned.reserve(norm.size());
+        size_t k = 0;
+        bool fence = false;
+        while (k < norm.size()) {
+            if (k + 2 < norm.size() && norm[k] == '`' && norm[k + 1] == '`' && norm[k + 2] == '`') {
+                fence = !fence;
+                cleaned.append("```");
+                k += 3;
+                continue;
+            }
+            if (!fence && norm[k] == '`' && (k + 1 >= norm.size() || norm[k + 1] != '`')) {
+                const size_t close = norm.find('`', k + 1);
+                if (close != std::string::npos && close > k + 1 && (close - k) <= 160 &&
+                    norm.compare(k + 1, std::min<size_t>(3, close - k - 1), "```") != 0) {
+                    cleaned.append(norm, k + 1, close - (k + 1));
+                    k = close + 1;
+                    continue;
+                }
+            }
+            cleaned.push_back(norm[k]);
+            ++k;
+        }
+        norm.swap(cleaned);
+    }
+
     std::string out;
     out.reserve(norm.size() + 32);
     bool in_fence = false;
@@ -703,11 +732,14 @@ std::vector<MdInlineRun> ParseInlineRuns(const std::string &src, bool force_bold
     return runs;
 }
 
+constexpr int kInlineCodeChromePx = 8; /* 1px outer L + 3px inner L + text + 3px inner R + 1px outer R */
+
 struct StyledAtom {
     std::string utf8;
     int width_px = 0;
     bool bold = false;
     bool code = false;
+    bool has_pill_chrome = false;
     bool is_space = false;
     bool is_cjk = false;
 };
@@ -715,9 +747,9 @@ struct StyledAtom {
 int MeasureRunWidth(const MdInlineRun &r, note4_font_role_t base_role)
 {
     const note4_font_role_t role = r.code ? NOTE4_FONT_UI_MONO : base_role;
-    int w = note4_font_role_text_n_width(role, r.text.data(), r.text.size(), r.bold);
+    int w = note4_font_role_text_n_width(role, r.text.data(), r.text.size(), r.code ? false : r.bold);
     if (r.code && !r.text.empty()) {
-        w += 8; /* 4 px padding left + right inside rounded code pill */
+        w += kInlineCodeChromePx;
     }
     return w;
 }
@@ -728,22 +760,22 @@ std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs,
     std::vector<StyledAtom> atoms;
     for (const auto &r : runs) {
         const note4_font_role_t role = r.code ? NOTE4_FONT_UI_MONO : base_role;
+        const bool eff_bold = r.code ? false : r.bold;
         if (r.code) {
             const int full_w = MeasureRunWidth(r, base_role);
-            if (full_w <= 220) {
-                atoms.push_back({r.text, full_w, r.bold, true, false, false});
+            if (full_w <= 160) {
+                atoms.push_back({r.text, full_w, false, true, true, false, false});
                 continue;
             }
         }
         size_t pos = 0;
         const size_t n = r.text.size();
         std::string word_buf;
-        int word_w = 0;
         auto flush_word = [&]() {
             if (!word_buf.empty()) {
-                atoms.push_back({word_buf, word_w + (r.code ? 8 : 0), r.bold, r.code, false, false});
+                const int ww = note4_font_role_text_n_width(role, word_buf.data(), word_buf.size(), eff_bold);
+                atoms.push_back({word_buf, ww, eff_bold, r.code, false, false, false});
                 word_buf.clear();
-                word_w = 0;
             }
         };
 
@@ -751,21 +783,19 @@ std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs,
             size_t consumed = 0;
             const uint32_t cp = note4_utf8_next(r.text.data() + pos, n - pos, &consumed);
             if (consumed == 0) break;
-            const int cp_w = note4_font_role_codepoint_width(role, cp, r.bold);
+            const int cp_w = note4_font_role_codepoint_width(role, cp, eff_bold);
 
             if (cp == ' ') {
                 flush_word();
-                atoms.push_back({" ", cp_w, r.bold, false, true, false});
+                atoms.push_back({" ", cp_w, eff_bold, r.code, false, true, false});
             } else if (IsCjkBreakable(cp)) {
                 flush_word();
-                atoms.push_back({r.text.substr(pos, consumed), cp_w, r.bold, r.code, false, true});
+                atoms.push_back({r.text.substr(pos, consumed), cp_w, eff_bold, r.code, false, false, true});
             } else if (cp == '-' && !word_buf.empty()) {
                 word_buf.append(r.text, pos, consumed);
-                word_w += cp_w;
                 flush_word();
             } else {
                 word_buf.append(r.text, pos, consumed);
-                word_w += cp_w;
             }
             pos += consumed;
         }
@@ -777,8 +807,8 @@ std::vector<StyledAtom> TokenizeRuns(const std::vector<MdInlineRun> &runs,
 void AppendAtomToLineRuns(std::vector<MdInlineRun> *line_runs, const StyledAtom &a)
 {
     if (!line_runs->empty() &&
-        !a.code && !line_runs->back().code &&
-        line_runs->back().bold == a.bold) {
+        line_runs->back().code == a.code &&
+        (a.code || line_runs->back().bold == a.bold)) {
         line_runs->back().text.append(a.utf8);
     } else {
         line_runs->push_back({a.utf8, a.bold, a.code});
@@ -801,7 +831,7 @@ std::vector<std::vector<MdInlineRun>> WrapStyledRuns(const std::vector<MdInlineR
     int cur_w = 0;
 
     auto push_line = [&]() {
-        while (!cur_runs.empty() && !cur_runs.back().code &&
+        while (!cur_runs.empty() &&
                !cur_runs.back().text.empty() && cur_runs.back().text.back() == ' ') {
             cur_runs.back().text.pop_back();
             if (cur_runs.back().text.empty()) cur_runs.pop_back();
@@ -816,33 +846,39 @@ std::vector<std::vector<MdInlineRun>> WrapStyledRuns(const std::vector<MdInlineR
         if (a.is_space && cur_w == 0) {
             continue;
         }
-        if (cur_w > 0 && cur_w + a.width_px > avail_w) {
+        const bool continuing_code = !cur_runs.empty() && cur_runs.back().code && a.code;
+        const int chrome_extra = (a.code && !a.has_pill_chrome && !continuing_code) ? kInlineCodeChromePx : 0;
+        const int eff_atom_w = a.width_px + chrome_extra;
+
+        if (cur_w > 0 && cur_w + eff_atom_w > avail_w) {
             push_line();
             if (a.is_space) continue;
         }
 
-        if (a.width_px <= avail_w) {
+        const bool cont_after = !cur_runs.empty() && cur_runs.back().code && a.code;
+        const int add_chrome = (a.code && !a.has_pill_chrome && !cont_after) ? kInlineCodeChromePx : 0;
+        if (a.width_px + add_chrome <= avail_w) {
             AppendAtomToLineRuns(&cur_runs, a);
-            cur_w += a.width_px;
+            cur_w += a.width_px + add_chrome;
         } else {
             const note4_font_role_t role = a.code ? NOTE4_FONT_UI_MONO : base_role;
+            const bool eff_bold = a.code ? false : a.bold;
             size_t p = 0;
             while (p < a.utf8.size()) {
                 size_t consumed = 0;
                 const uint32_t cp = note4_utf8_next(a.utf8.data() + p, a.utf8.size() - p, &consumed);
                 if (consumed == 0) break;
-                const int cw = note4_font_role_codepoint_width(role, cp, a.bold);
-                const int extra = (a.code && cur_w == 0) ? 8 : 0;
-                if (cur_w > 0 && cur_w + cw > avail_w) {
+                const int cw = note4_font_role_codepoint_width(role, cp, eff_bold);
+                const bool in_code_pill = !cur_runs.empty() && cur_runs.back().code && a.code;
+                const int extra = (a.code && !in_code_pill) ? kInlineCodeChromePx : 0;
+                if (cur_w > 0 && cur_w + cw + extra > avail_w) {
                     push_line();
                 }
-                StyledAtom ch_atom{a.utf8.substr(p, consumed), cw + extra, a.bold, a.code, false, false};
-                if (!cur_runs.empty() && a.code && cur_runs.back().code && cur_runs.back().bold == a.bold) {
-                    cur_runs.back().text.append(ch_atom.utf8);
-                } else {
-                    AppendAtomToLineRuns(&cur_runs, ch_atom);
-                }
-                cur_w += cw + extra;
+                const bool in_pill_now = !cur_runs.empty() && cur_runs.back().code && a.code;
+                const int final_extra = (a.code && !in_pill_now) ? kInlineCodeChromePx : 0;
+                StyledAtom ch_atom{a.utf8.substr(p, consumed), cw, eff_bold, a.code, false, false, false};
+                AppendAtomToLineRuns(&cur_runs, ch_atom);
+                cur_w += cw + final_extra;
                 p += consumed;
             }
         }
@@ -922,18 +958,40 @@ void DrawStyledRuns(note4_canvas_t *c,
                     int *out_drawn_w = nullptr)
 {
     int cur_x = x;
-    for (const auto &r : runs) {
+    for (size_t idx = 0; idx < runs.size(); ++idx) {
+        const auto &r = runs[idx];
         if (r.text.empty()) continue;
         if (r.code) {
             const int tw = note4_font_role_text_n_width(NOTE4_FONT_UI_MONO, r.text.data(), r.text.size(), false);
-            const int pill_w = tw + 8;
-            note4_canvas_round_rect(c, cur_x, y + 1, pill_w, 17, 3, !inverted);
+            const int pill_w = tw + 6;
+            note4_canvas_round_rect(c, cur_x + 1, y + 1, pill_w, 17, 3, !inverted);
             (void)note4_canvas_draw_role_text_n(
-                c, cur_x + 4, y + 1, r.text.data(), r.text.size(), NOTE4_FONT_UI_MONO, false, inverted);
-            cur_x += pill_w + 2;
+                c, cur_x + 4, y, r.text.data(), r.text.size(), NOTE4_FONT_UI_MONO, false, inverted);
+            cur_x += tw + kInlineCodeChromePx;
         } else {
-            cur_x += note4_canvas_draw_role_text_n(
-                c, cur_x, y, r.text.data(), r.text.size(), base_role, r.bold, inverted);
+            uint32_t boundary_next_cp = 0;
+            if (idx + 1 < runs.size() && !runs[idx + 1].code && !runs[idx + 1].text.empty()) {
+                size_t dummy = 0;
+                boundary_next_cp = note4_utf8_next(
+                    runs[idx + 1].text.data(), runs[idx + 1].text.size(), &dummy);
+            }
+            const size_t len = r.text.size();
+            size_t pos = 0;
+            while (pos < len) {
+                size_t consumed = 0;
+                const uint32_t cp = note4_utf8_next(r.text.data() + pos, len - pos, &consumed);
+                if (consumed == 0) break;
+                uint32_t next_cp = 0;
+                if (pos + consumed < len) {
+                    size_t dummy = 0;
+                    next_cp = note4_utf8_next(r.text.data() + pos + consumed, len - (pos + consumed), &dummy);
+                } else {
+                    next_cp = boundary_next_cp;
+                }
+                cur_x += note4_canvas_draw_role_codepoint_kern(
+                    c, cur_x, y, cp, next_cp, base_role, 1, r.bold, inverted);
+                pos += consumed;
+            }
         }
     }
     if (out_drawn_w) {

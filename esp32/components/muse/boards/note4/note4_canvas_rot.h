@@ -63,6 +63,7 @@ void note4_canvas_clear(note4_canvas_t *c, bool white);
 void note4_canvas_set_pixel(note4_canvas_t *c, int lx, int ly, bool black);
 bool note4_canvas_get_pixel(const note4_canvas_t *c, int lx, int ly);
 void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565);
+void note4_canvas_threshold_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565);
 
 /* 4-grayscale (2bpp) canvas helpers */
 void note4_gray4_init(note4_gray4_canvas_t *g, note4_rotation_t rot);
@@ -102,11 +103,16 @@ int note4_canvas_draw_pill_badge(note4_canvas_t *c, int right_x, int y,
 /* Role-based Proportional Typography (Montserrat 14/16/20/28 + CJK 16 + Mono 8x16) */
 uint32_t note4_utf8_next(const char *s, size_t rem, size_t *out_consumed);
 int note4_font_role_line_height(note4_font_role_t role);
+int note4_font_role_pair_width(note4_font_role_t role, uint32_t cp, uint32_t next_cp, bool bold);
 int note4_font_role_codepoint_width(note4_font_role_t role, uint32_t cp, bool bold);
 int note4_font_role_text_n_width(note4_font_role_t role, const char *text, size_t len, bool bold);
 int note4_font_role_text_width(note4_font_role_t role, const char *text, bool bold);
 int note4_font_role_text_width_scaled(note4_font_role_t role, int mult, const char *text, bool bold);
 
+int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
+                                          uint32_t cp, uint32_t next_cp,
+                                          note4_font_role_t role, int mult,
+                                          bool bold, bool inverted);
 int note4_canvas_draw_role_codepoint(note4_canvas_t *c, int x, int y, uint32_t cp,
                                      note4_font_role_t role, int mult, bool bold, bool inverted);
 int note4_canvas_draw_role_text_n(note4_canvas_t *c, int x, int y,

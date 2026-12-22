@@ -79,6 +79,7 @@ bool note4_companion_is_agent_card_shown(void);
 bool note4_companion_should_mute_pa(void);
 bool note4_companion_owns_screen(void);
 bool note4_companion_is_standby(void);
+bool note4_companion_enter_sleep_standby(void);
 void note4_companion_note_user_activity(void);
 bool note4_companion_wake_from_standby(void);
 bool note4_companion_is_turn_busy(void);

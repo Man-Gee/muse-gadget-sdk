@@ -50,6 +50,7 @@ bool muse_subs_band_shown(void);
 void note4_board_request_native_menu(void);
 void note4_board_notify_epd(void);
 void note4_board_request_lvgl_full_refresh(void);
+void note4_board_draw_sleeping_muse(note4_canvas_t *c, int dst_x, int dst_y, int scale);
 }
 
 #include "note4_epub.h"
@@ -183,7 +184,7 @@ bool s_auto_tx_when_muted = true;
 bool s_muse_transcript_screen = false;
 bool s_voice_boost_on = true;
 int16_t s_tz_offset_min = 480; /* Default UTC+8 (Hong Kong) */
-uint8_t s_standby_minutes = 0; /* Default OFF so idle FACE shows sleeping Pixel Muse on e-ink */
+uint8_t s_standby_minutes = 3; /* Default 3m unified FACE-style Sleeping Muse Standby */
 bool s_standby_active = false;
 int s_last_standby_min = -1;
 int64_t s_last_user_activity_ms = 0;
@@ -271,10 +272,7 @@ std::vector<MenuEntry> s_menu_entries;
 size_t s_menu_cursor = 0;
 
 /* Desk Sticky Memo & Interactive Checklist state */
-std::string s_memo_text =
-    "- [ ] Tap phone to NFC or open Web Portal\n"
-    "- [ ] Ask Muse to push Markdown checklists\n"
-    "- [ ] Double-press **OK** for eBook Reader";
+std::string s_memo_text;
 note4::MdDocumentLayout s_memo_md_doc;
 size_t s_memo_cursor = 0;
 size_t s_memo_page_idx = 0;
@@ -353,6 +351,44 @@ const char *WeekdayShort(int wday)
 {
     static const char *kDays[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     return (wday >= 0 && wday < 7) ? kDays[wday] : "";
+}
+
+const char *MonthShort(int mon)
+{
+    static const char *kMonths[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    return (mon >= 0 && mon < 12) ? kMonths[mon] : "";
+}
+
+std::string ExtractChecklistMarkdownOnly(const std::string &memo)
+{
+    if (memo.empty() || note4::CountMarkdownCheckboxes(memo) == 0) {
+        return std::string();
+    }
+    std::string out;
+    size_t pos = 0;
+    while (pos <= memo.size()) {
+        const size_t eol = memo.find('\n', pos);
+        const size_t end = (eol == std::string::npos) ? memo.size() : eol;
+        std::string line = memo.substr(pos, end - pos);
+        size_t ind = 0;
+        while (ind < line.size() && (line[ind] == ' ' || line[ind] == '\t')) ++ind;
+        if (ind + 6 <= line.size() &&
+            (line[ind] == '-' || line[ind] == '*' || line[ind] == '+') &&
+            line[ind + 1] == ' ' &&
+            line[ind + 2] == '[' &&
+            (line[ind + 3] == ' ' || line[ind + 3] == 'x' || line[ind + 3] == 'X') &&
+            line[ind + 4] == ']' &&
+            line[ind + 5] == ' ') {
+            if (!out.empty()) out.push_back('\n');
+            out.append(line);
+        }
+        if (eol == std::string::npos) break;
+        pos = eol + 1;
+    }
+    return out;
 }
 
 std::string StripInjectedEbookContextPrefix(const char *utf8)
@@ -512,7 +548,7 @@ void SaveCorePrefsToNvsNow()
     nvs_set_u8(h, "atx", s_show_agent_tx ? 1 : 0);
     nvs_set_u8(h, "mtx", s_auto_tx_when_muted ? 1 : 0);
     nvs_set_u8(h, "mlay", s_muse_transcript_screen ? 1 : 0);
-    nvs_set_u8(h, "stby2", s_standby_minutes);
+    nvs_set_u8(h, "stby3", s_standby_minutes);
     nvs_set_i16(h, "tz_min", s_tz_offset_min);
     nvs_set_str(h, "book", s_active_book_path.c_str());
     nvs_set_u32(h, "chap", static_cast<uint32_t>(s_chapter_idx));
@@ -649,9 +685,13 @@ void LoadMemoFromDisk()
     const size_t got = std::fread(&raw[0], 1, raw.size(), fp);
     std::fclose(fp);
     std::string norm = note4::NormalizeMarkdownPreservingSyntax(raw.data(), got, NOTE4_DO_TRANSLIT);
-    if (!norm.empty()) {
-        s_memo_text = std::move(norm);
+    if (norm.find("Tap phone to NFC or open Web Portal") != std::string::npos &&
+        norm.find("Ask Muse to push Markdown checklists") != std::string::npos) {
+        s_memo_text.clear();
+        std::remove(kMemoFilePath);
+        return;
     }
+    s_memo_text = std::move(norm);
 }
 
 void ScanLibraryFiles()
@@ -1530,7 +1570,7 @@ void BuildMainMenuEntries()
     } else {
         std::snprintf(stby_badge, sizeof(stby_badge), "%um", static_cast<unsigned>(s_standby_minutes));
     }
-    s_menu_entries.push_back({MenuAction::kStandbyTimeout, "Standby Desk Clock",
+    s_menu_entries.push_back({MenuAction::kStandbyTimeout, "Standby Sleep Screen",
                               stby_badge, s_standby_minutes > 0});
 
     char tz_badge[16];
@@ -1825,67 +1865,87 @@ void RenderStandbyClock(note4_canvas_t *c)
     const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
     const bool portrait = (ch > cw);
 
-    /* Top quiet status strip: Standby pill on left, Battery on right */
-    (void)note4_canvas_draw_role_text(c, NOTE4_SAFE_PAD_X, NOTE4_SAFE_PAD_Y + 2,
-                                      "STANDBY · 0 mW", NOTE4_FONT_UI_SMALL, true, false);
+    /* 1. FACE-style centered top status row: Wi-Fi (if connected) + Battery Icon + Battery % (zero "0 mW" clutter) */
+    char ip_buf[24] = {0};
+    const bool wifi_up = note4_http_get_lan_ip(ip_buf, static_cast<int>(sizeof(ip_buf)));
+
     char bat_txt[16];
     if (s_bat_pct >= 0) {
         std::snprintf(bat_txt, sizeof(bat_txt), "%d%%", s_bat_pct);
     } else {
         std::snprintf(bat_txt, sizeof(bat_txt), "USB");
     }
-    const int btw = note4_font_role_text_width(NOTE4_FONT_UI_SMALL, bat_txt, false);
-    int rx = cw - NOTE4_SAFE_PAD_X - btw;
-    (void)note4_canvas_draw_role_text(c, rx, NOTE4_SAFE_PAD_Y + 2,
-                                      bat_txt, NOTE4_FONT_UI_SMALL, false, false);
-    rx -= (s_bat_charging ? 30 : 24);
-    (void)note4_canvas_draw_battery_icon(c, rx, NOTE4_SAFE_PAD_Y + 4,
+    const int bat_icon_w = s_bat_charging ? 27 : 21;
+    const int bat_txt_w = note4_font_role_text_width(NOTE4_FONT_UI_BODY, bat_txt, false);
+    const int wifi_part_w = wifi_up ? (14 + 8) : 0;
+    const int row_total_w = wifi_part_w + bat_icon_w + 5 + bat_txt_w;
+    int sx = std::max(NOTE4_SAFE_PAD_X, (cw - row_total_w) / 2);
+    const int sy = 10;
+
+    if (wifi_up) {
+        (void)note4_canvas_draw_wifi_icon(c, sx, sy + 4, true, false);
+        sx += 14 + 8;
+    }
+    (void)note4_canvas_draw_battery_icon(c, sx, sy + 4,
                                          s_bat_pct >= 0 ? s_bat_pct : 0,
                                          s_bat_charging, false);
+    sx += bat_icon_w + 5;
+    (void)note4_canvas_draw_role_text(c, sx, sy, bat_txt, NOTE4_FONT_UI_BODY, false, false);
 
+    /* 2. Centered Time & Date right below status row (where "Ready" sits on FACE mode) */
     struct tm tmv;
     bool synced = false;
     GetLocalBrokenTime(&tmv, &synced);
 
-    char hero_clock[24];
-    char date_sub[96];
     if (synced) {
-        std::snprintf(hero_clock, sizeof(hero_clock), "%02u:%02u",
+        char time_str[16];
+        std::snprintf(time_str, sizeof(time_str), "%02u:%02u",
                       static_cast<unsigned>(tmv.tm_hour) % 24u,
                       static_cast<unsigned>(tmv.tm_min) % 60u);
-        char tzb[16];
-        FormatTzBadge(s_tz_offset_min, tzb, sizeof(tzb));
-        std::snprintf(date_sub, sizeof(date_sub), "%s, %04u-%02u-%02u · %s",
+        note4_canvas_draw_role_text_centered(c, 30, time_str, NOTE4_FONT_UI_HERO, true, false);
+
+        char date_str[64];
+        std::snprintf(date_str, sizeof(date_str), "%s, %s %u, %04u",
                       WeekdayShort(tmv.tm_wday),
-                      static_cast<unsigned>(tmv.tm_year + 1900) % 10000u,
-                      static_cast<unsigned>(tmv.tm_mon + 1) % 100u,
-                      static_cast<unsigned>(tmv.tm_mday) % 100u, tzb);
+                      MonthShort(tmv.tm_mon),
+                      static_cast<unsigned>(tmv.tm_mday) % 100u,
+                      static_cast<unsigned>(tmv.tm_year + 1900) % 10000u);
+        note4_canvas_draw_role_text_centered(c, 61, date_str, NOTE4_FONT_UI_SMALL, false, false);
     } else {
-        std::snprintf(hero_clock, sizeof(hero_clock), "NOTE4");
-        std::snprintf(date_sub, sizeof(date_sub), "Connect Wi-Fi or Web Portal to sync clock");
+        note4_canvas_draw_role_text_centered(c, 35, "Sleeping", NOTE4_FONT_UI_TITLE, false, false);
     }
 
-    const int clock_y = portrait ? 42 : 34;
-    const int clock_w = note4_font_role_text_width_scaled(NOTE4_FONT_UI_HERO, 2, hero_clock, true);
-    const int clock_x = std::max(NOTE4_SAFE_PAD_X, (cw - clock_w) / 2);
-    (void)note4_canvas_draw_role_text_scaled(c, clock_x, clock_y, hero_clock,
-                                             NOTE4_FONT_UI_HERO, 2, true, false);
+    /* 3. Sleeping Pixel Muse Avatar + Optional Bottom Checklist Card (hidden completely if no checklist!) */
+    const std::string checklist_md = ExtractChecklistMarkdownOnly(s_memo_text);
+    const bool has_checklist = !checklist_md.empty();
 
-    const int date_y = clock_y + 64;
-    note4_canvas_draw_role_text_centered(c, date_y, date_sub, NOTE4_FONT_UI_BODY, false, false);
+    if (!has_checklist) {
+        /* Full 3x (192x192) Sleeping Pixel Muse centered cleanly on white e-paper, matching FACE screen */
+        const int av_scale = 3;
+        const int av_px = 64 * av_scale;
+        const int av_x = (cw - av_px) / 2;
+        const int av_y = portrait ? 104 : 82;
+        note4_board_draw_sleeping_muse(c, av_x, av_y, av_scale);
+    } else {
+        /* 2x (128x128) Sleeping Pixel Muse above a FACE-style rounded bottom checklist card */
+        const int av_scale = 2;
+        const int av_px = 64 * av_scale;
+        const int av_x = (cw - av_px) / 2;
+        const int av_y = portrait ? 78 : 74;
+        note4_board_draw_sleeping_muse(c, av_x, av_y, av_scale);
 
-    const int memo_y = date_y + 28;
-    const int memo_h = ch - kFooterHeight - 6 - memo_y;
-    if (memo_h >= 48 && !s_memo_text.empty()) {
-        note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, memo_y, safe_w, memo_h, 8, true);
-        note4::MdDocumentLayout stby_doc;
-        note4::LayoutRichMarkdown(s_memo_text.data(), s_memo_text.size(),
-                                  safe_w - 20, std::max(40, memo_h - 14), &stby_doc);
-        note4::RenderRichMarkdownPage(c, stby_doc, 0,
-                                      NOTE4_SAFE_PAD_X + 10, memo_y + 7, safe_w - 20, -1);
+        const int card_y = portrait ? 210 : 200;
+        const int card_h = ch - 10 - card_y;
+        if (card_h >= 44) {
+            note4_canvas_fill_round_rect(c, NOTE4_SAFE_PAD_X, card_y, safe_w, card_h, 7, false);
+            note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, card_y, safe_w, card_h, 7, true);
+            note4::MdDocumentLayout stby_doc;
+            note4::LayoutRichMarkdown(checklist_md.data(), checklist_md.size(),
+                                      safe_w - 20, std::max(36, card_h - 12), &stby_doc);
+            note4::RenderRichMarkdownPage(c, stby_doc, 0,
+                                          NOTE4_SAFE_PAD_X + 10, card_y + 6, safe_w - 20, -1);
+        }
     }
-
-    DrawBottomFooter(c, nullptr, "Press any button to wake", -1);
 }
 
 void RenderVolumeAdjustOverlay(note4_canvas_t *c)
@@ -2159,7 +2219,10 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
 
         const int inner_w = safe_w - 20;
         const int inner_h = std::max(40, box_h - 30);
-        note4::LayoutRichMarkdown(s_memo_text.data(), s_memo_text.size(),
+        const char *empty_hint = "No memo or checklist yet.\n\nAsk Muse to push a checklist, tap your phone via NFC, or edit from the Web Portal.";
+        const char *src_md = s_memo_text.empty() ? empty_hint : s_memo_text.data();
+        const size_t src_len = s_memo_text.empty() ? std::strlen(empty_hint) : s_memo_text.size();
+        note4::LayoutRichMarkdown(src_md, src_len,
                                   inner_w, inner_h, &s_memo_md_doc);
 
         const int focused_cb = (cb_count > 0 && s_memo_cursor < cb_count)
@@ -2487,7 +2550,7 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
 
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READONLY, &h) == ESP_OK) {
-        uint8_t rot = 0, fsc = 1, utx = 1, atx = 1, mtx = 1, mlay = 0, stby = 0;
+        uint8_t rot = 0, fsc = 1, utx = 1, atx = 1, mtx = 1, mlay = 0, stby = 3;
         int16_t tz = 480;
         uint32_t ch = 0, ofs = 0;
         if (nvs_get_u8(h, "rot", &rot) == ESP_OK) s_rotation = static_cast<note4_rotation_t>(rot & 3U);
@@ -2496,7 +2559,7 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         if (nvs_get_u8(h, "atx", &atx) == ESP_OK) s_show_agent_tx = (atx != 0);
         if (nvs_get_u8(h, "mtx", &mtx) == ESP_OK) s_auto_tx_when_muted = (mtx != 0);
         if (nvs_get_u8(h, "mlay", &mlay) == ESP_OK) s_muse_transcript_screen = (mlay != 0);
-        if (nvs_get_u8(h, "stby2", &stby) == ESP_OK && stby <= 60) s_standby_minutes = stby;
+        if (nvs_get_u8(h, "stby3", &stby) == ESP_OK && stby <= 60) s_standby_minutes = stby;
         if (nvs_get_i16(h, "tz_min", &tz) == ESP_OK && tz >= -720 && tz <= 840) s_tz_offset_min = tz;
         if (nvs_get_u32(h, "chap", &ch) == ESP_OK) s_chapter_idx = ch;
         if (nvs_get_u32(h, "ofs", &ofs) == ESP_OK) s_char_offset = ofs;
@@ -2663,6 +2726,23 @@ extern "C" bool note4_companion_should_mute_pa(void)
 extern "C" bool note4_companion_is_standby(void)
 {
     return s_standby_active;
+}
+
+extern "C" bool note4_companion_enter_sleep_standby(void)
+{
+    Lock();
+    if (!MusePairedReady() || s_native_muse_menu_active || CheckMuseImageShown() || s_pomo_running) {
+        Unlock();
+        return false;
+    }
+    if (!s_standby_active) {
+        s_standby_active = true;
+        struct tm tmv;
+        s_last_standby_min = GetLocalBrokenTime(&tmv, nullptr) ? tmv.tm_min : -1;
+        RequestRenderLocked(true);
+    }
+    Unlock();
+    return true;
 }
 
 extern "C" void note4_companion_note_user_activity(void)

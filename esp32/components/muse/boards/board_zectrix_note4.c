@@ -37,6 +37,7 @@
 #include "muse_input.h"
 #include "muse_settings.h"
 #include "muse_state.h"
+#include "muse_pixel.h"
 #include "muse_ui.h"
 
 #include "note4/note4_canvas_rot.h"
@@ -48,6 +49,8 @@
 #include "note4/note4_rtc_pcf8563.h"
 
 extern void muse_ui_note4_on_resize(int new_w, int new_h);
+extern bool muse_ui_note4_avatar_dither_box(int *x0, int *y0, int *x1, int *y1);
+extern void muse_pixel_set_sleeping(bool sleeping);
 extern void muse_menu_note4_on_resize(int w, int h);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 extern void muse_subs_note4_on_resize(int new_w, int new_h);
@@ -265,6 +268,83 @@ void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h)
 static bool display_lock(int timeout_ms);
 static void display_unlock(void);
 
+static uint16_t s_sleep_cells_565[MUSE_PX_W * MUSE_PX_H];
+static volatile bool s_sleep_cells_ready = false;
+
+static uint16_t dim_rgb565_grid_edge(uint16_t rgb)
+{
+    if (rgb == 0xFFFFU) {
+        return 0xFFFFU;
+    }
+    const int r = (int)((rgb >> 11) & 0x1FU);
+    const int g = (int)((rgb >> 5)  & 0x3FU);
+    const int b = (int)( rgb        & 0x1FU);
+    const int dr = (r * 72 + 50) / 100;
+    const int dg = (g * 72 + 50) / 100;
+    const int db = (b * 72 + 50) / 100;
+    return (uint16_t)(((dr & 0x1F) << 11) | ((dg & 0x3F) << 5) | (db & 0x1F));
+}
+
+static void ensure_sleeping_muse_cache(void)
+{
+    if (s_sleep_cells_ready || !s_lv_lock) {
+        return;
+    }
+    if (!display_lock(100)) {
+        return;
+    }
+    if (!s_sleep_cells_ready) {
+        muse_pixel_set_background(0xFFFFFFU);
+        muse_pixel_set_sleeping(true);
+        const muse_pose_t sleep_pose = {
+            .mode = MUSE_MODE_IDLE,
+            .t = 12.0f,
+            .mode_t = 4.0f,
+            .level = 0.0f,
+            .happy = 0.0f,
+            .working = 0.0f,
+        };
+        muse_pixel_render(&sleep_pose);
+        for (int cy = 0; cy < MUSE_PX_H; ++cy) {
+            for (int cx = 0; cx < MUSE_PX_W; ++cx) {
+                s_sleep_cells_565[cy * MUSE_PX_W + cx] = muse_pixel_cell_rgb565(cx, cy);
+            }
+        }
+        muse_pixel_set_sleeping(muse_state_asleep());
+        if (!muse_state_asleep() && s_display) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+        s_sleep_cells_ready = true;
+    }
+    display_unlock();
+}
+
+void note4_board_draw_sleeping_muse(note4_canvas_t *c, int dst_x, int dst_y, int scale)
+{
+    if (!c || !s_sleep_cells_ready) {
+        return;
+    }
+    if (scale < 1) scale = 1;
+    for (int cy = 0; cy < MUSE_PX_H; ++cy) {
+        for (int cx = 0; cx < MUSE_PX_W; ++cx) {
+            const uint16_t base_rgb = s_sleep_cells_565[cy * MUSE_PX_W + cx];
+            if (base_rgb == 0xFFFFU) {
+                continue;
+            }
+            const uint16_t edge_rgb = dim_rgb565_grid_edge(base_rgb);
+            const int px0 = dst_x + cx * scale;
+            const int py0 = dst_y + cy * scale;
+            for (int sy = 0; sy < scale; ++sy) {
+                for (int sx = 0; sx < scale; ++sx) {
+                    const bool is_grid_edge = (scale >= 2) && (sx == scale - 1 || sy == scale - 1);
+                    note4_canvas_dither_rgb565(c, px0 + sx, py0 + sy,
+                                               is_grid_edge ? edge_rgb : base_rgb);
+                }
+            }
+        }
+    }
+}
+
 void note4_board_request_lvgl_full_refresh(void)
 {
     s_display_paused = false;
@@ -370,8 +450,11 @@ static void epd_worker_task(void *arg)
 
         const bool turn_busy = note4_companion_is_turn_busy();
 
-        if (s_display_paused && note4_companion_has_pending_render()) {
+        if (s_display_paused && (note4_companion_has_pending_render() || note4_companion_is_standby())) {
             s_display_paused = false;
+        }
+        if (note4_companion_is_standby() && !s_sleep_cells_ready) {
+            ensure_sleeping_muse_cache();
         }
 
         /* 1. Service companion (deferred NVS/LittleFS writes, menus, Markdown, eBook, TEXT, Standby) */
@@ -538,11 +621,20 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     if (area->y1 < s_dirty_min_y) s_dirty_min_y = area->y1;
     if (area->y2 > s_dirty_max_y) s_dirty_max_y = area->y2;
 
+    int dx0 = -1, dy0 = -1, dx1 = -1, dy1 = -1;
+    const bool has_dbox = muse_ui_note4_avatar_dither_box(&dx0, &dy0, &dx1, &dy1);
+
     for (int y = area->y1; y <= area->y2; ++y) {
         if (y >= 0 && y < ch) {
+            const bool y_in_dbox = has_dbox && (y >= dy0 && y <= dy1);
             for (int x = area->x1; x <= area->x2; ++x) {
                 if (x >= 0 && x < cw) {
-                    note4_canvas_dither_rgb565(s_lvgl_staging, x, y, pixels[x - area->x1]);
+                    const uint16_t px = pixels[x - area->x1];
+                    if (y_in_dbox && x >= dx0 && x <= dx1) {
+                        note4_canvas_dither_rgb565(s_lvgl_staging, x, y, px);
+                    } else {
+                        note4_canvas_threshold_rgb565(s_lvgl_staging, x, y, px);
+                    }
                 }
             }
         }
@@ -1132,18 +1224,21 @@ static unsigned poll_buttons(void)
     sample_button(&s_btn_gpio18, now_ms, &p18_dn, &p18_up, &p18_held);
 
     if (ok_dn || p39_dn || p18_dn) {
+        const bool was_standby = note4_companion_is_standby();
         const bool was_face_asleep =
-            muse_state_asleep() &&
-            !note4_companion_owns_screen() &&
-            !note4_companion_is_standby();
+            was_standby ||
+            (muse_state_asleep() && !note4_companion_owns_screen());
         note4_companion_note_user_activity();
+        if (was_standby) {
+            (void)note4_companion_wake_from_standby();
+        }
         muse_input_wake("note4 button");
         if (s_lvgl_task) xTaskNotifyGive(s_lvgl_task);
         if (was_face_asleep) {
             if (ok_dn) {
-                /* Wake sleeping Pixel Muse immediately; a short 1x OK tap stays on
-                 * awake FACE mode, while Hold OK (PTT), 2x OK (eBook), and UP+OK
-                 * (Menu) still work directly on the waking press! */
+                /* Wake Standby / sleeping Muse immediately: 1x OK returns to active screen
+                 * without flipping FACE <-> TEXT, while Hold OK (PTT), 2x OK (eBook), and
+                 * UP+OK (Menu) all work directly on the waking press! */
                 s_face_sleep_ok_woke = true;
             } else {
                 s_standby_wake_consuming = true;
@@ -1152,20 +1247,6 @@ static unsigned poll_buttons(void)
                 return muse_edges;
             }
         }
-    }
-
-    /* Instant Standby Wake: any button press wakes cleanly and consumes that press */
-    if (note4_companion_is_standby()) {
-        if (ok_dn || p39_dn || p18_dn) {
-            (void)note4_companion_wake_from_standby();
-            s_standby_wake_consuming = true;
-            s_ok_waiting_second = false;
-            s_ok_double_armed = false;
-            s_ok_armed_immediate = false;
-            s_btn_gpio39.repeat_fired = true;
-            s_btn_gpio18.repeat_fired = true;
-        }
-        return muse_edges;
     }
     if (s_standby_wake_consuming) {
         s_btn_gpio39.repeat_fired = true;
