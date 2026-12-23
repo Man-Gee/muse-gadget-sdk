@@ -34,6 +34,8 @@
 #include "note4_rtc_pcf8563.h"
 
 extern "C" {
+#include "muse_input.h"
+#include "muse_wifi.h"
 typedef enum { OTA_OWNER_NONE = 0, OTA_OWNER_WIFI = 1, OTA_OWNER_BLE = 2 } ota_owner_t;
 bool ota_claim(ota_owner_t who);
 void ota_release(ota_owner_t who);
@@ -55,6 +57,25 @@ httpd_handle_t s_server = nullptr;
 char s_lan_ip[24] = {0};
 bool s_events_registered = false;
 esp_timer_handle_t s_ota_reboot_timer = nullptr;
+
+void TouchPortalActivity()
+{
+    note4_companion_note_user_activity();
+    muse_input_keep_lit("http portal");
+}
+
+struct ScopedWifiTransferHold {
+    ScopedWifiTransferHold()
+    {
+        TouchPortalActivity();
+        muse_wifi_keep_awake(true);
+    }
+    ~ScopedWifiTransferHold()
+    {
+        muse_wifi_keep_awake(false);
+        TouchPortalActivity();
+    }
+};
 
 void OnOtaRebootTimer(void *arg)
 {
@@ -439,6 +460,7 @@ esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_
         return ESP_FAIL;
     }
 
+    ScopedWifiTransferHold wifi_hold;
     note4_companion_ensure_storage();
     mkdir("/files/books", 0755);
 
@@ -478,6 +500,7 @@ esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "LittleFS full or write error");
             return ESP_FAIL;
         }
+        TouchPortalActivity();
         remaining -= static_cast<size_t>(got);
     }
 
@@ -787,6 +810,7 @@ esp_err_t HandlePostOta(httpd_req_t *req)
     if (!ota_claim(OTA_OWNER_WIFI)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Another OTA update is already running");
     }
+    ScopedWifiTransferHold wifi_hold;
 
     constexpr size_t kChunk = 4096;
     uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -832,6 +856,7 @@ esp_err_t HandlePostOta(httpd_req_t *req)
             ota_release(OTA_OWNER_WIFI);
             return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Flash write error");
         }
+        TouchPortalActivity();
         remaining -= static_cast<size_t>(got);
     }
 

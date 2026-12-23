@@ -8,7 +8,7 @@
  *   the middle avatar)
  * - Transition-aligned anti-ghosting full cleans (never flashes mid-reply)
  * - Calibrated vendor 4-grayscale (2bpp) external LUT refresh for agent images
- * - Zero-mW GPIO6 external rail deep power-down for Standby Desk Clock
+ * - Zero-mW GPIO6 external rail deep power-down with GPIO8 pull-up isolation
  */
 #ifndef NOTE4_EPD_SSD2683_H_
 #define NOTE4_EPD_SSD2683_H_
@@ -37,6 +37,7 @@ typedef struct {
 esp_err_t note4_epd_init(note4_epd_handle_t *out_handle);
 esp_err_t note4_epd_power_on(note4_epd_handle_t handle);
 esp_err_t note4_epd_power_off(note4_epd_handle_t handle);
+bool note4_epd_is_powered(note4_epd_handle_t handle);
 
 /**
  * Full-screen 1bpp OTP refresh (15,000 bytes, 1 = white, 0 = black).

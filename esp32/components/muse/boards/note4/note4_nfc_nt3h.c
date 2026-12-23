@@ -11,18 +11,37 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#include "muse_board.h"
 #include "note4_pins.h"
+
+extern void note4_board_i2c_lock(void);
+extern void note4_board_i2c_unlock(void);
+extern void note4_board_notify_epd_from_isr(void);
 
 static const char *TAG = "note4_nfc";
 
 static i2c_master_dev_handle_t s_nfc_dev = NULL;
-static SemaphoreHandle_t s_bus_lock = NULL;
 static bool s_nfc_ready = false;
 static bool s_nfc_powered = false;
+static bool s_fd_isr_added = false;
 static char s_last_url[64] = {0};
 static char s_last_beamed[192] = {0};
-static bool s_field_was_present = false;
+static volatile bool s_field_was_present = false;
 static int64_t s_field_released_ms = 0;
+
+static void hold_nfc_power_pin(int level)
+{
+    gpio_hold_dis(NOTE4_PIN_NFC_POWER);
+    gpio_set_level(NOTE4_PIN_NFC_POWER, level);
+    gpio_hold_en(NOTE4_PIN_NFC_POWER);
+}
+
+static void on_nfc_fd_isr(void *arg)
+{
+    (void)arg;
+    s_field_was_present = true;
+    note4_board_notify_epd_from_isr();
+}
 
 static const char *uri_prefix_for_code(uint8_t code)
 {
@@ -37,8 +56,8 @@ static const char *uri_prefix_for_code(uint8_t code)
 
 esp_err_t note4_nfc_init(i2c_master_bus_handle_t bus, SemaphoreHandle_t bus_lock)
 {
+    (void)bus_lock;
     ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "null bus");
-    s_bus_lock = bus_lock;
 
     const gpio_config_t pwr_cfg = {
         .pin_bit_mask = (1ULL << NOTE4_PIN_NFC_POWER),
@@ -54,11 +73,11 @@ esp_err_t note4_nfc_init(i2c_master_bus_handle_t bus, SemaphoreHandle_t bus_lock
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
+        .intr_type = GPIO_INTR_NEGEDGE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&fd_cfg), TAG, "nfc fd gpio");
 
-    gpio_set_level(NOTE4_PIN_NFC_POWER, 1);
+    hold_nfc_power_pin(1);
     s_nfc_powered = true;
     vTaskDelay(pdMS_TO_TICKS(10));
 
@@ -68,38 +87,68 @@ esp_err_t note4_nfc_init(i2c_master_bus_handle_t bus, SemaphoreHandle_t bus_lock
         .scl_speed_hz = NOTE4_I2C_HZ,
     };
 
-    if (s_bus_lock) xSemaphoreTakeRecursive(s_bus_lock, portMAX_DELAY);
+    note4_board_i2c_lock();
     esp_err_t err = i2c_master_bus_add_device(bus, &dev_cfg, &s_nfc_dev);
     if (err == ESP_OK) {
         uint8_t blk0_reg = 0x00;
         uint8_t blk0[16] = {0};
         err = i2c_master_transmit_receive(s_nfc_dev, &blk0_reg, 1, blk0, sizeof(blk0), 50);
     }
-    if (s_bus_lock) xSemaphoreGiveRecursive(s_bus_lock);
+    note4_board_i2c_unlock();
 
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "NT3H NFC tag not detected (%s)", esp_err_to_name(err));
-        gpio_set_level(NOTE4_PIN_NFC_POWER, 0);
+        gpio_intr_disable(NOTE4_PIN_NFC_FD);
+        gpio_pullup_dis(NOTE4_PIN_NFC_FD);
+        hold_nfc_power_pin(0);
         s_nfc_powered = false;
         s_nfc_ready = false;
         return err;
     }
 
+    if (muse_gpio_isr_service() == ESP_OK &&
+        gpio_isr_handler_add(NOTE4_PIN_NFC_FD, on_nfc_fd_isr, NULL) == ESP_OK) {
+        s_fd_isr_added = true;
+        gpio_intr_enable(NOTE4_PIN_NFC_FD);
+    }
+
     s_nfc_ready = true;
-    ESP_LOGI(TAG, "NT3H2111 two-way NFC ready at 0x%02X (FD=GPIO%d)",
+    ESP_LOGI(TAG, "NT3H2111 two-way NFC ready at 0x%02X (FD=GPIO%d IRQ)",
              NOTE4_NFC_NT3H_ADDR, (int)NOTE4_PIN_NFC_FD);
     return ESP_OK;
 }
 
 void note4_nfc_set_power(bool on)
 {
-    if (!s_nfc_ready) return;
-    if (s_nfc_powered == on) return;
-    gpio_set_level(NOTE4_PIN_NFC_POWER, on ? 1 : 0);
-    s_nfc_powered = on;
-    if (on) {
-        vTaskDelay(pdMS_TO_TICKS(8));
+    if (!s_nfc_ready || s_nfc_powered == on) {
+        return;
     }
+    if (!on) {
+        if (s_fd_isr_added) {
+            gpio_intr_disable(NOTE4_PIN_NFC_FD);
+        }
+        gpio_pullup_dis(NOTE4_PIN_NFC_FD);
+        hold_nfc_power_pin(0);
+        s_nfc_powered = false;
+        s_field_was_present = false;
+        s_field_released_ms = 0;
+    } else {
+        hold_nfc_power_pin(1);
+        gpio_pullup_en(NOTE4_PIN_NFC_FD);
+        s_nfc_powered = true;
+        vTaskDelay(pdMS_TO_TICKS(8));
+        if (s_fd_isr_added) {
+            gpio_intr_enable(NOTE4_PIN_NFC_FD);
+        }
+    }
+}
+
+bool note4_nfc_has_pending_field_activity(void)
+{
+    if (!s_nfc_ready || !s_nfc_powered) {
+        return false;
+    }
+    return s_field_was_present || (gpio_get_level(NOTE4_PIN_NFC_FD) == 0);
 }
 
 esp_err_t note4_nfc_write_http_url(const char *http_url)
@@ -107,11 +156,12 @@ esp_err_t note4_nfc_write_http_url(const char *http_url)
     if (!s_nfc_ready || !s_nfc_dev || !http_url || http_url[0] == '\0') {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!s_nfc_powered) {
-        note4_nfc_set_power(true);
-    }
     if (strncmp(s_last_url, http_url, sizeof(s_last_url) - 1) == 0) {
         return ESP_OK;
+    }
+    const bool was_powered = s_nfc_powered;
+    if (!was_powered) {
+        note4_nfc_set_power(true);
     }
 
     uint8_t uri_code = 0x00;
@@ -126,6 +176,7 @@ esp_err_t note4_nfc_write_http_url(const char *http_url)
 
     const size_t body_len = strlen(body);
     if (body_len == 0 || body_len > 40) {
+        if (!was_powered) note4_nfc_set_power(false);
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -146,7 +197,7 @@ esp_err_t note4_nfc_write_http_url(const char *http_url)
     pos += body_len;
     mem[pos++] = 0xFE;        /* Terminator TLV */
 
-    if (s_bus_lock) xSemaphoreTakeRecursive(s_bus_lock, portMAX_DELAY);
+    note4_board_i2c_lock();
     esp_err_t err = ESP_OK;
     for (uint8_t blk = 0; blk < 3 && err == ESP_OK; ++blk) {
         uint8_t frame[17];
@@ -155,7 +206,11 @@ esp_err_t note4_nfc_write_http_url(const char *http_url)
         err = i2c_master_transmit(s_nfc_dev, frame, sizeof(frame), 50);
         vTaskDelay(pdMS_TO_TICKS(8));
     }
-    if (s_bus_lock) xSemaphoreGiveRecursive(s_bus_lock);
+    note4_board_i2c_unlock();
+
+    if (!was_powered) {
+        note4_nfc_set_power(false);
+    }
 
     if (err == ESP_OK) {
         snprintf(s_last_url, sizeof(s_last_url), "%s", http_url);
@@ -224,7 +279,6 @@ static bool decode_ndef_from_user_mem(const uint8_t *mem, size_t mem_len,
         const uint8_t *payload = mem + p + type_len + id_len;
 
         if (tnf == 0x01 && type_len == 1 && rec_type[0] == 'T' && payload_len >= 1) {
-            /* NFC Forum Well-Known Text Record: [status][lang...][UTF-8/16 text] */
             const uint8_t lang_len = payload[0] & 0x3FU;
             if ((size_t)(1U + lang_len) <= payload_len) {
                 const size_t txt_len = payload_len - 1U - lang_len;
@@ -234,7 +288,6 @@ static bool decode_ndef_from_user_mem(const uint8_t *mem, size_t mem_len,
                 return copy_n > 0;
             }
         } else if (tnf == 0x01 && type_len == 1 && rec_type[0] == 'U' && payload_len >= 1) {
-            /* NFC Forum Well-Known URI Record: [prefix_code][uri_body] */
             const char *pfx = uri_prefix_for_code(payload[0]);
             const size_t pfx_len = strlen(pfx);
             const size_t body_len = payload_len - 1U;
@@ -246,7 +299,6 @@ static bool decode_ndef_from_user_mem(const uint8_t *mem, size_t mem_len,
             out_text[pcopy + copy_n] = '\0';
             return (pcopy + copy_n) > pfx_len;
         } else if (tnf == 0x02 && payload_len > 0) {
-            /* MIME text/plain or text/markdown record */
             const size_t copy_n = payload_len < (max_len - 1) ? payload_len : (max_len - 1);
             memcpy(out_text, payload, copy_n);
             out_text[copy_n] = '\0';
@@ -289,12 +341,12 @@ bool note4_nfc_poll_incoming_ndef(char *out_text, size_t max_len)
     memset(user_mem, 0, sizeof(user_mem));
     esp_err_t err = ESP_OK;
 
-    if (s_bus_lock) xSemaphoreTakeRecursive(s_bus_lock, portMAX_DELAY);
+    note4_board_i2c_lock();
     for (uint8_t blk = 0; blk < 12 && err == ESP_OK; ++blk) {
         const uint8_t reg = (uint8_t)(1U + blk);
         err = i2c_master_transmit_receive(s_nfc_dev, &reg, 1, user_mem + blk * 16, 16, 40);
     }
-    if (s_bus_lock) xSemaphoreGiveRecursive(s_bus_lock);
+    note4_board_i2c_unlock();
 
     if (err != ESP_OK) {
         return false;

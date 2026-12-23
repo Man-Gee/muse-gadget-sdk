@@ -119,6 +119,7 @@ extern void note4_companion_sync_boot_rotation(void);
 extern void note4_companion_notify_muse_image(bool active, int duration_ms);
 extern void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h);
 extern void note4_board_notify_sleep_state(bool sleeping_drawn);
+extern bool note4_board_is_sleep_settled(void);
 extern bool note4_companion_is_text_layout(void);
 extern bool note4_companion_enter_sleep_standby(void);
 bool muse_ui_note4_avatar_dither_box(int *x0, int *y0, int *x1, int *y1);
@@ -3875,7 +3876,7 @@ static void apply_brightness(int pct)
 bool muse_ui_dark(void)
 {
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    return s_dark && s_note4_sleep_drawn;
+    return note4_board_is_sleep_settled();
 #else
     return s_dark;
 #endif

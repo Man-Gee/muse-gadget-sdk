@@ -10,10 +10,12 @@
 #include "esp_log.h"
 #include "note4_pins.h"
 
+extern void note4_board_i2c_lock(void);
+extern void note4_board_i2c_unlock(void);
+
 static const char *TAG = "note4_rtc";
 
 static i2c_master_dev_handle_t s_rtc_dev = NULL;
-static SemaphoreHandle_t s_bus_lock = NULL;
 static bool s_rtc_ready = false;
 static time_t s_last_synced_epoch = 0;
 
@@ -29,16 +31,12 @@ static inline uint8_t bin_to_bcd(uint8_t val)
 
 static void lock_bus(void)
 {
-    if (s_bus_lock) {
-        xSemaphoreTakeRecursive(s_bus_lock, portMAX_DELAY);
-    }
+    note4_board_i2c_lock();
 }
 
 static void unlock_bus(void)
 {
-    if (s_bus_lock) {
-        xSemaphoreGiveRecursive(s_bus_lock);
-    }
+    note4_board_i2c_unlock();
 }
 
 /* Convert broken-down UTC struct tm to Unix epoch without touching TZ env. */
@@ -60,8 +58,8 @@ static time_t utc_tm_to_epoch(const struct tm *t)
 
 esp_err_t note4_rtc_init(i2c_master_bus_handle_t bus, SemaphoreHandle_t bus_lock)
 {
+    (void)bus_lock;
     ESP_RETURN_ON_FALSE(bus != NULL, ESP_ERR_INVALID_ARG, TAG, "null i2c bus");
-    s_bus_lock = bus_lock;
 
     const i2c_device_config_t cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
@@ -186,7 +184,7 @@ esp_err_t note4_rtc_sync_from_system_time(void)
     if (now < 1735689600) { /* System clock not synced via SNTP yet */
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_last_synced_epoch != 0 && (now - s_last_synced_epoch) < 600) {
+    if (s_last_synced_epoch != 0 && (now - s_last_synced_epoch) < 3600) {
         return ESP_OK;
     }
 
@@ -206,9 +204,9 @@ esp_err_t note4_rtc_sync_from_system_time(void)
     esp_err_t err = note4_rtc_write_utc(&sys_utc);
     if (err == ESP_OK) {
         s_last_synced_epoch = now;
-        ESP_LOGI(TAG, "Synced PCF8563 RTC to system UTC (%04d-%02d-%02d %02d:%02d:%02d)",
+        ESP_LOGI(TAG, "Synced SNTP time to PCF8563 RTC (%04d-%02d-%02d %02d:%02d UTC)",
                  sys_utc.tm_year + 1900, sys_utc.tm_mon + 1, sys_utc.tm_mday,
-                 sys_utc.tm_hour, sys_utc.tm_min, sys_utc.tm_sec);
+                 sys_utc.tm_hour, sys_utc.tm_min);
     }
     return err;
 }

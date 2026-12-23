@@ -32,6 +32,7 @@
 
 ```bash
 cd ~/Documents/esp32/muse-gadget-sdk/esp32
+rm -f build-muse-zectrix-note4/sdkconfig build-muse-zectrix-note4/sdkconfig.old
 idf.py -B build-muse-zectrix-note4 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-zectrix-note4" build
 ESPBAUD=115200 idf.py -B build-muse-zectrix-note4 flash
 ```

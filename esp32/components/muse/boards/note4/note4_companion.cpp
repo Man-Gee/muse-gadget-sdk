@@ -292,6 +292,13 @@ int s_pomo_seconds_left = 25 * 60;
 int s_pomo_completed = 0;
 int64_t s_pomo_last_tick_us = 0;
 
+void ArmCompanionTimerLocked();
+
+int EffectiveSystemSleepSeconds()
+{
+    return (s_standby_minutes > 0) ? (static_cast<int>(s_standby_minutes) * 60) : 180;
+}
+
 void Lock()
 {
     if (s_lock) xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
@@ -555,6 +562,11 @@ void SaveCorePrefsToNvsNow()
     nvs_set_u32(h, "ofs", static_cast<uint32_t>(s_char_offset));
     nvs_commit(h);
     nvs_close(h);
+
+    const int want_sleep_s = EffectiveSystemSleepSeconds();
+    if (muse_settings_sleep_s() != want_sleep_s) {
+        muse_settings_set_sleep_s(want_sleep_s);
+    }
 }
 
 void EnsureNote4SpeakerDspTuning()
@@ -2403,10 +2415,75 @@ void RequestReturnToActiveScreenLocked(bool force_full)
     }
 }
 
+void ArmCompanionTimerLocked()
+{
+    if (!s_minute_timer) {
+        return;
+    }
+    (void)esp_timer_stop(s_minute_timer);
+
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    uint64_t delay_ms = 60000ULL;
+
+    if (s_pomo_running) {
+        if (s_overlay == OverlayView::kPomodoro && s_pomo_seconds_left <= 65) {
+            delay_ms = 1000ULL;
+        } else {
+            delay_ms = 5000ULL;
+        }
+    } else if (s_standby_active || muse_state_asleep()) {
+        struct tm tmv;
+        bool synced = false;
+        if (s_standby_active && GetLocalBrokenTime(&tmv, &synced) && synced) {
+            const int sec_rem = 60 - (tmv.tm_sec % 60);
+            delay_ms = static_cast<uint64_t>(sec_rem) * 1000ULL + 150ULL;
+        } else {
+            delay_ms = 300000ULL; /* 5 min backstop when clock is unsynced or Standby=OFF */
+        }
+    } else {
+        struct tm tmv;
+        bool synced = false;
+        const bool shows_header_clock =
+            (s_overlay == OverlayView::kDeskStatusMemo) ||
+            (s_primary_mode == NOTE4_MODE_MUSE && s_muse_transcript_screen && s_overlay == OverlayView::kNone);
+        if (shows_header_clock && GetLocalBrokenTime(&tmv, &synced) && synced) {
+            const int sec_rem = 60 - (tmv.tm_sec % 60);
+            delay_ms = static_cast<uint64_t>(sec_rem) * 1000ULL + 150ULL;
+        } else {
+            delay_ms = 60000ULL;
+        }
+
+        if (s_ebook_voice_active && s_ebook_voice_hide_ms > 0) {
+            const int64_t rem = s_ebook_voice_hide_ms - now_ms;
+            const uint64_t pill_ms = (rem <= 250) ? 250ULL : static_cast<uint64_t>(rem);
+            if (pill_ms < delay_ms) {
+                delay_ms = pill_ms;
+            }
+        }
+        if (s_standby_minutes > 0 && s_last_user_activity_ms > 0) {
+            const int64_t stby_due =
+                s_last_user_activity_ms + static_cast<int64_t>(s_standby_minutes) * 60000LL;
+            const int64_t rem = stby_due - now_ms;
+            const uint64_t stby_ms = (rem <= 1000) ? 1000ULL : static_cast<uint64_t>(rem);
+            if (stby_ms < delay_ms) {
+                delay_ms = stby_ms;
+            }
+        }
+    }
+
+    if (delay_ms < 250ULL) {
+        delay_ms = 250ULL;
+    }
+    (void)esp_timer_start_once(s_minute_timer, delay_ms * 1000ULL);
+}
+
 void OnPeriodicTimer(void *arg)
 {
     (void)arg;
-    (void)note4_rtc_sync_from_system_time();
+    /* Never touch I2C0 / GPIO42 rail while asleep or in Standby */
+    if (!muse_state_asleep() && !s_standby_active) {
+        (void)note4_rtc_sync_from_system_time();
+    }
 
     Lock();
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
@@ -2417,6 +2494,9 @@ void OnPeriodicTimer(void *arg)
     const muse_mode_t mm = muse_state_mode(&secs);
     if (mm != MUSE_MODE_IDLE || !MusePairedReady() || s_pomo_running || CheckMuseImageShown()) {
         s_last_user_activity_ms = now_ms;
+        if (s_pomo_running) {
+            muse_input_keep_lit("pomodoro");
+        }
     }
 
     if (s_pomo_running) {
@@ -2446,10 +2526,14 @@ void OnPeriodicTimer(void *arg)
         }
     }
 
-    /* Check Zero-mW Standby Desk Clock entry or minute tick */
+    /* Check Zero-mW Standby Desk Clock entry or minute-aligned tick */
     if (!s_standby_active && s_standby_minutes > 0 &&
+        MusePairedReady() && !s_native_muse_menu_active && !CheckMuseImageShown() && !s_pomo_running &&
         s_last_user_activity_ms > 0 &&
         (now_ms - s_last_user_activity_ms) >= static_cast<int64_t>(s_standby_minutes) * 60000LL) {
+        if (s_overlay != OverlayView::kNone && s_overlay != OverlayView::kAgentInfoCard) {
+            s_overlay = OverlayView::kNone;
+        }
         s_standby_active = true;
         struct tm tmv;
         s_last_standby_min = GetLocalBrokenTime(&tmv, nullptr) ? tmv.tm_min : -1;
@@ -2485,6 +2569,7 @@ void OnPeriodicTimer(void *arg)
     if (need_redraw && note4_companion_owns_screen()) {
         RequestRenderLocked(force_full);
     }
+    ArmCompanionTimerLocked();
     Unlock();
 }
 
@@ -2574,6 +2659,10 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
 
     EnsureNote4SpeakerDspTuning();
     (void)muse_settings_set_rotation(static_cast<int>(s_rotation));
+    const int boot_sleep_s = EffectiveSystemSleepSeconds();
+    if (muse_settings_sleep_s() != boot_sleep_s) {
+        muse_settings_set_sleep_s(boot_sleep_s);
+    }
 
     note4_canvas_init(s_comp_canvas, s_rotation);
     note4_canvas_init(s_last_muse_canvas, s_rotation);
@@ -2594,11 +2683,13 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         targs.name = "note4_tick";
         targs.skip_unhandled_events = true;
         if (esp_timer_create(&targs, &s_minute_timer) == ESP_OK) {
-            (void)esp_timer_start_periodic(s_minute_timer, 5ULL * 1000000ULL);
+            Lock();
+            ArmCompanionTimerLocked();
+            Unlock();
         }
     }
 
-    ESP_LOGI(TAG, "NOTE4 Companion v3.6 ready (rot=%d deg, layout=%s, tz=%+dm, stby=%um, dsp=%s)",
+    ESP_LOGI(TAG, "NOTE4 Companion v3.9 ready (rot=%d deg, layout=%s, tz=%+dm, stby=%um, dsp=%s)",
              note4_rotation_degrees(s_rotation),
              s_muse_transcript_screen ? "TEXT" : "FACE",
              static_cast<int>(s_tz_offset_min),
@@ -2706,6 +2797,55 @@ extern "C" bool note4_companion_has_pending_render(void)
     return s_comp_needs_render;
 }
 
+extern "C" bool note4_companion_has_pending_work(void)
+{
+    return s_comp_needs_render ||
+           s_pending_hide_lvgl_image ||
+           s_pending_save_note ||
+           s_pending_spk_dsp_save ||
+           s_pending_scan_library ||
+           s_pending_open_book ||
+           s_pending_open_if_needed ||
+           s_pending_reflow_chapter ||
+           s_pending_memo_save ||
+           s_pending_history_save ||
+           s_pending_bookmarks_save ||
+           s_pending_book_save ||
+           s_pending_prefs_save;
+}
+
+extern "C" uint32_t note4_companion_recommended_worker_wait_ms(void)
+{
+    if (note4_companion_has_pending_work()) {
+        return 0;
+    }
+    if (s_standby_active || muse_state_asleep()) {
+        return UINT32_MAX;
+    }
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    uint32_t wait_ms = note4_companion_is_turn_busy() ? 150U : 2500U;
+
+    if (s_primary_mode == NOTE4_MODE_MUSE &&
+        s_muse_transcript_screen &&
+        s_overlay == OverlayView::kNone &&
+        s_muse_dirty) {
+        const int64_t elapsed = now_ms - s_last_muse_draw_ms;
+        const uint32_t rem = (elapsed >= 220) ? 20U : static_cast<uint32_t>(220 - elapsed);
+        if (rem < wait_ms) wait_ms = rem;
+    }
+    if (s_vol_toast_until_ms > 0) {
+        const int64_t rem = s_vol_toast_until_ms - now_ms;
+        const uint32_t t_ms = (rem <= 30) ? 30U : static_cast<uint32_t>(std::min<int64_t>(rem, 3000));
+        if (t_ms < wait_ms) wait_ms = t_ms;
+    }
+    if (s_muse_image_active && s_muse_image_until_ms > 0) {
+        const int64_t rem = s_muse_image_until_ms - now_ms;
+        const uint32_t i_ms = (rem <= 30) ? 30U : static_cast<uint32_t>(std::min<int64_t>(rem, 5000));
+        if (i_ms < wait_ms) wait_ms = i_ms;
+    }
+    return wait_ms;
+}
+
 extern "C" bool note4_companion_is_agent_card_shown(void)
 {
     return s_overlay == OverlayView::kAgentInfoCard;
@@ -2731,9 +2871,17 @@ extern "C" bool note4_companion_is_standby(void)
 extern "C" bool note4_companion_enter_sleep_standby(void)
 {
     Lock();
-    if (!MusePairedReady() || s_native_muse_menu_active || CheckMuseImageShown() || s_pomo_running) {
+    if (s_standby_minutes == 0 ||
+        !MusePairedReady() ||
+        s_native_muse_menu_active ||
+        CheckMuseImageShown() ||
+        s_pomo_running) {
+        ArmCompanionTimerLocked();
         Unlock();
         return false;
+    }
+    if (s_overlay != OverlayView::kNone && s_overlay != OverlayView::kAgentInfoCard) {
+        s_overlay = OverlayView::kNone;
     }
     if (!s_standby_active) {
         s_standby_active = true;
@@ -2741,8 +2889,32 @@ extern "C" bool note4_companion_enter_sleep_standby(void)
         s_last_standby_min = GetLocalBrokenTime(&tmv, nullptr) ? tmv.tm_min : -1;
         RequestRenderLocked(true);
     }
+    ArmCompanionTimerLocked();
     Unlock();
     return true;
+}
+
+extern "C" void note4_companion_on_system_sleep_changed(bool asleep)
+{
+    if (asleep) {
+        if (!note4_companion_enter_sleep_standby()) {
+            Lock();
+            if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) {
+                note4_nfc_set_power(false);
+            }
+            ArmCompanionTimerLocked();
+            Unlock();
+        }
+    } else {
+        if (!note4_companion_wake_from_standby()) {
+            Lock();
+            if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) {
+                note4_nfc_set_power(true);
+            }
+            ArmCompanionTimerLocked();
+            Unlock();
+        }
+    }
 }
 
 extern "C" void note4_companion_note_user_activity(void)
@@ -2755,6 +2927,7 @@ extern "C" bool note4_companion_wake_from_standby(void)
     Lock();
     s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
     if (!s_standby_active) {
+        ArmCompanionTimerLocked();
         Unlock();
         return false;
     }
@@ -2764,6 +2937,7 @@ extern "C" bool note4_companion_wake_from_standby(void)
     if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) {
         note4_nfc_set_power(true);
     }
+    ArmCompanionTimerLocked();
     RequestReturnToActiveScreenLocked(true);
     Unlock();
     return true;
@@ -3476,9 +3650,11 @@ extern "C" bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
         SaveCorePrefsToNvsNow();
     }
 
-    /* 2. Poll Two-Way NT3H2111 NFC Tag for incoming phone-beamed notes */
+    /* 2. Service interrupt-detected Two-Way NT3H2111 NFC beams (zero idle I2C polling) */
 #if CONFIG_NOTE4_FEATURE_NFC_PORTAL
-    if (!s_standby_active && (now_ms - s_last_nfc_poll_ms) >= 650) {
+    if (!s_standby_active && !muse_state_asleep() &&
+        note4_nfc_has_pending_field_activity() &&
+        (now_ms - s_last_nfc_poll_ms) >= 110) {
         s_last_nfc_poll_ms = now_ms;
         char nfc_note[320] = {0};
         if (note4_nfc_poll_incoming_ndef(nfc_note, sizeof(nfc_note))) {
@@ -4005,6 +4181,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             }
                             s_standby_minutes = kStandbyOptionsMin[(cur_i + 1) % kNumStandbyOptions];
                             s_pending_prefs_save = true;
+                            ArmCompanionTimerLocked();
                             RequestRenderLocked(false);
                             break;
                         }
@@ -4261,6 +4438,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                 if (ev == NOTE4_EV_UP_STEP) {
                     s_pomo_running = !s_pomo_running;
                     s_pomo_last_tick_us = esp_timer_get_time();
+                    ArmCompanionTimerLocked();
                     RequestRenderLocked(false);
                 } else if (ev == NOTE4_EV_DOWN_STEP) {
                     s_pomo_running = false;
@@ -4448,6 +4626,7 @@ extern "C" void note4_companion_set_clock_config(int64_t unix_epoch_sec,
     }
     s_pending_prefs_save = true;
     s_muse_dirty = true;
+    ArmCompanionTimerLocked();
     if (note4_companion_owns_screen()) {
         RequestRenderLocked(false);
     } else {
@@ -4510,11 +4689,14 @@ extern "C" void note4_companion_notify_network_change(void)
 {
     Lock();
     s_muse_dirty = true;
-    if (s_overlay == OverlayView::kDeskStatusMemo ||
-        (s_primary_mode == NOTE4_MODE_EBOOK && s_overlay == OverlayView::kNone && !s_book.IsOpen())) {
-        RequestRenderLocked(false);
-    } else {
-        note4_board_notify_epd();
+    /* Do not wake e-paper during Standby when muse_wifi_nap intentionally disconnects Wi-Fi */
+    if (!s_standby_active && !muse_state_asleep()) {
+        if (s_overlay == OverlayView::kDeskStatusMemo ||
+            (s_primary_mode == NOTE4_MODE_EBOOK && s_overlay == OverlayView::kNone && !s_book.IsOpen())) {
+            RequestRenderLocked(false);
+        } else {
+            note4_board_notify_epd();
+        }
     }
     Unlock();
 }

@@ -21,6 +21,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
+#if CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 
 static const char *TAG = "note4_epd";
 
@@ -35,9 +39,13 @@ static const char *TAG = "note4_epd";
 struct note4_epd_s {
     spi_device_handle_t spi;
     SemaphoreHandle_t lock;
+#if CONFIG_PM_ENABLE
+    esp_pm_lock_handle_t pm_lock;
+    bool pm_held;
+#endif
     uint8_t *shadow;      /* 15,000-byte committed 1bpp frame (1=white, 0=black) */
     uint8_t *dma_buf;     /* 1,024-byte internal DMA transfer buffer */
-    bool powered;
+    volatile bool powered;
     bool internal_power_on;
     bool has_base_frame;
     bool pending_clean;
@@ -50,6 +58,27 @@ static void pin_hold_level(gpio_num_t pin, int level)
     gpio_hold_dis(pin);
     gpio_set_level(pin, level);
     gpio_hold_en(pin);
+}
+
+static void epd_pm_hold(note4_epd_handle_t h, bool hold)
+{
+#if CONFIG_PM_ENABLE
+    if (!h->pm_lock || hold == h->pm_held) {
+        return;
+    }
+    if (hold) {
+        if (esp_pm_lock_acquire(h->pm_lock) == ESP_OK) {
+            h->pm_held = true;
+        }
+    } else {
+        if (esp_pm_lock_release(h->pm_lock) == ESP_OK) {
+            h->pm_held = false;
+        }
+    }
+#else
+    (void)h;
+    (void)hold;
+#endif
 }
 
 static esp_err_t wait_busy(uint32_t timeout_ms)
@@ -187,16 +216,13 @@ static esp_err_t power_on_locked(note4_epd_handle_t h)
     if (h->powered) {
         return ESP_OK;
     }
+    epd_pm_hold(h, true);
+    gpio_pullup_en(NOTE4_EPD_PIN_BUSY);
     pin_hold_level(NOTE4_EPD_PIN_POWER, 1);
     gpio_set_level(NOTE4_EPD_PIN_CS, 1);
     gpio_set_level(NOTE4_EPD_PIN_DC, 1);
-    vTaskDelay(pdMS_TO_TICKS(15));
-
-    esp_err_t err = prepare_otp_refresh(h);
-    if (err != ESP_OK) {
-        pin_hold_level(NOTE4_EPD_PIN_POWER, 0);
-        return err;
-    }
+    gpio_set_level(NOTE4_EPD_PIN_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(12));
     h->powered = true;
     return ESP_OK;
 }
@@ -204,6 +230,7 @@ static esp_err_t power_on_locked(note4_epd_handle_t h)
 static esp_err_t power_off_locked(note4_epd_handle_t h)
 {
     if (!h->powered) {
+        epd_pm_hold(h, false);
         return ESP_OK;
     }
     if (h->internal_power_on) {
@@ -214,8 +241,12 @@ static esp_err_t power_off_locked(note4_epd_handle_t h)
     gpio_set_level(NOTE4_EPD_PIN_RST, 0);
     gpio_set_level(NOTE4_EPD_PIN_CS, 0);
     gpio_set_level(NOTE4_EPD_PIN_DC, 0);
+    /* Disable GPIO8 internal pull-up while GPIO6 is cut so zero current
+     * back-feeds through SSD2683's BUSY ESD diode into unpowered VDD. */
+    gpio_pullup_dis(NOTE4_EPD_PIN_BUSY);
     pin_hold_level(NOTE4_EPD_PIN_POWER, 0);
     h->powered = false;
+    epd_pm_hold(h, false);
     return ESP_OK;
 }
 
@@ -458,6 +489,10 @@ esp_err_t note4_epd_init(note4_epd_handle_t *out_handle)
     }
     memset(h->shadow, 0xFF, NOTE4_EPD_1BPP_BYTES);
 
+#if CONFIG_PM_ENABLE
+    (void)esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "note4_epd", &h->pm_lock);
+#endif
+
     const gpio_config_t out_cfg = {
         .pin_bit_mask = (1ULL << NOTE4_EPD_PIN_POWER) |
                         (1ULL << NOTE4_EPD_PIN_RST)   |
@@ -506,6 +541,11 @@ esp_err_t note4_epd_init(note4_epd_handle_t *out_handle)
                         TAG, "spi add device");
 
     ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "initial power on");
+    err = prepare_otp_refresh(h);
+    if (err != ESP_OK) {
+        (void)power_off_locked(h);
+        return err;
+    }
     *out_handle = h;
     ESP_LOGI(TAG, "SSD2683 400x300 e-paper (1bpp OTP + 4-gray vendor LUT) ready on SPI3");
     return ESP_OK;
@@ -527,6 +567,11 @@ esp_err_t note4_epd_power_off(note4_epd_handle_t handle)
     esp_err_t err = power_off_locked(handle);
     xSemaphoreGive(handle->lock);
     return err;
+}
+
+bool note4_epd_is_powered(note4_epd_handle_t handle)
+{
+    return handle ? handle->powered : false;
 }
 
 esp_err_t note4_epd_refresh_full_1bpp(note4_epd_handle_t handle,
