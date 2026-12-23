@@ -35,6 +35,7 @@
 
 extern "C" {
 #include "muse_audio.h"
+#include "muse_battery.h"
 #include "muse_input.h"
 #include "muse_link.h"
 #include "muse_menu.h"
@@ -434,7 +435,7 @@ std::string SanitizeSlug(const char *title)
     return slug;
 }
 
-void TrimChatHistoryLocked()
+void TrimChatHistoryLocked(bool allow_drop_oldest = true)
 {
     if (!s_chat_history.empty() && s_chat_history.back().text.size() > kMaxSingleMsgBytes) {
         size_t cut = kMaxSingleMsgBytes;
@@ -443,6 +444,10 @@ void TrimChatHistoryLocked()
             --cut;
         }
         s_chat_history.back().text.resize(cut);
+    }
+
+    if (!allow_drop_oldest) {
+        return;
     }
 
     size_t total_bytes = 0;
@@ -1275,16 +1280,16 @@ void RebuildChatMarkdownLocked(int avail_w, int avail_h, muse_mode_t mm)
         if (it.is_user && !s_show_user_tx) continue;
         if (!it.is_user && !eff_agent) continue;
 
-        if (i == latest_turn_idx) {
-            prefix_before_latest = md;
-        }
-
         if (any_written) {
             if (it.is_user || !prev_was_user) {
                 md.append("\n\n---\n\n");
             } else {
                 md.append("\n\n");
             }
+        }
+
+        if (i == latest_turn_idx) {
+            prefix_before_latest = md;
         }
 
         if (it.is_user) {
@@ -1314,13 +1319,18 @@ void RebuildChatMarkdownLocked(int avail_w, int avail_h, muse_mode_t mm)
     }
 
     if (mm == MUSE_MODE_LISTENING && s_show_user_tx && !s_turn_has_user_entry) {
-        prefix_before_latest = md;
         if (any_written) md.append("\n\n---\n\n");
+        prefix_before_latest = md;
         md.append("> **You...:** Listening — release OK to send");
         any_written = true;
     } else if (mm == MUSE_MODE_THINKING && eff_agent &&
                !s_chat_history.empty() && s_chat_history.back().is_user) {
-        if (any_written) md.append("\n\n");
+        if (any_written) {
+            md.append(s_show_user_tx ? "\n\n" : "\n\n---\n\n");
+        }
+        if (!s_show_user_tx) {
+            prefix_before_latest = md;
+        }
         md.append("**Muse:** Thinking...");
         any_written = true;
     }
@@ -1346,7 +1356,12 @@ void RebuildChatMarkdownLocked(int avail_w, int avail_h, muse_mode_t mm)
             note4::MdDocumentLayout prefix_doc;
             note4::LayoutRichMarkdown(prefix_before_latest.data(), prefix_before_latest.size(),
                                       avail_w, avail_h, &prefix_doc);
-            const size_t target_line = prefix_doc.lines.size();
+            size_t target_line = prefix_doc.lines.size();
+            while (target_line < s_chat_md_doc.lines.size() &&
+                   (s_chat_md_doc.lines[target_line].kind == note4::MdLineKind::kSpacer ||
+                    s_chat_md_doc.lines[target_line].kind == note4::MdLineKind::kHrule)) {
+                ++target_line;
+            }
             for (size_t p = 0; p < s_chat_md_doc.pages.size(); ++p) {
                 const auto &sl = s_chat_md_doc.pages[p];
                 if (sl.first_line + sl.line_count > target_line) {
@@ -2169,8 +2184,8 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
     DrawTopHeader(c, "Desk Memo & Checklist");
 
     int y = kBodyTopY;
-    /* Compact rounded System Status card */
-    note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, 44, 6, true);
+    /* Compact rounded System Status + Battery/Light-Sleep card */
+    note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, 62, 6, true);
 
     struct tm tmv;
     bool synced = false;
@@ -2209,9 +2224,37 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
                       fs_used_t10 / 10u, fs_used_t10 % 10u,
                       fs_tot_t10 / 10u, fs_tot_t10 % 10u);
     }
-    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 23,
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 22,
                                         line2, safe_w - 18, NOTE4_FONT_UI_SMALL, false, false);
-    y += 50;
+
+    muse_battery_t bm{};
+    muse_battery_read(&bm);
+    char line3[128];
+    if (bm.started && bm.secs > 0) {
+        const unsigned hrs = static_cast<unsigned>(bm.secs / 3600);
+        const unsigned mins = static_cast<unsigned>((bm.secs % 3600) / 60);
+        const int sleep_pct = (bm.slept_pm >= 0) ? ((bm.slept_pm + 5) / 10) : 0;
+        int rate10 = 0, full_h = 0;
+        if (muse_battery_drain(&bm, &rate10, &full_h)) {
+            std::snprintf(line3, sizeof(line3), "%s %uh%02um · %d%%->%d%% (%d.%d%%/h) · Sleep %d%%",
+                          bm.running ? "Bat" : "Last",
+                          hrs, mins, bm.pct_start, bm.pct_now,
+                          rate10 / 10, rate10 % 10, sleep_pct);
+        } else {
+            std::snprintf(line3, sizeof(line3), "%s %uh%02um · %d%%->%d%% · LightSleep %d%% (%luw)",
+                          bm.running ? "Bat" : "Last",
+                          hrs, mins, bm.pct_start, bm.pct_now,
+                          sleep_pct, static_cast<unsigned long>(bm.sleeps));
+        }
+    } else {
+        std::snprintf(line3, sizeof(line3),
+                      s_charging ? "USB Charging (%d%%) · Unplug to measure sleep/drain"
+                                 : "Battery Meter Ready (%d%%) · Unplug USB to measure",
+                      s_bat_pct);
+    }
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 40,
+                                        line3, safe_w - 18, NOTE4_FONT_UI_SMALL, false, false);
+    y += 68;
 
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
     const size_t cb_count = note4::CountMarkdownCheckboxes(s_memo_text);
@@ -3284,6 +3327,7 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
     }
 
     bool changed = false;
+    bool reset_scroll_for_new_turn = false;
     if (!s_chat_history.empty() && s_chat_history.back().is_user &&
         (!s_chat_history.back().is_final || s_listening_turn_open ||
          s_chat_history.back().text == norm)) {
@@ -3291,6 +3335,9 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
             s_chat_history.back().text = std::move(norm);
             s_chat_history.back().is_final = is_final;
             changed = true;
+            if (!s_turn_has_agent_entry) {
+                reset_scroll_for_new_turn = true;
+            }
         }
     } else if (!s_chat_history.empty() && !s_chat_history.back().is_user &&
                !s_chat_history.back().is_final && !s_turn_has_user_entry) {
@@ -3316,6 +3363,8 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
             uitem.is_final = is_final;
             uitem.text = std::move(norm);
             s_chat_history.push_back(std::move(uitem));
+            s_turn_has_agent_entry = false;
+            reset_scroll_for_new_turn = true;
             changed = true;
         }
     }
@@ -3328,8 +3377,10 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
     }
 
     if (changed) {
-        TrimChatHistoryLocked();
-        s_chat_user_scrolled = false;
+        TrimChatHistoryLocked(!s_turn_has_agent_entry);
+        if (reset_scroll_for_new_turn) {
+            s_chat_user_scrolled = false;
+        }
         s_chat_doc_dirty = true;
         s_muse_dirty = true;
         note4_board_notify_epd();
@@ -3418,7 +3469,7 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
         s_pending_history_save = true;
     }
     if (changed) {
-        TrimChatHistoryLocked();
+        TrimChatHistoryLocked(is_final || match_idx < 0);
         s_chat_doc_dirty = true;
         s_muse_dirty = true;
     }
@@ -3515,7 +3566,7 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
     if (is_final) {
         s_pending_history_save = true;
     }
-    TrimChatHistoryLocked();
+    TrimChatHistoryLocked(is_final || match_idx < 0);
     if (is_final && !s_chat_history.empty() && !s_chat_history.back().is_user) {
         MaybeAutoShowRichMarkdownLocked(s_chat_history.back().text);
     }
@@ -4534,9 +4585,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
         if (ev == NOTE4_EV_DOWN_STEP) {
             if (s_chat_page_idx + 1 < s_chat_md_doc.pages.size()) {
                 s_chat_page_idx++;
-                if (s_chat_page_idx + 1 >= s_chat_md_doc.pages.size()) {
-                    s_chat_user_scrolled = false;
-                }
+                s_chat_user_scrolled = true;
                 RequestRenderLocked(false);
             }
             Unlock();

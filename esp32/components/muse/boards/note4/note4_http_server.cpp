@@ -34,6 +34,7 @@
 #include "note4_rtc_pcf8563.h"
 
 extern "C" {
+#include "muse_battery.h"
 #include "muse_input.h"
 #include "muse_wifi.h"
 typedef enum { OTA_OWNER_NONE = 0, OTA_OWNER_WIFI = 1, OTA_OWNER_BLE = 2 } ota_owner_t;
@@ -277,6 +278,17 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
       </div>
 
       <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <h2 style="margin:0">Battery &amp; Light-Sleep Monitor</h2>
+          <div class="row">
+            <button class="sec" onclick="loadPower(false)">Refresh</button>
+            <button class="sec" onclick="loadPower(true)">Reset Meter</button>
+          </div>
+        </div>
+        <div id="pwrSummary" class="muted" style="line-height:1.55">Loading battery telemetry...</div>
+      </div>
+
+      <div class="card">
         <h2>Wi-Fi Firmware OTA Update</h2>
         <label class="drop" id="otaDrop">
           <input type="file" id="otaIn" accept=".bin">
@@ -392,7 +404,30 @@ $('otaIn').onchange=e=>uploadOta(e.target.files[0]);
 const od=$('otaDrop');
 od.ondragover=e=>e.preventDefault();
 od.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length)uploadOta(e.dataTransfer.files[0]);};
+async function loadPower(reset){
+  if(reset && !confirm('Reset on-device battery & light-sleep run counters?'))return;
+  try{
+    const r=await fetch(reset?'/api/power?reset=1':'/api/power',{method:reset?'POST':'GET',headers:pinHdr()});
+    const d=await r.json();
+    const m=d.live||{};
+    const bPct=Array.isArray(m.battery_pct)?`${m.battery_pct[0]}% &rarr; ${m.battery_pct[1]}%`:'--';
+    const bMv=Array.isArray(m.battery_mv)?`${m.battery_mv[0]} &rarr; ${m.battery_mv[1]} mV`:'--';
+    const hrs=m.secs?((m.secs/3600).toFixed(2)+' h'):'0.00 h';
+    const drain=(d.drain_pct_per_h!==null && d.drain_pct_per_h!==undefined)
+      ?` &middot; <strong>${d.drain_pct_per_h.toFixed(1)}%/h</strong> (~${d.est_full_hours}h full)`
+      :'';
+    const locks=Array.isArray(m.locks)&&m.locks.length
+      ?m.locks.slice(0,4).map(l=>`${l.name}:${l.held}%`).join(', ')
+      :'none';
+    $('pwrSummary').innerHTML=
+      `<strong>${m.running?'On Battery':'USB Connected'}</strong> &middot; Run: ${hrs}${drain}<br>`+
+      `Gauge: ${bPct} (${bMv})<br>`+
+      `Light Sleep: <strong>${m.slept??0}%</strong> (${m.sleeps??0} wakes) &middot; Resting: ${m.resting??0}% &middot; Busy: ${m.busy??0}%<br>`+
+      `Top PM Locks: <code>${locks}</code>`;
+  }catch(e){$('pwrSummary').textContent='Battery telemetry unavailable';}
+}
 refreshStatus();
+loadPower(false);
 </script>
 </body>
 </html>
@@ -896,6 +931,54 @@ esp_err_t HandlePostOta(httpd_req_t *req)
     return ESP_OK;
 }
 
+esp_err_t HandlePower(httpd_req_t *req)
+{
+    char query[64] = {0};
+    char rst[8] = {0};
+    const bool do_reset =
+        (req->method == HTTP_POST) &&
+        (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+         httpd_query_key_value(query, "reset", rst, sizeof(rst)) == ESP_OK &&
+         rst[0] == '1');
+    if (do_reset) {
+        if (!CheckPinAuth(req)) return ESP_OK;
+        muse_battery_reset();
+    }
+
+    muse_battery_t b{};
+    muse_battery_read(&b);
+    int rate10 = 0, full_h = 0;
+    const bool has_drain = muse_battery_drain(&b, &rate10, &full_h);
+
+    constexpr size_t kCap = 2048;
+    char *live = static_cast<char *>(heap_caps_malloc(kCap, MALLOC_CAP_8BIT));
+    if (!live) {
+        return httpd_resp_send_500(req);
+    }
+    muse_battery_json(live, kCap);
+    const char *saved = muse_battery_saved_json();
+
+    std::string out = "{";
+    if (has_drain) {
+        char dbuf[96];
+        std::snprintf(dbuf, sizeof(dbuf), "\"drain_pct_per_h\":%d.%d,\"est_full_hours\":%d,",
+                      rate10 / 10, rate10 % 10, full_h);
+        out += dbuf;
+    } else {
+        out += "\"drain_pct_per_h\":null,\"est_full_hours\":null,";
+    }
+    out += "\"live\":";
+    out += (live[0] != '\0') ? live : "{}";
+    out += ",\"saved\":";
+    out += (saved && saved[0] != '\0') ? saved : "null";
+    out += "}";
+    heap_caps_free(live);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, out.c_str());
+}
+
 esp_err_t HandleGetScreenBmp(httpd_req_t *req)
 {
     constexpr size_t kBmpCap = 17000;
@@ -977,7 +1060,7 @@ extern "C" esp_err_t note4_http_server_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = CONFIG_NOTE4_UPLOAD_SERVER_PORT;
-    cfg.max_uri_handlers = 18;
+    cfg.max_uri_handlers = 20;
     cfg.stack_size = 8192;
     cfg.recv_wait_timeout = 30;
     cfg.send_wait_timeout = 15;
@@ -1015,6 +1098,8 @@ extern "C" esp_err_t note4_http_server_start(void)
     register_route("/api/config",       HTTP_POST,   HandlePostConfig);
     register_route("/api/ota",          HTTP_POST,   HandlePostOta);
     register_route("/api/ota",          HTTP_PUT,    HandlePostOta);
+    register_route("/api/power",        HTTP_GET,    HandlePower);
+    register_route("/api/power",        HTTP_POST,   HandlePower);
     register_route("/api/screen.bmp",   HTTP_GET,    HandleGetScreenBmp);
 
     ESP_LOGI(TAG, "NOTE4 Desk Companion & OTA Portal listening on http://%s:%d/",
