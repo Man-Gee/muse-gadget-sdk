@@ -11,6 +11,13 @@ CONFIG_MUSE_DEVICE_MODEL_NAME="ZecTrix NOTE4"
 CONFIG_MUSE_BOARD_ZECTRIX_NOTE4=y
 CONFIG_MUSE_DEVICE_GUIDE="devices/guides/zectrix-note4.md"
 
+# Optimize all ESP-IDF, mbedTLS, lwIP, NimBLE, and Muse components for size (-Os)
+# so the 1.2 MB GNU Unifont CJK glyph table, EPUB reader, and PM light sleep fit
+# comfortably inside the 4 MB dual-OTA slots (~450+ KB free headroom) while
+# reducing 32 KB instruction-cache misses under XIP-from-PSRAM.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+# CONFIG_COMPILER_OPTIMIZATION_PERF is not set
+
 # 16 MB Flash (DIO 80 MHz safe across all NOTE4 N16R8 batches) + 8 MB Octal PSRAM
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
@@ -32,6 +39,7 @@ CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM=y
 
 # Battery Power Management: DFS (240 MHz <-> 40 MHz XTAL), FreeRTOS tickless
 # automatic light sleep, Wi-Fi DTIM modem sleep, and BLE modem sleep on main
@@ -72,10 +80,26 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_HOMEHUB_BUTTON_GPIO=0
 
 # Pure Light e-paper theme (white paper background, crisp black ink; no dark flashes)
-# Skip compiling 330 unused LVGL example/demo files
+# Skip compiling unused LVGL examples, demos, extra themes, and unreferenced widgets
+# that lv_theme_default would otherwise pull into flash.
 CONFIG_LV_THEME_DEFAULT_DARK=n
 CONFIG_LV_BUILD_EXAMPLES=n
 CONFIG_LV_BUILD_DEMOS=n
+CONFIG_LV_USE_THEME_SIMPLE=n
+CONFIG_LV_USE_THEME_MONO=n
+CONFIG_LV_USE_ANIMIMG=n
+CONFIG_LV_USE_CALENDAR=n
+CONFIG_LV_USE_CHART=n
+CONFIG_LV_USE_IMAGEBUTTON=n
+CONFIG_LV_USE_LED=n
+CONFIG_LV_USE_LIST=n
+CONFIG_LV_USE_MENU=n
+CONFIG_LV_USE_MSGBOX=n
+CONFIG_LV_USE_SPAN=n
+CONFIG_LV_USE_SPINBOX=n
+CONFIG_LV_USE_TABLE=n
+CONFIG_LV_USE_TABVIEW=n
+CONFIG_LV_USE_WIN=n
 CONFIG_MUSE_UI_THEME=y
 
 # HTTP server support for LAN EPUB/memo portal
