@@ -2248,9 +2248,9 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
         }
     } else {
         std::snprintf(line3, sizeof(line3),
-                      s_charging ? "USB Charging (%d%%) · Unplug to measure sleep/drain"
-                                 : "Battery Meter Ready (%d%%) · Unplug USB to measure",
-                      s_bat_pct);
+                      s_bat_charging ? "USB Charging (%d%%) · Unplug to measure sleep/drain"
+                                     : "Battery Meter Ready (%d%%) · Unplug USB to measure",
+                      std::max(0, s_bat_pct));
     }
     note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 40,
                                         line3, safe_w - 18, NOTE4_FONT_UI_SMALL, false, false);
