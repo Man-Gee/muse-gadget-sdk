@@ -30,6 +30,7 @@ static const char *TAG = "note4_epd";
 
 #define EPD_MAX_XFER_BYTES      1024
 #define EPD_BUSY_TIMEOUT_MS     4500
+#define EPD_EXT_BUSY_TIMEOUT_MS 5000
 #define EPD_LINE_2BPP_BYTES     (NOTE4_EPD_WIDTH / 4) /* 100 bytes per 400px row */
 #define EPD_LUT_TABLE_COUNT     6
 #define EPD_LUT_TABLE_BYTES     88
@@ -319,31 +320,52 @@ static esp_err_t init_external_waveform_locked(note4_epd_handle_t h,
 
     ESP_RETURN_ON_ERROR(hardware_reset(), TAG, "gray4 reset");
 
-    /* R00H PSR: 400x300, REG=1 (LUT from registers 0x20..0x25), KW mode */
-    static const uint8_t psr[] = { 0x2F, 0x0E };
+    /* Exact SSD2683 external waveform sequence from Zectrix Lab's zectrix_epd.cc:
+     * R00H PSR = {0x2F, 0x8E} (REG=1 external LUT), R01H PWR = {0x07, wf[0..4]},
+     * R30H PLL = wf[6], R82H VCOM = wf[5], R06H BTST, RE7H, R50H CDI = 0x37,
+     * R61H TRES = 400x300, R62H, R65H, RE9H = 0x01, wait_busy, then full 535-byte R20H. */
+    static const uint8_t psr[] = { 0x2F, 0x8E };
+    const uint8_t pwr[] = { 0x07, wf[0], wf[1], wf[2], wf[3], wf[4] };
+    static const uint8_t booster[] = { 0x0F, 0x8B, 0x9C, 0xAA };
     static const uint8_t tres[] = {
         (uint8_t)(NOTE4_EPD_WIDTH >> 8),  (uint8_t)(NOTE4_EPD_WIDTH & 0xFF),
         (uint8_t)(NOTE4_EPD_HEIGHT >> 8), (uint8_t)(NOTE4_EPD_HEIGHT & 0xFF),
     };
+    static const uint8_t r62[] = { 0x64, 0x53 };
+    static const uint8_t r65[] = { 0x00, 0x00, 0x00, 0x00 };
 
     ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x00, psr, sizeof(psr)), TAG, "gray4 PSR 0x00");
-    /* Bytes 0..4: PWR (0x01), Byte 5: VCOM (0x82), Byte 6: PLL (0x30) */
-    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x01, wf + 0, 5), TAG, "gray4 PWR 0x01");
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x01, pwr, sizeof(pwr)), TAG, "gray4 PWR 0x01");
     ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x30, wf[6]), TAG, "gray4 PLL 0x30");
-    /* R50H CDI with DDX=1 so native 2bpp codes 00..11 select tables 1..4 */
-    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x50, 0x77), TAG, "gray4 CDI 0x50");
-    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x61, tres, sizeof(tres)), TAG, "gray4 TRES 0x61");
     ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x82, wf[5]), TAG, "gray4 VCOM 0x82");
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x06, booster, sizeof(booster)), TAG, "gray4 BTST 0x06");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0xE7, 0x98), TAG, "gray4 0xE7");
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x50, 0x37), TAG, "gray4 CDI 0x50");
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x61, tres, sizeof(tres)), TAG, "gray4 TRES 0x61");
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x62, r62, sizeof(r62)), TAG, "gray4 0x62");
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x65, r65, sizeof(r65)), TAG, "gray4 0x65");
     ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0xE9, 0x01), TAG, "gray4 0xE9");
     ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "gray4 cfg busy");
 
-    /* Load 6 x 88-byte LUT tables into 0x20..0x25 (LUTC, codes 00..11, LUTBD) */
-    for (size_t t = 0; t < EPD_LUT_TABLE_COUNT; ++t) {
-        const uint8_t cmd = (uint8_t)(0x20U + t);
-        const uint8_t *tbl = wf + EPD_ANALOG_CFG_BYTES + t * EPD_LUT_TABLE_BYTES;
-        ESP_RETURN_ON_ERROR(send_cmd_data(h, cmd, tbl, EPD_LUT_TABLE_BYTES),
-                            TAG, "gray4 LUT 0x%02X", cmd);
-    }
+    /* SSD2683 loads the entire 535-byte waveform stream into command 0x20. */
+    ESP_RETURN_ON_ERROR(send_cmd_data(h, 0x20, wf, wf_len), TAG, "gray4 LUT 0x20");
+    return ESP_OK;
+}
+
+static esp_err_t trigger_external_refresh_locked(note4_epd_handle_t h)
+{
+    ESP_RETURN_ON_ERROR(send_cmd(h, 0x04), TAG, "gray4 PON 0x04");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "gray4 PON busy");
+    h->internal_power_on = true;
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x12, 0x00), TAG, "gray4 DRF 0x12");
+    vTaskDelay(pdMS_TO_TICKS(10));
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_EXT_BUSY_TIMEOUT_MS), TAG, "gray4 DRF busy");
+
+    ESP_RETURN_ON_ERROR(send_cmd_u8(h, 0x02, 0x00), TAG, "gray4 POF 0x02");
+    ESP_RETURN_ON_ERROR(wait_busy(EPD_BUSY_TIMEOUT_MS), TAG, "gray4 POF busy");
+    h->internal_power_on = false;
     return ESP_OK;
 }
 
@@ -354,18 +376,38 @@ static esp_err_t refresh_gray4_locked(note4_epd_handle_t h, const uint8_t *fb_2b
 
     /* Calibrated vendor 4-gray LUT expects an OTP-white base first to eliminate ghosting */
     ESP_RETURN_ON_ERROR(refresh_full_white_otp_locked(h), TAG, "gray4 white base");
-    ESP_RETURN_ON_ERROR(init_external_waveform_locked(h, wf, wf_len), TAG, "gray4 lut init");
 
-    ESP_RETURN_ON_ERROR(send_cmd(h, 0x10), TAG, "gray4 DTM 0x10");
-    ESP_RETURN_ON_ERROR(send_data(h, fb_2bpp, NOTE4_EPD_2BPP_BYTES), TAG, "gray4 data");
-    ESP_RETURN_ON_ERROR(trigger_panel_refresh(h), TAG, "gray4 trigger");
+    esp_err_t err = init_external_waveform_locked(h, wf, wf_len);
+    if (err == ESP_OK) {
+        err = send_cmd(h, 0x10);
+    }
+    if (err == ESP_OK) {
+        err = wait_busy(EPD_BUSY_TIMEOUT_MS);
+    }
+    if (err == ESP_OK) {
+        err = send_data(h, fb_2bpp, NOTE4_EPD_2BPP_BYTES);
+    }
+    if (err == ESP_OK) {
+        err = trigger_external_refresh_locked(h);
+    }
+    if (h->internal_power_on) {
+        (void)send_cmd_u8(h, 0x02, 0x00);
+        (void)wait_busy(EPD_BUSY_TIMEOUT_MS);
+        h->internal_power_on = false;
+    }
 
-    /* Force next 1bpp UI frame to restore OTP LUT and clean base */
+    /* Restore OTP controller state immediately and force next 1bpp UI frame to re-base */
+    const esp_err_t restore_err = prepare_otp_refresh(h);
+    if (err == ESP_OK) {
+        err = restore_err;
+    }
     h->has_base_frame = false;
     h->partial_since_full = 0;
     h->pending_clean = false;
-    h->refresh_count++;
-    return ESP_OK;
+    if (err == ESP_OK) {
+        h->refresh_count++;
+    }
+    return err;
 }
 
 static esp_err_t set_partial_window(note4_epd_handle_t h,

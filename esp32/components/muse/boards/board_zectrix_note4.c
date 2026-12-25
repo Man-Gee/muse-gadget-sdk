@@ -450,6 +450,9 @@ void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h)
     if (!rgb565 || !s_epd_gray4_pending || !s_fb_lock || w <= 0 || h <= 0) {
         return;
     }
+    s_display_paused = false;
+    s_sleep_panel_armed = false;
+    s_sleep_settled = false;
     const note4_rotation_t cur_rot = note4_companion_get_rotation();
     xSemaphoreTake(s_fb_lock, portMAX_DELAY);
     note4_gray4_from_rgb565_buffer(s_epd_gray4_pending, cur_rot, rgb565, w, h);
@@ -550,7 +553,10 @@ void note4_board_request_lvgl_full_refresh(void)
     s_gray4_dirty = false;
     s_gray4_on_panel = false;
     s_force_full_next = true;
-    s_pending_lvgl_rot = (int)note4_companion_get_rotation();
+    const note4_rotation_t rot = note4_companion_get_rotation();
+    if (!s_lvgl_staging || s_lvgl_staging->rotation != rot) {
+        s_pending_lvgl_rot = (int)rot;
+    }
     if (display_lock(200)) {
         if (s_display) {
             lv_obj_invalidate(lv_screen_active());
@@ -761,14 +767,15 @@ static void epd_worker_task(void *arg)
                 }
                 continue;
             }
-            if (s_gray4_on_panel) {
-                s_frame_dirty = false;
-                if (s_epd && note4_epd_is_powered(s_epd) &&
-                    (now_ms - s_last_epd_activity_ms) >= NOTE4_EPD_IDLE_POWEROFF_MS) {
-                    (void)note4_epd_power_off(s_epd);
-                }
-                continue;
+            /* Hold off intermediate 1bpp LVGL strip flushes while JPEG/PNG bands are still
+             * downloading (before muse_ui_image_done() sets s_gray4_dirty) AND once the
+             * 4-grayscale image is committed on the panel. */
+            s_frame_dirty = false;
+            if (s_gray4_on_panel && s_epd && note4_epd_is_powered(s_epd) &&
+                (now_ms - s_last_epd_activity_ms) >= NOTE4_EPD_IDLE_POWEROFF_MS) {
+                (void)note4_epd_power_off(s_epd);
             }
+            continue;
         } else {
             s_gray4_on_panel = false;
         }
@@ -833,7 +840,7 @@ static void epd_worker_task(void *arg)
             }
             continue;
         }
-        if (note4_companion_is_image_shown() && (s_gray4_dirty || s_gray4_on_panel)) {
+        if (note4_companion_is_image_shown()) {
             continue;
         }
         if (note4_companion_owns_screen() || !s_frame_dirty || s_pending_lvgl_rot >= 0) {
@@ -1818,15 +1825,20 @@ static unsigned poll_buttons(void)
         if (s_ok_waiting_second && !s_btn_ok.stable_pressed &&
             (now_ms - s_ok_first_release_ms) > BTN_DBLCLICK_GAP_MS) {
             s_ok_waiting_second = false;
-            if (s_face_sleep_ok_woke) {
+            if (s_face_sleep_ok_woke &&
+                !note4_companion_is_image_shown() &&
+                !note4_companion_is_agent_card_shown()) {
                 /* 1x OK woke sleeping screen back to active view without flipping FACE <-> TEXT */
                 s_face_sleep_ok_woke = false;
-            } else if (!note4_companion_dispatch_event(NOTE4_EV_OK_CLICK)) {
-                if (native_menu) {
-                    muse_edges |= MUSE_BTN_ENTER;
-                } else {
-                    muse_edges |= MUSE_BTN_TALK_PRESS | MUSE_BTN_ENTER;
-                    s_pending_talk_release = true;
+            } else {
+                s_face_sleep_ok_woke = false;
+                if (!note4_companion_dispatch_event(NOTE4_EV_OK_CLICK)) {
+                    if (native_menu) {
+                        muse_edges |= MUSE_BTN_ENTER;
+                    } else {
+                        muse_edges |= MUSE_BTN_TALK_PRESS | MUSE_BTN_ENTER;
+                        s_pending_talk_release = true;
+                    }
                 }
             }
         }

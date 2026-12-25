@@ -2446,9 +2446,16 @@ static char *build_register_json(void) {
         cJSON *show_optional = cJSON_CreateObject();
         cJSON *ms_param = cJSON_CreateObject();
         cJSON_AddStringToObject(ms_param, "type", "integer");
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        cJSON_AddStringToObject(ms_param, "description",
+                                "How long to show it, in ms: 0 (default on e-paper: stays on "
+                                "screen at 0 mW until dismissed with OK or display.show_animation), "
+                                "or 1000 to 60000 only if the user explicitly asked for a timer.");
+#else
         cJSON_AddStringToObject(ms_param, "description",
                                 "How long to show it, in ms: 1000 to 60000, default 5000; "
                                 "0 keeps it until a tap or display.show_animation.");
+#endif
         cJSON_AddItemToObject(show_optional, "duration_ms", ms_param);
         add_command(commands, "display.show_image", desc, show_required, show_optional);
         cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "display.show_image"),

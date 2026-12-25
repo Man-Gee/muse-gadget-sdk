@@ -3058,7 +3058,7 @@ static void image_sync(void)
         image_hide_locked();   /* display.show_image's showing is over */
         ESP_LOGI("mg.image", "picture hidden (its time on screen is up)");
     }
-#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL && !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     if (s_image_dsc.data && muse_call_active()) {
         image_hide_locked();   /* a call takes the screen at once */
         ESP_LOGI("mg.image", "picture hidden: a Live call started");
@@ -5198,7 +5198,9 @@ static void frame_tick_body(void)
         to_face = to_face || (mode == MUSE_MODE_THINKING && s_last_mode == MUSE_MODE_IDLE);
 #endif
         if (to_face) {
+#if !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
             image_hide_locked();
+#endif
             muse_ui_show_face();
         }
 #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
@@ -5825,7 +5827,9 @@ bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *pixels)
 void muse_ui_image_hide_after(int ms)
 {
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    note4_companion_notify_muse_image(true, ms);
+    if (ms > 0) {
+        note4_companion_notify_muse_image(true, ms);
+    }
 #endif
     unsigned at = (uint32_t)(esp_timer_get_time() / 1000) + (uint32_t)ms;
     atomic_store(&s_image_hide_ms, ms > 0 ? (at ? at : 1) : 0);

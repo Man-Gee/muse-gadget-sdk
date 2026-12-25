@@ -82,7 +82,13 @@ static void on_drawn(const image_fetch_result_t *r, void *user)
         /* The showing starts now; muse_ui hides it from its frame tick (0:
          * until a tap, a talk press or display.show_animation). */
         if (ctx->duration_ms) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+            /* SSD2683 2-pass 4-gray LUT refresh runs asynchronously (~4.5 s): add refresh
+             * time so an explicitly timed showing doesn't expire ~0.5 s after appearing. */
+            muse_ui_image_hide_after(ctx->duration_ms + 5000);
+#else
             muse_ui_image_hide_after(ctx->duration_ms);
+#endif
         }
     } else {
         /* What arrived of a broken download isn't the picture: back at once. */
@@ -124,7 +130,7 @@ static void on_drawn(const image_fetch_result_t *r, void *user)
 static cJSON *start_show(const char *path, int duration_ms, const char *request_id,
                          noise_ctrl_session_generation_t generation)
 {
-#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL && !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     if (muse_call_active()) {
         return error_result("busy", "a Live call is on the gadget's screen; try again after it ends");
     }
@@ -170,6 +176,11 @@ cJSON *session_image_command(cJSON *params, const char *request_id,
         ESP_LOGW(IMG_TAG, "display.show_image: %s", message);
         return error_result(code, message);
     }
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (!cJSON_GetObjectItem(params, "duration_ms")) {
+        duration_ms = 0;   /* 0 mW e-paper: keep pushed images on screen until dismissed */
+    }
+#endif
     cJSON *error = start_show(path, duration_ms, request_id, session_generation);
     if (error) {
         return error;

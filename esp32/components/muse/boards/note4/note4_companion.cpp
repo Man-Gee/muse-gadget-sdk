@@ -3605,17 +3605,29 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
 
 extern "C" void note4_companion_notify_muse_image(bool active, int duration_ms)
 {
-    s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
     if (active) {
-        s_standby_active = false;
+        Lock();
+        s_last_user_activity_ms = now_ms;
+        WakeForActiveConversationLocked("agent image");
+        s_primary_mode = NOTE4_MODE_MUSE;
+        if (s_overlay == OverlayView::kAgentInfoCard) {
+            s_overlay = OverlayView::kNone;
+            s_comp_needs_render = false;
+            s_comp_force_full = false;
+        }
         s_muse_image_active = true;
         if (duration_ms > 0) {
-            s_muse_image_until_ms = s_last_user_activity_ms + duration_ms;
+            s_muse_image_until_ms = now_ms + duration_ms;
         } else if (duration_ms == 0 && s_muse_image_until_ms == 0) {
             s_muse_image_until_ms = 0;
         }
+        Unlock();
         note4_board_notify_epd();
     } else {
+        bool need_lvgl_refresh = false;
+        Lock();
+        s_last_user_activity_ms = now_ms;
         const bool was_active = s_muse_image_active;
         s_muse_image_active = false;
         s_muse_image_until_ms = 0;
@@ -3626,8 +3638,12 @@ extern "C" void note4_companion_notify_muse_image(bool active, int duration_ms)
                 s_comp_force_full = true;
                 note4_board_notify_epd();
             } else {
-                note4_board_request_lvgl_full_refresh();
+                need_lvgl_refresh = true;
             }
+        }
+        Unlock();
+        if (need_lvgl_refresh) {
+            note4_board_request_lvgl_full_refresh();
         }
     }
 }
