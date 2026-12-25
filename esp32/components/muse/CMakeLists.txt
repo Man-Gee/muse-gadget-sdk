@@ -138,8 +138,8 @@ if(CONFIG_MUSE_ENABLED)
     if(CONFIG_MUSE_LATIN_FONT)
         list(APPEND srcs "fonts/muse_font_latin_16.c")   # captions with accented letters
     endif()
-    if(CONFIG_MUSE_EMOJI)
-        list(APPEND srcs "fonts/muse_font_emoji_16.c")   # captions' emoji
+    if(CONFIG_MUSE_EMOJI AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
+        list(APPEND srcs "fonts/muse_font_emoji_16.c")   # captions' emoji (NOTE4 uses 1-bpp note4_font_emoji_mono_16)
     endif()
     if(CONFIG_MUSE_UI_LANG_VI)
         # Montserrat's Vietnamese letters, for the menu and the pairing card
@@ -333,6 +333,7 @@ if(CONFIG_MUSE_ENABLED)
             "boards/board_zectrix_note4.c"
             "boards/note4/note4_epd_ssd2683.c"
             "boards/note4/note4_waveform_c.cpp"
+            "boards/note4/note4_ui_fonts.c"
             "boards/note4/note4_canvas_rot.c"
             "boards/note4/note4_rtc_pcf8563.c"
             "boards/note4/note4_nfc_nt3h.c"

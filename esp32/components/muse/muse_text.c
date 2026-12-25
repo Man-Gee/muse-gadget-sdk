@@ -28,6 +28,9 @@
 #if CONFIG_MUSE_EMOJI
 #include "fonts/muse_emoji.h"
 #endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include "boards/note4/note4_ui_fonts.h"
+#endif
 
 /* Punctuation and symbols, and the letters that take two, by code point. */
 static const struct {
@@ -265,6 +268,11 @@ bool muse_text_has_cjk(const char *s)
 /* The letters the caption's accented font has (fonts/muse_font_latin_16.c). */
 static bool latin_letter(int32_t cp)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (cp >= 0xA1 && cp < 0x2600 && note4_ui_has_native_glyph((uint32_t)cp)) {
+        return true;
+    }
+#endif
     return (cp >= 0xC0 && cp <= 0x17F) || (cp >= 0x1A0 && cp <= 0x1B0) || (cp >= 0x1EA0 && cp <= 0x1EF9);
 }
 
@@ -289,6 +297,11 @@ bool muse_text_has_latin(const char *s)
 /* The emoji the caption font draws (fonts/muse_font_emoji_16.c). */
 static bool emoji(int32_t cp)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (cp > 0 && note4_ui_has_emoji_glyph((uint32_t)cp)) {
+        return true;
+    }
+#endif
     static const uint32_t CODES[] = { MUSE_EMOJI_CODE_POINTS };
     size_t lo = 0, hi = sizeof(CODES) / sizeof(CODES[0]);
     while (lo < hi) {

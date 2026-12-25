@@ -12,9 +12,9 @@ CONFIG_MUSE_BOARD_ZECTRIX_NOTE4=y
 CONFIG_MUSE_DEVICE_GUIDE="devices/guides/zectrix-note4.md"
 
 # Optimize all ESP-IDF, mbedTLS, lwIP, NimBLE, and Muse components for size (-Os)
-# so the 1.2 MB GNU Unifont CJK glyph table, EPUB reader, and PM light sleep fit
-# comfortably inside the 4 MB dual-OTA slots (~450+ KB free headroom) while
-# reducing 32 KB instruction-cache misses under XIP-from-PSRAM.
+# so the 1.2 MB GNU Unifont CJK glyph table, hinted 1-bpp Unicode/Emoji fonts,
+# EPUB reader, and PM light sleep fit comfortably inside the 4 MB dual-OTA slots
+# while reducing 32 KB instruction-cache misses under XIP-from-PSRAM.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 # CONFIG_COMPILER_OPTIMIZATION_PERF is not set
 
@@ -63,7 +63,7 @@ CONFIG_PM_PROFILING=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 
-# Muse Gadget BLE audio + Wi-Fi Noise VM session + Pixel Avatar + Full-reply & CJK font
+# Muse Gadget BLE audio + Wi-Fi Noise VM session + Pixel Avatar + Full-reply + CJK/Latin/Emoji
 # Disable AMOLED dark-photo watch wallpaper (mg_face, ~35 KB flash) on white e-paper;
 # display.show_image, display.draw_url/file, display.show_text, and pixel avatar stay enabled.
 CONFIG_MUSE_GADGET_BLE_AUDIO=y
@@ -72,6 +72,8 @@ CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
 CONFIG_MUSE_STACKS_IN_PSRAM=y
 CONFIG_MUSE_SMALL_FULL_REPLY=y
 CONFIG_MUSE_CJK_FONT=y
+CONFIG_MUSE_LATIN_FONT=y
+CONFIG_MUSE_EMOJI=y
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
 
@@ -119,11 +121,11 @@ CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 CONFIG_MUSE_BOOTGUARD=y
 CONFIG_MUSE_DEFAULT_VOLUME=65
 
-# Enable NOTE4 EPUB Reader, Bookmarks, LAN Book Portal, Memo, Timer & NFC URL
+# Enable NOTE4 EPUB Reader, Bookmarks, LAN Book Portal, Memo & NFC URL
 CONFIG_NOTE4_COMPANION_ENABLED=y
 CONFIG_NOTE4_UPLOAD_SERVER_ENABLED=y
 CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT=30
+CONFIG_NOTE4_UTF8_TRANSLITERATE=n
 CONFIG_NOTE4_FEATURE_BOOKMARKS=y
 CONFIG_NOTE4_FEATURE_MEMO=y
-CONFIG_NOTE4_FEATURE_POMODORO=y
 CONFIG_NOTE4_FEATURE_NFC_PORTAL=y

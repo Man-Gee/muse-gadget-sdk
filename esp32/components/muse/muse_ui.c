@@ -114,6 +114,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 #include <stdbool.h>
+#include "boards/note4/note4_ui_fonts.h"
 extern void muse_pixel_set_sleeping(bool sleeping);
 extern bool muse_pixel_is_sleeping(void);
 extern void note4_companion_sync_boot_rotation(void);
@@ -1454,7 +1455,12 @@ LV_FONT_DECLARE(muse_font_cjk_16)
 LV_FONT_DECLARE(muse_font_latin_16)
 #endif
 #if CONFIG_MUSE_EMOJI
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#define MUSE_UI_EMOJI_FONT note4_font_emoji_mono_16
+#else
 LV_FONT_DECLARE(muse_font_emoji_16)
+#define MUSE_UI_EMOJI_FONT muse_font_emoji_16
+#endif
 #endif
 
 #if CONFIG_MUSE_LATIN_FONT
@@ -1466,7 +1472,7 @@ static const lv_font_t *latin_caption_font(void)
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
         font = muse_font_latin_16;
-        font.fallback = &muse_font_emoji_16;
+        font.fallback = &MUSE_UI_EMOJI_FONT;
     }
     return &font;
 #else
@@ -1486,7 +1492,7 @@ static const lv_font_t *caption_font(void)
     if (!font.get_glyph_dsc) {
         font = lv_font_unscii_16;
 #if CONFIG_MUSE_EMOJI
-        font.fallback = &muse_font_emoji_16;
+        font.fallback = &MUSE_UI_EMOJI_FONT;
 #endif
 #if CONFIG_MUSE_CJK_FONT
         font.fallback = &CJK_FONT;
@@ -1496,7 +1502,7 @@ static const lv_font_t *caption_font(void)
 #if CONFIG_MUSE_LATIN_FONT
         cjk.fallback = latin_caption_font();
 #else
-        cjk.fallback = &muse_font_emoji_16;
+        cjk.fallback = &MUSE_UI_EMOJI_FONT;
 #endif
         font.fallback = &cjk;
 #endif
@@ -2144,7 +2150,7 @@ static const lv_font_t *reply_font(const lv_font_t *base, lv_font_t *copy)
     return copy;
 #elif CONFIG_MUSE_EMOJI
     *copy = *base;
-    copy->fallback = &muse_font_emoji_16;
+    copy->fallback = &MUSE_UI_EMOJI_FONT;
     return copy;
 #else
     (void)copy;
@@ -2795,15 +2801,15 @@ static void build_screen(void)
     s_listen_icon = make_mic(status, 16);
     lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
 #endif
-    s_power_lbl = make_label(status, &lv_font_montserrat_16, 0xffffff);
+    s_power_lbl = make_label(status, &note4_font_ui_16_bold, 0xffffff);
     lv_obj_set_flag(status, LV_OBJ_FLAG_HIDDEN, false);
 
-    s_state_lbl = make_label(face, &lv_font_montserrat_20, 0xffffff);
+    s_state_lbl = make_label(face, &note4_font_ui_20_bold, 0xffffff);
     lv_obj_set_style_text_letter_space(s_state_lbl, 0, 0);
     lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 34);
     lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, false);
 
-    s_name_lbl = make_label(face, &lv_font_montserrat_14, 0xffffff);
+    s_name_lbl = make_label(face, &note4_font_ui_14_reg, 0xffffff);
     lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, 58);
 #else
     lv_obj_set_style_pad_column(status, s_small ? 4 : 8, 0);
@@ -2868,18 +2874,25 @@ static void build_screen(void)
 
     s_caption_lbl = make_label(face, font_pick(caption_font(), &lv_font_unscii_8), COLOR_CAPTION);
 #if CONFIG_MUSE_EMOJI
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    muse_text_keep_emoji();
+#else
     if (!s_small) {
         /* Captions and replies here are in caption_font(), which draws the
          * emoji it has. A small screen's band and pages don't: they drop them. */
         muse_text_keep_emoji();
     }
 #endif
+#endif
     if (s_small) {
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
         (void)caption_band_h;
         if (!s_note4_cap_font.get_glyph_dsc) {
-            s_note4_cap_font = lv_font_montserrat_16;
-            s_note4_cap_font.fallback = caption_font();
+            static lv_font_t s_note4_em_fb;
+            s_note4_em_fb = note4_font_emoji_mono_16;
+            s_note4_em_fb.fallback = caption_font();
+            s_note4_cap_font = note4_font_ui_16_reg;
+            s_note4_cap_font.fallback = &s_note4_em_fb;
         }
         const int note4_lines = (s_h > s_w) ? 5 : 3;
         const int note4_lh = lv_font_get_line_height(&s_note4_cap_font);
@@ -5943,7 +5956,7 @@ void muse_ui_redraw_cost(int n, uint32_t *min_us, uint32_t *avg_us, uint32_t *ma
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 static int note4_cap_glyph_px(uint32_t letter, uint32_t next)
 {
-    const lv_font_t *f = s_note4_cap_font.get_glyph_dsc ? &s_note4_cap_font : &lv_font_montserrat_16;
+    const lv_font_t *f = s_note4_cap_font.get_glyph_dsc ? &s_note4_cap_font : &note4_font_ui_16_reg;
     return lv_font_get_glyph_width(f, letter, next);
 }
 
@@ -6041,6 +6054,20 @@ bool muse_ui_note4_avatar_dither_box(int *x0, int *y0, int *x1, int *y1)
     int by0 = a.y1;
     int bx1 = a.x2;
     int by1 = a.y2;
+    lv_obj_t *top_lbls[3] = { s_note4_status_row, s_state_lbl, s_name_lbl };
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_t *obj = top_lbls[i];
+        if (!obj || lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) continue;
+        if (obj != s_note4_status_row) {
+            const char *txt = lv_label_get_text(obj);
+            if (!txt || txt[0] == '\0') continue;
+        }
+        lv_area_t ta;
+        lv_obj_get_coords(obj, &ta);
+        if (ta.y2 >= ta.y1 && by0 <= ta.y2) {
+            by0 = ta.y2 + 1;
+        }
+    }
     if (s_caption_lbl && !lv_obj_has_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN)) {
         lv_area_t ca;
         lv_obj_get_coords(s_caption_lbl, &ca);

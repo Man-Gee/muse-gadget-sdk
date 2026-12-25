@@ -35,7 +35,12 @@
 
 extern "C" {
 #include "muse_audio.h"
+#include "esp_app_desc.h"
 #include "muse_battery.h"
+#include "muse_ble.h"
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+#include "muse_call.h"
+#endif
 #include "muse_input.h"
 #include "muse_link.h"
 #include "muse_menu.h"
@@ -49,8 +54,6 @@ void muse_ui_note4_sync_caption_pager(void);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 bool muse_subs_band_shown(void);
 #endif
-
-void note4_board_request_native_menu(void);
 void note4_board_notify_epd(void);
 void note4_board_request_lvgl_full_refresh(void);
 void note4_board_draw_sleeping_muse(note4_canvas_t *c, int dst_x, int dst_y, int scale);
@@ -109,33 +112,46 @@ enum class OverlayView : uint8_t {
     kBookmarks,
     kLibraryPicker,
     kDeskStatusMemo,
-    kPomodoro,
     kAgentInfoCard,
     kPowerOffConfirm,
+    kResetPairingConfirm,
+};
+
+enum class MenuPage : uint8_t {
+    kRoot = 0,
+    kChatBooks,
+    kReading,
+    kAudio,
+    kDisplay,
+    kPairing,
 };
 
 enum class MenuAction : uint8_t {
-    kSwitchMode = 0,
+    kBackToRoot = 0,
+    kSwitchMode,
+    kOpenSubChatBooks,
+    kOpenSubReading,
+    kOpenSubAudio,
+    kOpenSubDisplay,
+    kOpenSubPairing,
     kToc,
     kBookmarks,
     kLibrary,
     kFontScale,
-    kSpeakerToggle,
     kVolumeAdjust,
     kVoiceBoostToggle,
-    kMuseScreenStyleToggle,
-    kUserTranscriptToggle,
-    kAgentTranscriptToggle,
-    kMutedAutoTranscriptToggle,
+    kMicGainStep,
     kSaveReplyToBooks,
     kClearChatHistory,
     kRotateScreen,
     kDeskStatusMemo,
     kStandbyTimeout,
     kTimezoneOffset,
-    kPomodoro,
     kCleanEink,
-    kOpenNativeMuseMenu,
+    kLiveCallToggle,
+    kPhoneBleToggle,
+    kWifiToggle,
+    kResetPairingAsk,
     kPowerOff,
     kCloseMenu,
 };
@@ -192,14 +208,18 @@ bool s_standby_active = false;
 int s_last_standby_min = -1;
 int64_t s_last_user_activity_ms = 0;
 
-bool s_native_muse_menu_active = false;
-int64_t s_native_menu_grace_until_ms = 0;
-
 /* Deferred worker flags (executed strictly on epd_worker_task's internal SRAM stack) */
 bool s_comp_needs_render = false;
 bool s_comp_force_full = false;
 bool s_pending_prefs_save = false;
 bool s_pending_spk_dsp_save = false;
+bool s_pending_mic_gain_save = false;
+int s_pending_mic_gain_db = 18;
+bool s_pending_ble_setup_apply = false;
+bool s_pending_ble_setup_target = false;
+bool s_pending_wifi_apply = false;
+bool s_pending_wifi_target = true;
+bool s_pending_reset_pairing = false;
 bool s_pending_book_save = false;
 bool s_pending_bookmarks_save = false;
 bool s_pending_memo_save = false;
@@ -273,6 +293,8 @@ std::vector<BookmarkRecord> s_bookmarks;
 std::vector<std::string> s_library_paths;
 std::vector<MenuEntry> s_menu_entries;
 size_t s_menu_cursor = 0;
+size_t s_root_menu_cursor = 0;
+MenuPage s_menu_page = MenuPage::kRoot;
 
 /* Desk Sticky Memo & Interactive Checklist state */
 std::string s_memo_text;
@@ -287,13 +309,6 @@ int s_bat_pct = -1;
 int s_bat_mv = 0;
 bool s_bat_charging = false;
 bool s_bat_full = false;
-
-/* Pomodoro Timer */
-bool s_pomo_running = false;
-bool s_pomo_break_phase = false;
-int s_pomo_seconds_left = 25 * 60;
-int s_pomo_completed = 0;
-int64_t s_pomo_last_tick_us = 0;
 
 void ArmCompanionTimerLocked();
 
@@ -878,14 +893,7 @@ bool MusePairedReady()
            (muse_settings_device_token_len() > 0);
 }
 
-void SyncNativeMuseMenuFlag()
-{
-    if (!s_native_muse_menu_active) return;
-    const int64_t now_ms = esp_timer_get_time() / 1000LL;
-    if (now_ms >= s_native_menu_grace_until_ms && !muse_menu_is_open()) {
-        s_native_muse_menu_active = false;
-    }
-}
+
 
 bool CheckMuseImageShown(bool *out_just_expired = nullptr)
 {
@@ -1407,7 +1415,6 @@ bool IsTextModeMultiPageScrollActiveLocked()
         s_overlay != OverlayView::kNone ||
         !s_muse_transcript_screen ||
         !MusePairedReady() ||
-        s_native_muse_menu_active ||
         CheckMuseImageShown()) {
         return false;
     }
@@ -1545,103 +1552,291 @@ void DrawBottomFooter(note4_canvas_t *c, const char *left_text,
     }
 }
 
+const char *CurrentMenuTitle()
+{
+    switch (s_menu_page) {
+        case MenuPage::kChatBooks: return "Chat & Saved Books";
+        case MenuPage::kReading:   return "Reading & Library";
+        case MenuPage::kAudio:     return "Audio & Mic";
+        case MenuPage::kDisplay:   return "Display & Clock";
+        case MenuPage::kPairing:   return "Wi-Fi & Pairing";
+        case MenuPage::kRoot:
+        default:
+            return (s_primary_mode == NOTE4_MODE_MUSE) ? "Muse Menu" : "eBook Menu";
+    }
+}
+
+void FormatPairingBadge(char *out, size_t cap, bool *out_filled)
+{
+    if (out_filled) *out_filled = false;
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if (muse_call_active()) {
+        std::snprintf(out, cap, "CALL ›");
+        if (out_filled) *out_filled = true;
+        return;
+    }
+#endif
+    muse_wifi_status_t w{};
+    muse_wifi_status(&w);
+    muse_ble_status_t b{};
+    muse_ble_status(&b);
+    if (muse_link_req_ready() || w.state == MUSE_WIFI_CONNECTED) {
+        std::snprintf(out, cap, "ONLINE ›");
+        if (out_filled) *out_filled = true;
+    } else if (b.state == MUSE_BLE_CONNECTED) {
+        std::snprintf(out, cap, "BLE ›");
+        if (out_filled) *out_filled = true;
+    } else if (b.state == MUSE_BLE_ADVERTISING) {
+        std::snprintf(out, cap, "PAIR ›");
+    } else {
+        std::snprintf(out, cap, "OFFLINE ›");
+    }
+}
+
 void BuildMainMenuEntries()
 {
     s_menu_entries.clear();
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    const int vol = muse_settings_volume();
+    const bool spk_on = muse_settings_speaker_on() && vol > 0;
 
-    if (s_primary_mode == NOTE4_MODE_MUSE) {
-        s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to eBook Mode", "2xOK", false});
-    } else {
-        s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to Muse Mode", "2xOK", false});
-    }
+    switch (s_menu_page) {
+        case MenuPage::kRoot: {
+            if (s_primary_mode == NOTE4_MODE_MUSE) {
+                s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to eBook Mode", "2xOK", false});
+                const size_t tasks = note4::CountMarkdownCheckboxes(s_memo_text);
+                char memo_badge[16];
+                if (tasks > 0) {
+                    std::snprintf(memo_badge, sizeof(memo_badge), "%u", static_cast<unsigned>(tasks));
+                } else {
+                    std::snprintf(memo_badge, sizeof(memo_badge), ">");
+                }
+                s_menu_entries.push_back({MenuAction::kDeskStatusMemo, "Desk Memo & Checklist", memo_badge, tasks > 0});
 
-    if (s_primary_mode == NOTE4_MODE_EBOOK) {
-        char ch_badge[24];
-        std::snprintf(ch_badge, sizeof(ch_badge), "%u",
-                      static_cast<unsigned>(s_book.ChapterCount()));
-        s_menu_entries.push_back({MenuAction::kToc, "Table of Contents", ch_badge, false});
-        char bm_badge[24];
-        std::snprintf(bm_badge, sizeof(bm_badge), "%u",
-                      static_cast<unsigned>(s_bookmarks.size()));
-        s_menu_entries.push_back({MenuAction::kBookmarks, "Bookmarks", bm_badge, false});
-        s_menu_entries.push_back({MenuAction::kLibrary, "Book Library", ">", false});
-        s_menu_entries.push_back({MenuAction::kFontScale, "Reader Font Size",
-                                  s_font_scale == 2 ? "2x" : "1x", s_font_scale == 2});
-    }
+                char chat_badge[16];
+                if (!s_chat_history.empty()) {
+                    std::snprintf(chat_badge, sizeof(chat_badge), "%u ›",
+                                  static_cast<unsigned>(s_chat_history.size()));
+                } else {
+                    std::snprintf(chat_badge, sizeof(chat_badge), ">");
+                }
+                s_menu_entries.push_back({MenuAction::kOpenSubChatBooks, "Chat & Saved Books", chat_badge, false});
+            } else {
+                s_menu_entries.push_back({MenuAction::kSwitchMode, "Switch to Muse Mode", "2xOK", false});
+                char rd_badge[20];
+                if (s_book.ChapterCount() > 0) {
+                    std::snprintf(rd_badge, sizeof(rd_badge), "Ch %u/%u ›",
+                                  static_cast<unsigned>(s_chapter_idx + 1),
+                                  static_cast<unsigned>(s_book.ChapterCount()));
+                } else {
+                    std::snprintf(rd_badge, sizeof(rd_badge), ">");
+                }
+                s_menu_entries.push_back({MenuAction::kOpenSubReading, "Reading & Library", rd_badge, false});
 
-    const bool spk_on = muse_settings_speaker_on();
-    s_menu_entries.push_back({MenuAction::kSpeakerToggle, "Speaker Audio",
-                              spk_on ? "ON" : "MUTED", spk_on});
-    char vol_badge[16];
-    std::snprintf(vol_badge, sizeof(vol_badge), "%d%%", muse_settings_volume());
-    s_menu_entries.push_back({MenuAction::kVolumeAdjust, "Speaker Volume", vol_badge, false});
+                const size_t tasks = note4::CountMarkdownCheckboxes(s_memo_text);
+                char memo_badge[16];
+                if (tasks > 0) {
+                    std::snprintf(memo_badge, sizeof(memo_badge), "%u", static_cast<unsigned>(tasks));
+                } else {
+                    std::snprintf(memo_badge, sizeof(memo_badge), ">");
+                }
+                s_menu_entries.push_back({MenuAction::kDeskStatusMemo, "Desk Memo & Checklist", memo_badge, tasks > 0});
+            }
 
-    s_menu_entries.push_back({MenuAction::kVoiceBoostToggle, "Speaker Voice Boost",
-                              s_voice_boost_on ? "ON" : "OFF", s_voice_boost_on});
+            char aud_badge[20];
+            if (spk_on) {
+                std::snprintf(aud_badge, sizeof(aud_badge), "%d%% ›", vol);
+            } else {
+                std::snprintf(aud_badge, sizeof(aud_badge), "MUTE ›");
+            }
+            s_menu_entries.push_back({MenuAction::kOpenSubAudio, "Audio & Mic", aud_badge, false});
 
-    s_menu_entries.push_back({MenuAction::kMuseScreenStyleToggle, "Muse Screen Layout",
-                              s_muse_transcript_screen ? "TEXT" : "FACE", true});
+            char disp_badge[20];
+            std::snprintf(disp_badge, sizeof(disp_badge), "%d° ›", note4_rotation_degrees(s_rotation));
+            s_menu_entries.push_back({MenuAction::kOpenSubDisplay, "Display & Clock", disp_badge, false});
 
-    s_menu_entries.push_back({MenuAction::kUserTranscriptToggle, "My Transcript",
-                              s_show_user_tx ? "ON" : "OFF", s_show_user_tx});
-    s_menu_entries.push_back({MenuAction::kAgentTranscriptToggle, "Agent Transcript",
-                              s_show_agent_tx ? "ON" : "OFF", s_show_agent_tx});
-    s_menu_entries.push_back({MenuAction::kMutedAutoTranscriptToggle, "Transcript When Muted",
-                              s_auto_tx_when_muted ? "ON" : "OFF", s_auto_tx_when_muted});
+            char net_badge[20];
+            bool net_filled = false;
+            FormatPairingBadge(net_badge, sizeof(net_badge), &net_filled);
+            s_menu_entries.push_back({MenuAction::kOpenSubPairing, "Wi-Fi & Pairing", net_badge, net_filled});
 
-    if (HasSavableAssistantReplyLocked(nullptr, nullptr)) {
-        const bool just_saved = (now_ms < s_saved_badge_until_ms);
-        s_menu_entries.push_back({MenuAction::kSaveReplyToBooks, "Save Reply to Books",
-                                  just_saved ? "SAVED" : "SAVE", just_saved});
-    }
-    if (!s_chat_history.empty()) {
-        char hist_badge[16];
-        std::snprintf(hist_badge, sizeof(hist_badge), "%u",
-                      static_cast<unsigned>(s_chat_history.size()));
-        s_menu_entries.push_back({MenuAction::kClearChatHistory, "Clear Chat History", hist_badge, false});
-    }
+            s_menu_entries.push_back({MenuAction::kPowerOff, "Power Off", "OFF", false});
+            s_menu_entries.push_back({MenuAction::kCloseMenu, "Close Menu", "", false});
+            break;
+        }
 
-    char rot_badge[16];
-    std::snprintf(rot_badge, sizeof(rot_badge), "%d deg", note4_rotation_degrees(s_rotation));
-    s_menu_entries.push_back({MenuAction::kRotateScreen, "Screen Orientation", rot_badge, false});
+        case MenuPage::kChatBooks: {
+            s_menu_entries.push_back({MenuAction::kBackToRoot, "Back to Main Menu", "<", false});
+            const bool can_save = HasSavableAssistantReplyLocked(nullptr, nullptr);
+            const bool just_saved = (now_ms < s_saved_badge_until_ms);
+            s_menu_entries.push_back({MenuAction::kSaveReplyToBooks, "Save Reply to Books",
+                                      just_saved ? "SAVED" : (can_save ? "SAVE" : "NONE"),
+                                      just_saved || can_save});
+            char lib_badge[16];
+            if (!s_library_paths.empty()) {
+                std::snprintf(lib_badge, sizeof(lib_badge), "%u ›",
+                              static_cast<unsigned>(s_library_paths.size()));
+            } else {
+                std::snprintf(lib_badge, sizeof(lib_badge), ">");
+            }
+            s_menu_entries.push_back({MenuAction::kLibrary, "Saved Books Library", lib_badge, false});
 
-    const size_t tasks = note4::CountMarkdownCheckboxes(s_memo_text);
-    char memo_badge[16];
-    if (tasks > 0) {
-        std::snprintf(memo_badge, sizeof(memo_badge), "%u", static_cast<unsigned>(tasks));
-    } else {
-        std::snprintf(memo_badge, sizeof(memo_badge), ">");
-    }
-    s_menu_entries.push_back({MenuAction::kDeskStatusMemo, "Desk Memo & Checklist", memo_badge, false});
+            char hist_badge[16];
+            std::snprintf(hist_badge, sizeof(hist_badge), "%u",
+                          static_cast<unsigned>(s_chat_history.size()));
+            s_menu_entries.push_back({MenuAction::kClearChatHistory, "Clear Chat History",
+                                      s_chat_history.empty() ? "EMPTY" : hist_badge, false});
+            break;
+        }
 
-    char stby_badge[16];
-    if (s_standby_minutes == 0) {
-        std::snprintf(stby_badge, sizeof(stby_badge), "OFF");
-    } else {
-        std::snprintf(stby_badge, sizeof(stby_badge), "%um", static_cast<unsigned>(s_standby_minutes));
-    }
-    s_menu_entries.push_back({MenuAction::kStandbyTimeout, "Standby Sleep Screen",
-                              stby_badge, s_standby_minutes > 0});
+        case MenuPage::kReading: {
+            s_menu_entries.push_back({MenuAction::kBackToRoot, "Back to Main Menu", "<", false});
+            s_menu_entries.push_back({MenuAction::kLibrary, "Book Library", ">", false});
+            char ch_badge[24];
+            std::snprintf(ch_badge, sizeof(ch_badge), "%u",
+                          static_cast<unsigned>(s_book.ChapterCount()));
+            s_menu_entries.push_back({MenuAction::kToc, "Table of Contents", ch_badge, false});
+            char bm_badge[24];
+            std::snprintf(bm_badge, sizeof(bm_badge), "%u",
+                          static_cast<unsigned>(s_bookmarks.size()));
+            s_menu_entries.push_back({MenuAction::kBookmarks, "Bookmarks", bm_badge, false});
+            s_menu_entries.push_back({MenuAction::kFontScale, "Reader Font Size",
+                                      s_font_scale == 2 ? "2x" : "1x", s_font_scale == 2});
+            break;
+        }
 
-    char tz_badge[16];
-    FormatTzBadge(s_tz_offset_min, tz_badge, sizeof(tz_badge));
-    s_menu_entries.push_back({MenuAction::kTimezoneOffset, "Clock Timezone", tz_badge, false});
+        case MenuPage::kAudio: {
+            s_menu_entries.push_back({MenuAction::kBackToRoot, "Back to Main Menu", "<", false});
+            char vol_badge[16];
+            if (spk_on) {
+                std::snprintf(vol_badge, sizeof(vol_badge), "%d%%", vol);
+            } else {
+                std::snprintf(vol_badge, sizeof(vol_badge), "MUTE");
+            }
+            s_menu_entries.push_back({MenuAction::kVolumeAdjust, "Speaker Volume", vol_badge, spk_on});
+            s_menu_entries.push_back({MenuAction::kVoiceBoostToggle, "Voice Boost EQ",
+                                      s_voice_boost_on ? "ON" : "OFF", s_voice_boost_on});
+            const int mic_db = s_pending_mic_gain_save ? s_pending_mic_gain_db : muse_settings_mic_gain();
+            char mic_badge[16];
+            std::snprintf(mic_badge, sizeof(mic_badge), "+%d dB", mic_db);
+            s_menu_entries.push_back({MenuAction::kMicGainStep, "Microphone Gain", mic_badge, false});
+            break;
+        }
 
-#if CONFIG_NOTE4_FEATURE_POMODORO
-    s_menu_entries.push_back({MenuAction::kPomodoro, "Pomodoro Focus Timer",
-                              s_pomo_running ? "RUN" : ">", s_pomo_running});
+        case MenuPage::kDisplay: {
+            s_menu_entries.push_back({MenuAction::kBackToRoot, "Back to Main Menu", "<", false});
+            char rot_badge[16];
+            std::snprintf(rot_badge, sizeof(rot_badge), "%d°", note4_rotation_degrees(s_rotation));
+            s_menu_entries.push_back({MenuAction::kRotateScreen, "Screen Orientation", rot_badge, false});
+            s_menu_entries.push_back({MenuAction::kFontScale, "Reader Font Size",
+                                      s_font_scale == 2 ? "2x" : "1x", s_font_scale == 2});
+            char stby_badge[16];
+            if (s_standby_minutes == 0) {
+                std::snprintf(stby_badge, sizeof(stby_badge), "OFF");
+            } else {
+                std::snprintf(stby_badge, sizeof(stby_badge), "%um", static_cast<unsigned>(s_standby_minutes));
+            }
+            s_menu_entries.push_back({MenuAction::kStandbyTimeout, "Standby Sleep Screen",
+                                      stby_badge, s_standby_minutes > 0});
+            char tz_badge[16];
+            FormatTzBadge(s_tz_offset_min, tz_badge, sizeof(tz_badge));
+            s_menu_entries.push_back({MenuAction::kTimezoneOffset, "Clock Timezone", tz_badge, false});
+            s_menu_entries.push_back({MenuAction::kCleanEink, "Clean E-Ink Screen", "NOW", false});
+            break;
+        }
+
+        case MenuPage::kPairing: {
+            s_menu_entries.push_back({MenuAction::kBackToRoot, "Back to Main Menu", "<", false});
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+            if (muse_call_supported()) {
+                const bool call_on = muse_call_active();
+                const bool call_ok = muse_call_available();
+                s_menu_entries.push_back({
+                    MenuAction::kLiveCallToggle,
+                    call_on ? "End Live Voice Call" : "Start Live Voice Call",
+                    call_on ? "LIVE" : (call_ok ? "START" : "NO APP"),
+                    call_on
+                });
+            }
 #endif
-    s_menu_entries.push_back({MenuAction::kCleanEink, "Clean E-Ink Screen", "NOW", false});
-    if (s_primary_mode == NOTE4_MODE_MUSE) {
-        s_menu_entries.push_back({MenuAction::kOpenNativeMuseMenu, "Muse Pairing / System", ">", false});
+            muse_ble_status_t bs{};
+            muse_ble_status(&bs);
+            const bool ble_en = s_pending_ble_setup_apply ? s_pending_ble_setup_target : muse_settings_ble_on();
+            const char *ble_lbl = !ble_en ? "OFF"
+                                  : (bs.state == MUSE_BLE_CONNECTED ? "CONN"
+                                  : (bs.state == MUSE_BLE_ADVERTISING ? "PAIR" : "ON"));
+            s_menu_entries.push_back({MenuAction::kPhoneBleToggle, "Phone BLE Pairing", ble_lbl, ble_en});
+
+            muse_wifi_status_t ws{};
+            muse_wifi_status(&ws);
+            const bool wifi_en = s_pending_wifi_apply ? s_pending_wifi_target : muse_settings_wifi_on();
+            const char *wifi_lbl = !wifi_en ? "OFF"
+                                   : (ws.state == MUSE_WIFI_CONNECTED ? "CONN"
+                                   : (ws.state == MUSE_WIFI_CONNECTING ? "JOIN" : "ON"));
+            s_menu_entries.push_back({MenuAction::kWifiToggle, "Wi-Fi Radio", wifi_lbl, wifi_en});
+
+            s_menu_entries.push_back({MenuAction::kResetPairingAsk, "Reset Pairing & Wi-Fi", "RESET", false});
+            break;
+        }
     }
-    s_menu_entries.push_back({MenuAction::kPowerOff, "Power Off Device", "OFF", false});
-    s_menu_entries.push_back({MenuAction::kCloseMenu, "Close Menu", "", false});
 
     if (s_menu_cursor >= s_menu_entries.size()) {
         s_menu_cursor = 0;
     }
+}
+
+int DrawPairingStatusBanner(note4_canvas_t *c, int y)
+{
+    const int cw = note4_canvas_width(c);
+    const int safe_w = cw - NOTE4_SAFE_PAD_X * 2;
+    const int card_h = 56;
+    note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, y, safe_w, card_h, 6, true);
+
+    muse_wifi_status_t w{};
+    muse_wifi_status(&w);
+    char l1[128];
+    if (w.state == MUSE_WIFI_CONNECTED && w.ssid[0] != '\0') {
+        std::snprintf(l1, sizeof(l1), "Wi-Fi: %s (%s)", w.ssid, w.ip[0] ? w.ip : "DHCP");
+    } else if (!muse_settings_wifi_on()) {
+        std::snprintf(l1, sizeof(l1), "Wi-Fi: Off");
+    } else if (w.state == MUSE_WIFI_CONNECTING) {
+        std::snprintf(l1, sizeof(l1), "Wi-Fi: Joining %s…", w.ssid[0] ? w.ssid : "saved network");
+    } else if (w.state == MUSE_WIFI_NO_NETWORK) {
+        std::snprintf(l1, sizeof(l1), "Wi-Fi: No network saved (pair via BLE)");
+    } else {
+        std::snprintf(l1, sizeof(l1), "Wi-Fi: Disconnected");
+    }
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 3,
+                                        l1, safe_w - 18, NOTE4_FONT_UI_SMALL, true, false);
+
+    muse_ble_status_t b{};
+    muse_ble_status(&b);
+    const char *link_str = muse_link_req_ready() ? "Ready" : muse_link_state_name(muse_link_state());
+    char l2[128];
+    if (b.passkey != 0) {
+        std::snprintf(l2, sizeof(l2), "BLE PIN: %06lu · Link: %s",
+                      static_cast<unsigned long>(b.passkey), link_str);
+    } else if (b.state == MUSE_BLE_CONNECTED) {
+        std::snprintf(l2, sizeof(l2), "BLE: Connected (%s) · Link: %s",
+                      b.name[0] ? b.name : "Phone", link_str);
+    } else if (b.state == MUSE_BLE_ADVERTISING) {
+        std::snprintf(l2, sizeof(l2), "BLE: Pairing as %s · Link: %s",
+                      b.name[0] ? b.name : "MuseGadget", link_str);
+    } else {
+        std::snprintf(l2, sizeof(l2), "BLE: Off · Muse Link: %s", link_str);
+    }
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 20,
+                                        l2, safe_w - 18, NOTE4_FONT_UI_SMALL, false, false);
+
+    const esp_app_desc_t *desc = esp_app_get_description();
+    char l3[128];
+    std::snprintf(l3, sizeof(l3), "Bat %d%% (%dmV)%s · FW %s",
+                  std::max(0, s_bat_pct), s_bat_mv,
+                  s_bat_charging ? " ⚡" : "",
+                  (desc && desc->version[0]) ? desc->version : "1.0");
+    note4_canvas_draw_role_text_clipped(c, NOTE4_SAFE_PAD_X + 9, y + 37,
+                                        l3, safe_w - 18, NOTE4_FONT_UI_SMALL, false, false);
+    return card_h + 4;
 }
 
 void RenderTwoColMenu(note4_canvas_t *c,
@@ -1654,7 +1849,10 @@ void RenderTwoColMenu(note4_canvas_t *c,
 
     const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
-    const int list_top = kBodyTopY;
+    int list_top = kBodyTopY;
+    if (s_menu_page == MenuPage::kPairing) {
+        list_top += DrawPairingStatusBanner(c, list_top);
+    }
     const int list_bot = ch - kFooterHeight - 3;
     const int row_h = 28;
     const size_t avail_rows = static_cast<size_t>(std::max(1, (list_bot - list_top) / row_h));
@@ -2036,7 +2234,7 @@ void RenderVolumeAdjustOverlay(note4_canvas_t *c)
 void RenderPowerOffConfirm(note4_canvas_t *c)
 {
     note4_canvas_clear(c, true);
-    DrawTopHeader(c, "Power Off Device");
+    DrawTopHeader(c, "Power Off");
     const int cw = note4_canvas_width(c);
     const int ch = note4_canvas_height(c);
     const int card_w = cw - NOTE4_SAFE_PAD_X * 2 - 8;
@@ -2052,6 +2250,29 @@ void RenderPowerOffConfirm(note4_canvas_t *c)
     note4_canvas_draw_role_text_centered(c, card_y + 92, "Side Up / Down · Cancel",
                                          NOTE4_FONT_UI_SMALL, false, false);
     DrawBottomFooter(c, nullptr, "Wake anytime with Front OK", -1);
+}
+
+void RenderResetPairingConfirm(note4_canvas_t *c)
+{
+    note4_canvas_clear(c, true);
+    DrawTopHeader(c, "Reset Pairing & Wi-Fi");
+    const int cw = note4_canvas_width(c);
+    const int ch = note4_canvas_height(c);
+    const int card_w = cw - NOTE4_SAFE_PAD_X * 2 - 8;
+    const int card_h = 142;
+    const int card_x = (cw - card_w) / 2;
+    const int card_y = kBodyTopY + std::max(4, (ch - kBodyTopY - kFooterHeight - card_h) / 2);
+
+    note4_canvas_round_rect(c, card_x, card_y, card_w, card_h, 10, true);
+    note4_canvas_draw_role_text_centered(c, card_y + 14, "Forget Wi-Fi & Phone?",
+                                         NOTE4_FONT_UI_TITLE, true, false);
+    note4_canvas_draw_role_text_centered(c, card_y + 44, "Clears pairing & reboots to setup",
+                                         NOTE4_FONT_UI_SMALL, false, false);
+    note4_canvas_draw_role_text_centered(c, card_y + 74, "Front OK · Reset & Restart",
+                                         NOTE4_FONT_UI_BODY, true, true);
+    note4_canvas_draw_role_text_centered(c, card_y + 110, "Side Up / Down · Cancel",
+                                         NOTE4_FONT_UI_SMALL, false, false);
+    DrawBottomFooter(c, nullptr, "Books & notes in /files are kept", -1);
 }
 
 void RenderEmptyLibraryCard(note4_canvas_t *c)
@@ -2341,44 +2562,6 @@ void RenderDeskStatusAndMemo(note4_canvas_t *c)
     }
 }
 
-void RenderPomodoro(note4_canvas_t *c)
-{
-    note4_canvas_clear(c, true);
-    const int cw = note4_canvas_width(c);
-    const int ch = note4_canvas_height(c);
-    DrawTopHeader(c, "Pomodoro Focus Timer");
-
-    const int card_w = cw - NOTE4_SAFE_PAD_X * 2;
-    const int card_h = ch - kBodyTopY - kFooterHeight - 8;
-    note4_canvas_round_rect(c, NOTE4_SAFE_PAD_X, kBodyTopY + 2, card_w, card_h, 10, true);
-
-    const char *phase = s_pomo_break_phase ? "SHORT BREAK · 5 MIN" : "DEEP FOCUS · 25 MIN";
-    note4_canvas_draw_role_text_centered(c, kBodyTopY + 14, phase, NOTE4_FONT_UI_SMALL, true, false);
-
-    const int mins = s_pomo_seconds_left / 60;
-    const int secs = s_pomo_seconds_left % 60;
-    char big_time[24];
-    std::snprintf(big_time, sizeof(big_time), "%02d:%02d", mins, secs);
-    const int tw = note4_font_role_text_width_scaled(NOTE4_FONT_UI_HERO, 2, big_time, true);
-    (void)note4_canvas_draw_role_text_scaled(c, std::max(NOTE4_SAFE_PAD_X, (cw - tw) / 2),
-                                             kBodyTopY + 38, big_time,
-                                             NOTE4_FONT_UI_HERO, 2, true, false);
-
-    const int total_sec = s_pomo_break_phase ? (5 * 60) : (25 * 60);
-    const int elapsed_permille = ((total_sec - s_pomo_seconds_left) * 1000) / total_sec;
-    note4_canvas_round_progress_bar(c, NOTE4_SAFE_PAD_X + 20, kBodyTopY + 110,
-                                    card_w - 40, 14, elapsed_permille);
-
-    char sess[64];
-    std::snprintf(sess, sizeof(sess), "%s  ·  Completed: %d",
-                  s_pomo_running ? "RUNNING" : "PAUSED", s_pomo_completed);
-    note4_canvas_draw_role_text_centered(c, kBodyTopY + 134, sess, NOTE4_FONT_UI_BODY, true, false);
-    note4_canvas_draw_role_text_centered(c, kBodyTopY + 160, "Up: Start/Pause  ·  Down: Switch/Reset",
-                                         NOTE4_FONT_UI_SMALL, false, false);
-
-    DrawBottomFooter(c, nullptr, "Front OK: Back to Menu", -1);
-}
-
 void RenderCanvasLocked()
 {
     if (!s_comp_canvas) return;
@@ -2393,7 +2576,7 @@ void RenderCanvasLocked()
         case OverlayView::kMainMenu:
             BuildMainMenuEntries();
             RenderTwoColMenu(s_comp_canvas,
-                             s_primary_mode == NOTE4_MODE_MUSE ? "Muse Menu" : "eBook Menu",
+                             CurrentMenuTitle(),
                              s_menu_entries, s_menu_cursor);
             break;
         case OverlayView::kVolumeAdjust:
@@ -2402,14 +2585,14 @@ void RenderCanvasLocked()
         case OverlayView::kPowerOffConfirm:
             RenderPowerOffConfirm(s_comp_canvas);
             break;
+        case OverlayView::kResetPairingConfirm:
+            RenderResetPairingConfirm(s_comp_canvas);
+            break;
         case OverlayView::kAgentInfoCard:
             RenderAgentInfoCard(s_comp_canvas);
             break;
         case OverlayView::kDeskStatusMemo:
             RenderDeskStatusAndMemo(s_comp_canvas);
-            break;
-        case OverlayView::kPomodoro:
-            RenderPomodoro(s_comp_canvas);
             break;
         case OverlayView::kTocPicker: {
             std::vector<std::string> items;
@@ -2492,13 +2675,7 @@ void ArmCompanionTimerLocked()
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
     uint64_t delay_ms = 60000ULL;
 
-    if (s_pomo_running) {
-        if (s_overlay == OverlayView::kPomodoro && s_pomo_seconds_left <= 65) {
-            delay_ms = 1000ULL;
-        } else {
-            delay_ms = 5000ULL;
-        }
-    } else if (s_standby_active || muse_state_asleep()) {
+    if (s_standby_active || muse_state_asleep()) {
         struct tm tmv;
         bool synced = false;
         if (s_standby_active && GetLocalBrokenTime(&tmv, &synced) && synced) {
@@ -2559,43 +2736,13 @@ void OnPeriodicTimer(void *arg)
 
     float secs = 0.0f;
     const muse_mode_t mm = muse_state_mode(&secs);
-    if (mm != MUSE_MODE_IDLE || !MusePairedReady() || s_pomo_running || CheckMuseImageShown()) {
+    if (mm != MUSE_MODE_IDLE || !MusePairedReady() || CheckMuseImageShown()) {
         s_last_user_activity_ms = now_ms;
-        if (s_pomo_running) {
-            muse_input_keep_lit("pomodoro");
-        }
-    }
-
-    if (s_pomo_running) {
-        const int64_t now_us = esp_timer_get_time();
-        const int elapsed = static_cast<int>((now_us - s_pomo_last_tick_us) / 1000000LL);
-        if (elapsed >= 1) {
-            s_pomo_last_tick_us = now_us;
-            const int prev_min = s_pomo_seconds_left / 60;
-            s_pomo_seconds_left -= elapsed;
-            if (s_pomo_seconds_left <= 0) {
-                if (!s_pomo_break_phase) {
-                    s_pomo_completed++;
-                    s_pomo_break_phase = true;
-                    s_pomo_seconds_left = 5 * 60;
-                } else {
-                    s_pomo_break_phase = false;
-                    s_pomo_seconds_left = 25 * 60;
-                    s_pomo_running = false;
-                }
-                need_redraw = (s_overlay == OverlayView::kPomodoro);
-            } else if (s_overlay == OverlayView::kPomodoro) {
-                const int cur_min = s_pomo_seconds_left / 60;
-                if (cur_min != prev_min || s_pomo_seconds_left < 60) {
-                    need_redraw = true;
-                }
-            }
-        }
     }
 
     /* Check Zero-mW Standby Desk Clock entry or minute-aligned tick */
     if (!s_standby_active && s_standby_minutes > 0 &&
-        MusePairedReady() && !s_native_muse_menu_active && !CheckMuseImageShown() && !s_pomo_running &&
+        MusePairedReady() && !CheckMuseImageShown() &&
         s_last_user_activity_ms > 0 &&
         (now_ms - s_last_user_activity_ms) >= static_cast<int64_t>(s_standby_minutes) * 60000LL) {
         if (s_overlay != OverlayView::kNone && s_overlay != OverlayView::kAgentInfoCard) {
@@ -2707,9 +2854,12 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         uint32_t ch = 0, ofs = 0;
         if (nvs_get_u8(h, "rot", &rot) == ESP_OK) s_rotation = static_cast<note4_rotation_t>(rot & 3U);
         if (nvs_get_u8(h, "fscale", &fsc) == ESP_OK) s_font_scale = (fsc >= 2) ? 2 : 1;
-        if (nvs_get_u8(h, "utx", &utx) == ESP_OK) s_show_user_tx = (utx != 0);
-        if (nvs_get_u8(h, "atx", &atx) == ESP_OK) s_show_agent_tx = (atx != 0);
-        if (nvs_get_u8(h, "mtx", &mtx) == ESP_OK) s_auto_tx_when_muted = (mtx != 0);
+        (void)utx;
+        (void)atx;
+        (void)mtx;
+        s_show_user_tx = true;
+        s_show_agent_tx = true;
+        s_auto_tx_when_muted = true;
         if (nvs_get_u8(h, "mlay", &mlay) == ESP_OK) s_muse_transcript_screen = (mlay != 0);
         if (nvs_get_u8(h, "stby3", &stby) == ESP_OK && stby <= 60) s_standby_minutes = stby;
         if (nvs_get_i16(h, "tz_min", &tz) == ESP_OK && tz >= -720 && tz <= 840) s_tz_offset_min = tz;
@@ -2870,6 +3020,10 @@ extern "C" bool note4_companion_has_pending_work(void)
            s_pending_hide_lvgl_image ||
            s_pending_save_note ||
            s_pending_spk_dsp_save ||
+           s_pending_mic_gain_save ||
+           s_pending_ble_setup_apply ||
+           s_pending_wifi_apply ||
+           s_pending_reset_pairing ||
            s_pending_scan_library ||
            s_pending_open_book ||
            s_pending_open_if_needed ||
@@ -2940,9 +3094,7 @@ extern "C" bool note4_companion_enter_sleep_standby(void)
     Lock();
     if (s_standby_minutes == 0 ||
         !MusePairedReady() ||
-        s_native_muse_menu_active ||
-        CheckMuseImageShown() ||
-        s_pomo_running) {
+        CheckMuseImageShown()) {
         ArmCompanionTimerLocked();
         Unlock();
         return false;
@@ -3036,8 +3188,7 @@ extern "C" bool note4_companion_owns_screen(void)
     if (s_overlay != OverlayView::kNone) {
         return true;
     }
-    SyncNativeMuseMenuFlag();
-    if (!MusePairedReady() || s_native_muse_menu_active || CheckMuseImageShown()) {
+    if (!MusePairedReady() || CheckMuseImageShown()) {
         return false;
     }
     return s_muse_transcript_screen;
@@ -3045,8 +3196,7 @@ extern "C" bool note4_companion_owns_screen(void)
 
 extern "C" bool note4_companion_is_native_menu_active(void)
 {
-    SyncNativeMuseMenuFlag();
-    return s_native_muse_menu_active;
+    return false;
 }
 
 extern "C" bool note4_companion_wants_immediate_ok(void)
@@ -3062,11 +3212,11 @@ extern "C" bool note4_companion_is_menu_open(void)
         case OverlayView::kBookmarks:
         case OverlayView::kLibraryPicker:
         case OverlayView::kPowerOffConfirm:
+        case OverlayView::kResetPairingConfirm:
         case OverlayView::kDeskStatusMemo:
-        case OverlayView::kPomodoro:
+        case OverlayView::kVolumeAdjust:
             return true;
         case OverlayView::kNone:
-        case OverlayView::kVolumeAdjust:
         case OverlayView::kAgentInfoCard:
         default:
             return false;
@@ -3656,14 +3806,55 @@ extern "C" bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
     if (out_enter_standby_poweroff) *out_enter_standby_poweroff = false;
 
     bool do_hide_lvgl_img = false;
+    bool do_mic_gain = false;
+    int mic_db = 18;
+    bool do_ble_setup = false;
+    bool ble_target = false;
+    bool do_wifi = false;
+    bool wifi_target = true;
+    bool do_reset_pairing = false;
+
     Lock();
     if (s_pending_hide_lvgl_image) {
         s_pending_hide_lvgl_image = false;
         do_hide_lvgl_img = true;
     }
+    if (s_pending_mic_gain_save) {
+        s_pending_mic_gain_save = false;
+        do_mic_gain = true;
+        mic_db = s_pending_mic_gain_db;
+    }
+    if (s_pending_ble_setup_apply) {
+        s_pending_ble_setup_apply = false;
+        do_ble_setup = true;
+        ble_target = s_pending_ble_setup_target;
+    }
+    if (s_pending_wifi_apply) {
+        s_pending_wifi_apply = false;
+        do_wifi = true;
+        wifi_target = s_pending_wifi_target;
+    }
+    if (s_pending_reset_pairing) {
+        s_pending_reset_pairing = false;
+        do_reset_pairing = true;
+    }
     Unlock();
+
     if (do_hide_lvgl_img) {
         muse_ui_image_hide();
+    }
+    if (do_mic_gain) {
+        muse_settings_set_mic_gain(mic_db);
+    }
+    if (do_ble_setup) {
+        muse_ble_phone_setup(ble_target);
+    }
+    if (do_wifi) {
+        muse_settings_set_wifi_on(wifi_target);
+    }
+    if (do_reset_pairing) {
+        muse_link_reset_setup();
+        return false;
     }
 
     Lock();
@@ -3772,7 +3963,6 @@ extern "C" bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
     if (img_expired) {
         RequestReturnToActiveScreenLocked(true);
     }
-    SyncNativeMuseMenuFlag();
 
     /* 4. Track pairing transitions & live Muse mode transitions */
     static int s_last_paired_state = -1;
@@ -4103,17 +4293,19 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
         return true;
     }
 
-    /* 1. Global Hold UP + OK chord: opens Unified Menu (or closes it if open) */
+    /* 1. Global Hold UP + OK chord: opens Unified Menu (or closes any open menu/sub-menu) */
     if (ev == NOTE4_EV_MENU_CHORD) {
-        s_native_muse_menu_active = false;
         muse_menu_close();
-        if (s_overlay == OverlayView::kMainMenu) {
+        if (note4_companion_is_menu_open()) {
             s_overlay = OverlayView::kNone;
+            s_menu_page = MenuPage::kRoot;
             s_muse_dirty = true;
             RequestReturnToActiveScreenLocked(false);
         } else {
             s_overlay = OverlayView::kMainMenu;
+            s_menu_page = MenuPage::kRoot;
             s_menu_cursor = 0;
+            s_root_menu_cursor = 0;
             BuildMainMenuEntries();
             RequestRenderLocked(false);
         }
@@ -4123,7 +4315,6 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
 
     /* 2. Global Double-Click OK: switches between Muse Mode and eBook Mode */
     if (ev == NOTE4_EV_OK_DOUBLE) {
-        s_native_muse_menu_active = false;
         muse_menu_close();
         const note4_primary_mode_t next =
             (s_primary_mode == NOTE4_MODE_MUSE) ? NOTE4_MODE_EBOOK : NOTE4_MODE_MUSE;
@@ -4158,7 +4349,49 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                 } else if (ev == NOTE4_EV_OK_CLICK) {
                     const MenuAction act = s_menu_entries[s_menu_cursor].action;
                     switch (act) {
+                        case MenuAction::kBackToRoot:
+                            s_menu_page = MenuPage::kRoot;
+                            s_menu_cursor = s_root_menu_cursor;
+                            BuildMainMenuEntries();
+                            RequestRenderLocked(false);
+                            break;
+                        case MenuAction::kOpenSubChatBooks:
+                            s_root_menu_cursor = s_menu_cursor;
+                            s_menu_page = MenuPage::kChatBooks;
+                            BuildMainMenuEntries();
+                            s_menu_cursor = std::min<size_t>(1, s_menu_entries.size() - 1);
+                            RequestRenderLocked(false);
+                            break;
+                        case MenuAction::kOpenSubReading:
+                            s_root_menu_cursor = s_menu_cursor;
+                            s_menu_page = MenuPage::kReading;
+                            BuildMainMenuEntries();
+                            s_menu_cursor = std::min<size_t>(1, s_menu_entries.size() - 1);
+                            RequestRenderLocked(false);
+                            break;
+                        case MenuAction::kOpenSubAudio:
+                            s_root_menu_cursor = s_menu_cursor;
+                            s_menu_page = MenuPage::kAudio;
+                            BuildMainMenuEntries();
+                            s_menu_cursor = std::min<size_t>(1, s_menu_entries.size() - 1);
+                            RequestRenderLocked(false);
+                            break;
+                        case MenuAction::kOpenSubDisplay:
+                            s_root_menu_cursor = s_menu_cursor;
+                            s_menu_page = MenuPage::kDisplay;
+                            BuildMainMenuEntries();
+                            s_menu_cursor = std::min<size_t>(1, s_menu_entries.size() - 1);
+                            RequestRenderLocked(false);
+                            break;
+                        case MenuAction::kOpenSubPairing:
+                            s_root_menu_cursor = s_menu_cursor;
+                            s_menu_page = MenuPage::kPairing;
+                            BuildMainMenuEntries();
+                            s_menu_cursor = std::min<size_t>(1, s_menu_entries.size() - 1);
+                            RequestRenderLocked(false);
+                            break;
                         case MenuAction::kSwitchMode: {
+                            s_menu_page = MenuPage::kRoot;
                             const note4_primary_mode_t next =
                                 (s_primary_mode == NOTE4_MODE_MUSE) ? NOTE4_MODE_EBOOK : NOTE4_MODE_MUSE;
                             note4_companion_set_mode(next, true);
@@ -4187,18 +4420,6 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             s_pending_prefs_save = true;
                             RequestRenderLocked(false);
                             break;
-                        case MenuAction::kSpeakerToggle: {
-                            const bool next_on = !muse_settings_speaker_on();
-                            muse_settings_set_speaker_on(next_on);
-                            if (next_on && muse_settings_volume() == 0) {
-                                muse_settings_set_volume(50);
-                                muse_audio_set_volume(50);
-                            }
-                            s_chat_doc_dirty = true;
-                            s_muse_dirty = true;
-                            RequestRenderLocked(false);
-                            break;
-                        }
                         case MenuAction::kVolumeAdjust:
                             s_overlay = OverlayView::kVolumeAdjust;
                             RequestRenderLocked(false);
@@ -4208,35 +4429,22 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             s_pending_spk_dsp_save = true;
                             RequestRenderLocked(false);
                             break;
-                        case MenuAction::kUserTranscriptToggle:
-                            s_show_user_tx = !s_show_user_tx;
-                            s_pending_prefs_save = true;
-                            s_chat_doc_dirty = true;
-                            s_muse_dirty = true;
+                        case MenuAction::kMicGainStep: {
+                            static constexpr int kGainSteps[] = { 0, 6, 12, 18, 24, 30, 36 };
+                            constexpr size_t kNumGains = sizeof(kGainSteps) / sizeof(kGainSteps[0]);
+                            const int cur = s_pending_mic_gain_save ? s_pending_mic_gain_db : muse_settings_mic_gain();
+                            int next_db = kGainSteps[0];
+                            for (size_t i = 0; i < kNumGains; ++i) {
+                                if (kGainSteps[i] > cur) {
+                                    next_db = kGainSteps[i];
+                                    break;
+                                }
+                            }
+                            s_pending_mic_gain_db = next_db;
+                            s_pending_mic_gain_save = true;
                             RequestRenderLocked(false);
                             break;
-                        case MenuAction::kAgentTranscriptToggle:
-                            s_show_agent_tx = !s_show_agent_tx;
-                            s_pending_prefs_save = true;
-                            s_chat_doc_dirty = true;
-                            s_muse_dirty = true;
-                            RequestRenderLocked(false);
-                            break;
-                        case MenuAction::kMutedAutoTranscriptToggle:
-                            s_auto_tx_when_muted = !s_auto_tx_when_muted;
-                            s_pending_prefs_save = true;
-                            s_chat_doc_dirty = true;
-                            s_muse_dirty = true;
-                            RequestRenderLocked(false);
-                            break;
-                        case MenuAction::kMuseScreenStyleToggle:
-                            s_muse_transcript_screen = !s_muse_transcript_screen;
-                            SyncMuseCaptionPageSize();
-                            s_pending_prefs_save = true;
-                            s_chat_doc_dirty = true;
-                            s_muse_dirty = true;
-                            RequestRenderLocked(false);
-                            break;
+                        }
                         case MenuAction::kSaveReplyToBooks: {
                             std::string t, md;
                             if (HasSavableAssistantReplyLocked(&t, &md)) {
@@ -4247,16 +4455,18 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             break;
                         }
                         case MenuAction::kClearChatHistory:
-                            s_chat_history.clear();
-                            s_chat_md_doc.lines.clear();
-                            s_chat_md_doc.pages.clear();
-                            s_chat_page_idx = 0;
-                            s_chat_user_scrolled = false;
-                            s_chat_doc_dirty = true;
-                            s_pending_history_save = true;
-                            s_muse_dirty = true;
-                            BuildMainMenuEntries();
-                            RequestRenderLocked(false);
+                            if (!s_chat_history.empty()) {
+                                s_chat_history.clear();
+                                s_chat_md_doc.lines.clear();
+                                s_chat_md_doc.pages.clear();
+                                s_chat_page_idx = 0;
+                                s_chat_user_scrolled = false;
+                                s_chat_doc_dirty = true;
+                                s_pending_history_save = true;
+                                s_muse_dirty = true;
+                                BuildMainMenuEntries();
+                                RequestRenderLocked(false);
+                            }
                             break;
                         case MenuAction::kRotateScreen: {
                             const note4_rotation_t next_rot = note4_canvas_cycle_rotation(s_rotation);
@@ -4264,6 +4474,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             break;
                         }
                         case MenuAction::kDeskStatusMemo:
+                            s_root_menu_cursor = s_menu_cursor;
                             s_memo_cursor = 0;
                             s_memo_page_idx = 0;
                             s_overlay = OverlayView::kDeskStatusMemo;
@@ -4299,30 +4510,61 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             RequestRenderLocked(false);
                             break;
                         }
-                        case MenuAction::kPomodoro:
-                            s_overlay = OverlayView::kPomodoro;
-                            RequestRenderLocked(false);
-                            break;
                         case MenuAction::kCleanEink:
                             s_overlay = OverlayView::kNone;
+                            s_menu_page = MenuPage::kRoot;
                             s_muse_dirty = true;
                             RequestReturnToActiveScreenLocked(true);
                             break;
-                        case MenuAction::kOpenNativeMuseMenu:
-                            s_overlay = OverlayView::kNone;
-                            s_primary_mode = NOTE4_MODE_MUSE;
-                            s_native_muse_menu_active = true;
-                            s_native_menu_grace_until_ms = now_ms + 900;
-                            note4_board_request_native_menu();
-                            note4_board_request_lvgl_full_refresh();
+                        case MenuAction::kLiveCallToggle: {
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+                            if (muse_call_supported()) {
+                                const bool was_active = muse_call_active();
+                                if (was_active || muse_call_available()) {
+                                    s_overlay = OverlayView::kNone;
+                                    s_menu_page = MenuPage::kRoot;
+                                    s_primary_mode = NOTE4_MODE_MUSE;
+                                    s_muse_transcript_screen = false;
+                                    SyncMuseCaptionPageSize();
+                                    s_muse_dirty = true;
+                                    if (was_active) {
+                                        muse_call_end_from("menu");
+                                    } else {
+                                        muse_call_start_from("menu");
+                                    }
+                                    RequestReturnToActiveScreenLocked(true);
+                                }
+                            }
+#endif
+                            break;
+                        }
+                        case MenuAction::kPhoneBleToggle: {
+                            const bool cur = s_pending_ble_setup_apply ? s_pending_ble_setup_target : muse_settings_ble_on();
+                            s_pending_ble_setup_target = !cur;
+                            s_pending_ble_setup_apply = true;
+                            RequestRenderLocked(false);
+                            break;
+                        }
+                        case MenuAction::kWifiToggle: {
+                            const bool cur = s_pending_wifi_apply ? s_pending_wifi_target : muse_settings_wifi_on();
+                            s_pending_wifi_target = !cur;
+                            s_pending_wifi_apply = true;
+                            RequestRenderLocked(false);
+                            break;
+                        }
+                        case MenuAction::kResetPairingAsk:
+                            s_overlay = OverlayView::kResetPairingConfirm;
+                            RequestRenderLocked(false);
                             break;
                         case MenuAction::kPowerOff:
+                            s_root_menu_cursor = s_menu_cursor;
                             s_overlay = OverlayView::kPowerOffConfirm;
                             RequestRenderLocked(false);
                             break;
                         case MenuAction::kCloseMenu:
                         default:
                             s_overlay = OverlayView::kNone;
+                            s_menu_page = MenuPage::kRoot;
                             s_muse_dirty = true;
                             RequestReturnToActiveScreenLocked(false);
                             break;
@@ -4342,6 +4584,8 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                     RequestRenderLocked(false);
                 } else if (ev == NOTE4_EV_OK_CLICK) {
                     s_overlay = OverlayView::kMainMenu;
+                    s_menu_page = MenuPage::kAudio;
+                    s_menu_cursor = 1;
                     RequestRenderLocked(false);
                 }
                 Unlock();
@@ -4357,6 +4601,26 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                     return true;
                 }
                 s_overlay = OverlayView::kMainMenu;
+                s_menu_page = MenuPage::kRoot;
+                s_menu_cursor = s_root_menu_cursor;
+                RequestRenderLocked(false);
+                Unlock();
+                return true;
+            }
+
+            case OverlayView::kResetPairingConfirm: {
+                if (ev == NOTE4_EV_OK_CLICK) {
+                    s_pending_reset_pairing = true;
+                    s_overlay = OverlayView::kNone;
+                    s_menu_page = MenuPage::kRoot;
+                    note4_board_notify_epd();
+                    Unlock();
+                    return true;
+                }
+                s_overlay = OverlayView::kMainMenu;
+                s_menu_page = MenuPage::kPairing;
+                BuildMainMenuEntries();
+                s_menu_cursor = s_menu_entries.empty() ? 0 : (s_menu_entries.size() - 1);
                 RequestRenderLocked(false);
                 Unlock();
                 return true;
@@ -4407,7 +4671,8 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                         RequestRenderLocked(true);
                     } else {
                         s_overlay = OverlayView::kMainMenu;
-                        s_menu_cursor = 1;
+                        s_menu_page = MenuPage::kReading;
+                        s_menu_cursor = 2;
                         RequestRenderLocked(false);
                     }
                 }
@@ -4458,7 +4723,8 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                         RequestRenderLocked(false);
                     } else {
                         s_overlay = OverlayView::kMainMenu;
-                        s_menu_cursor = 2;
+                        s_menu_page = MenuPage::kReading;
+                        s_menu_cursor = 3;
                         RequestRenderLocked(false);
                     }
                 }
@@ -4485,7 +4751,13 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                         RequestRenderLocked(true);
                     } else {
                         s_overlay = OverlayView::kMainMenu;
-                        s_menu_cursor = 3;
+                        if (s_primary_mode == NOTE4_MODE_MUSE) {
+                            s_menu_page = MenuPage::kChatBooks;
+                            s_menu_cursor = 2;
+                        } else {
+                            s_menu_page = MenuPage::kReading;
+                            s_menu_cursor = 1;
+                        }
                         RequestRenderLocked(false);
                     }
                 }
@@ -4512,12 +4784,16 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             }
                         } else {
                             s_overlay = OverlayView::kMainMenu;
+                            s_menu_page = MenuPage::kRoot;
+                            s_menu_cursor = s_root_menu_cursor;
                             RequestRenderLocked(false);
                         }
                     }
                 } else {
                     if (ev == NOTE4_EV_OK_CLICK) {
                         s_overlay = OverlayView::kMainMenu;
+                        s_menu_page = MenuPage::kRoot;
+                        s_menu_cursor = s_root_menu_cursor;
                         RequestRenderLocked(false);
                     } else if (ev == NOTE4_EV_UP_STEP && s_memo_page_idx > 0) {
                         s_memo_page_idx--;
@@ -4527,25 +4803,6 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                         s_memo_page_idx++;
                         RequestRenderLocked(false);
                     }
-                }
-                Unlock();
-                return true;
-            }
-
-            case OverlayView::kPomodoro: {
-                if (ev == NOTE4_EV_UP_STEP) {
-                    s_pomo_running = !s_pomo_running;
-                    s_pomo_last_tick_us = esp_timer_get_time();
-                    ArmCompanionTimerLocked();
-                    RequestRenderLocked(false);
-                } else if (ev == NOTE4_EV_DOWN_STEP) {
-                    s_pomo_running = false;
-                    s_pomo_break_phase = !s_pomo_break_phase;
-                    s_pomo_seconds_left = s_pomo_break_phase ? (5 * 60) : (25 * 60);
-                    RequestRenderLocked(false);
-                } else if (ev == NOTE4_EV_OK_CLICK) {
-                    s_overlay = OverlayView::kMainMenu;
-                    RequestRenderLocked(false);
                 }
                 Unlock();
                 return true;
@@ -4601,8 +4858,7 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
      * - 1x OK switches directly between FACE and TEXT layouts!
      * - 2x OK switches Muse <-> eBook (handled above).
      * - UP / DOWN scrolls multi-page TEXT history or adjusts volume. */
-    SyncNativeMuseMenuFlag();
-    if (s_native_muse_menu_active || !MusePairedReady()) {
+    if (!MusePairedReady()) {
         Unlock();
         return false;
     }
@@ -4788,6 +5044,8 @@ extern "C" void note4_companion_notify_network_change(void)
     /* Do not wake e-paper during Standby when muse_wifi_nap intentionally disconnects Wi-Fi */
     if (!s_standby_active && !muse_state_asleep()) {
         if (s_overlay == OverlayView::kDeskStatusMemo ||
+            (s_overlay == OverlayView::kMainMenu &&
+             (s_menu_page == MenuPage::kPairing || s_menu_page == MenuPage::kRoot)) ||
             (s_primary_mode == NOTE4_MODE_EBOOK && s_overlay == OverlayView::kNone && !s_book.IsOpen())) {
             RequestRenderLocked(false);
         } else {

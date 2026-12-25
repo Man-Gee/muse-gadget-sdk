@@ -7,8 +7,8 @@ menu "ZecTrix NOTE4 Companion & EPUB Reader"
         help
             Enables the offline LittleFS EPUB/TXT/MD e-book reader, 4-way
             screen rotation with button orientation remapping, unified UP+OK
-            menu, double-click OK mode switch, live user/agent transcripts
-            with Chinese (CJK) rendering, desk memo, and Pomodoro focus timer.
+            sub-menu hierarchy, double-click OK mode switch, live user/agent
+            transcripts with CJK/Unicode/Emoji rendering, and desk memo.
 
     config NOTE4_UPLOAD_SERVER_ENABLED
         bool "Enable LAN HTTP Book Upload & Desk Portal Server"
@@ -53,13 +53,13 @@ menu "ZecTrix NOTE4 Companion & EPUB Reader"
             so SSD2683 updates never block audio, BLE, or button polling.
 
     config NOTE4_UTF8_TRANSLITERATE
-        bool "Normalize smart quotes/dashes while preserving CJK & Unicode glyphs"
-        default y
+        bool "Transliterate non-ASCII Latin/punctuation to plain ASCII"
+        default n
         depends on NOTE4_COMPANION_ENABLED
         help
-            Converts curly quotes, em/en-dashes, ellipses, and NBSP to crisp
-            proportional ASCII punctuation while keeping Chinese/Japanese/Korean
-            and other UTF-8 characters intact for CJK bitmap rendering.
+            Leave disabled (default) so native 1-bpp hinted Unicode glyphs
+            (accented Latin, Vietnamese, Greek, Cyrillic, currencies, smart
+            typography, math symbols, arrows, CJK, and emojis) render directly.
 
     config NOTE4_FEATURE_BOOKMARKS
         bool "Enable multi-bookmark & per-book progress persistence"
@@ -68,11 +68,6 @@ menu "ZecTrix NOTE4 Companion & EPUB Reader"
 
     config NOTE4_FEATURE_MEMO
         bool "Enable LAN & Agent-pushed Desk Sticky Memo card"
-        default y
-        depends on NOTE4_COMPANION_ENABLED
-
-    config NOTE4_FEATURE_POMODORO
-        bool "Enable E-Paper Deep-Work Pomodoro Focus Timer"
         default y
         depends on NOTE4_COMPANION_ENABLED
 

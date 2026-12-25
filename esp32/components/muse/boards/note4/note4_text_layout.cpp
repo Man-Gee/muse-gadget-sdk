@@ -99,11 +99,13 @@ const char *TransliterateLatinOrPunct(uint32_t cp)
 
 bool IsCjkBreakable(uint32_t cp)
 {
-    return (cp >= 0x2E80U && cp <= 0xA4CFU) ||
+    return (cp >= 0x2600U && cp <= 0x27BFU) ||
+           (cp >= 0x2E80U && cp <= 0xA4CFU) ||
            (cp >= 0xAC00U && cp <= 0xD7AFU) ||
            (cp >= 0xF900U && cp <= 0xFAFFU) ||
            (cp >= 0xFE30U && cp <= 0xFE4FU) ||
-           (cp >= 0xFF01U && cp <= 0xFF60U);
+           (cp >= 0xFF01U && cp <= 0xFF60U) ||
+           (cp >= 0x1F300U && cp <= 0x1FAFFU);
 }
 
 bool IsCjkClosingPunct(uint32_t cp)
@@ -249,10 +251,28 @@ std::string NormalizeUtf8ToDisplayAscii(const char *utf8,
             continue;
         }
 
-        if (cp == 0x00ADU || cp == 0x200BU || cp == 0xFEFFU) {
+        if (cp == 0x200DU) {
+            /* Zero-Width Joiner: drop ZWJ and the joined emoji component so ZWJ sequences show cleanly as their base emoji */
+            if (idx < len) {
+                size_t next_c = 0;
+                (void)note4_utf8_next(utf8 + idx, len - idx, &next_c);
+                idx += next_c;
+            }
             continue;
         }
-        if (cp == 0x00A0U) {
+        if (cp == 0x00ADU ||
+            (cp >= 0x0300U && cp <= 0x036FU) ||
+            (cp >= 0x200BU && cp <= 0x200FU) ||
+            (cp >= 0x202AU && cp <= 0x202EU) ||
+            (cp >= 0x2060U && cp <= 0x2064U) ||
+            cp == 0x20E3U ||
+            (cp >= 0xFE00U && cp <= 0xFE0FU) ||
+            cp == 0xFEFFU ||
+            (cp >= 0x1F3FBU && cp <= 0x1F3FFU) ||
+            (cp >= 0xE0020U && cp <= 0xE007FU)) {
+            continue;
+        }
+        if (cp == 0x00A0U || (cp >= 0x2000U && cp <= 0x200AU) || cp == 0x202FU || cp == 0x205FU) {
             out.push_back(' ');
             continue;
         }
@@ -1015,7 +1035,7 @@ void LayoutRichMarkdown(const char *utf8,
     out->layout_width_px = max_width_px;
     out->layout_height_px = max_height_px;
 
-    const std::string norm = NormalizeMarkdownPreservingSyntax(utf8, len, true);
+    const std::string norm = NormalizeMarkdownPreservingSyntax(utf8, len, false);
     if (norm.empty()) {
         out->pages.push_back({0, 0});
         return;
