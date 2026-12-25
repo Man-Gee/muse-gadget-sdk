@@ -43,6 +43,8 @@ extern "C" {
 #include "muse_spk_dsp.h"
 #include "muse_state.h"
 #include "muse_ui.h"
+#include "muse_wifi.h"
+void muse_pixel_set_sleeping(bool sleeping);
 void muse_ui_note4_sync_caption_pager(void);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 bool muse_subs_band_shown(void);
@@ -317,6 +319,28 @@ void *AllocCanvasPsram()
         p = heap_caps_calloc(1, sizeof(note4_canvas_t), MALLOC_CAP_8BIT);
     }
     return p;
+}
+
+void WakeForActiveConversationLocked(const char *why)
+{
+    muse_pixel_set_sleeping(false);
+    if (s_standby_active) {
+        s_standby_active = false;
+        if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) {
+            note4_nfc_set_power(true);
+        }
+        s_muse_dirty = true;
+        if (note4_companion_owns_screen()) {
+            s_comp_needs_render = true;
+            s_comp_force_full = true;
+        } else {
+            note4_board_request_lvgl_full_refresh();
+        }
+    }
+    muse_input_wake(why);
+    if (!muse_wifi_connected()) {
+        muse_wifi_apply();
+    }
 }
 
 void RequestRenderLocked(bool force_full)
@@ -3318,6 +3342,7 @@ extern "C" void note4_companion_on_user_transcript(const char *utf8_text, bool i
     if (!utf8_text || utf8_text[0] == '\0') return;
     Lock();
     s_last_user_activity_ms = esp_timer_get_time() / 1000LL;
+    WakeForActiveConversationLocked("user transcript");
     std::string stripped = StripInjectedEbookContextPrefix(utf8_text);
     std::string norm = note4::NormalizeMarkdownPreservingSyntax(
         stripped.data(), stripped.size(), NOTE4_DO_TRANSLIT);
@@ -3396,6 +3421,7 @@ extern "C" void note4_companion_on_agent_message(const char *msg_id,
     Lock();
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
     s_last_user_activity_ms = now_ms;
+    WakeForActiveConversationLocked("agent reply");
 
     std::string raw_md = note4::NormalizeMarkdownPreservingSyntax(
         utf8_text, std::strlen(utf8_text), NOTE4_DO_TRANSLIT);
@@ -3496,6 +3522,7 @@ extern "C" void note4_companion_on_ble_subs_words(uint16_t reply_id,
     Lock();
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
     s_last_user_activity_ms = now_ms;
+    WakeForActiveConversationLocked("ble live call");
 
     if (!s_ble_subs_have_id || reply_id != s_ble_subs_reply_id) {
         s_ble_subs_have_id = true;
@@ -3747,7 +3774,11 @@ extern "C" bool note4_companion_service_worker_ex(note4_canvas_t *out_canvas,
     const int cur_mode = static_cast<int>(muse_state_mode(&secs));
     if (cur_mode != s_last_muse_mode) {
         s_last_user_activity_ms = now_ms;
-        if (s_standby_active && cur_mode != static_cast<int>(MUSE_MODE_IDLE)) {
+        if (cur_mode == static_cast<int>(MUSE_MODE_LISTENING) ||
+            cur_mode == static_cast<int>(MUSE_MODE_THINKING) ||
+            cur_mode == static_cast<int>(MUSE_MODE_SPEAKING)) {
+            WakeForActiveConversationLocked("voice turn");
+        } else if (s_standby_active && cur_mode != static_cast<int>(MUSE_MODE_IDLE)) {
             s_standby_active = false;
             if (CONFIG_NOTE4_FEATURE_NFC_PORTAL) note4_nfc_set_power(true);
         }

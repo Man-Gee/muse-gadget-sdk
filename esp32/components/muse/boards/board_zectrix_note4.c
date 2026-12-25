@@ -18,6 +18,7 @@
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_heap_caps.h"
@@ -41,6 +42,10 @@
 #include "muse_state.h"
 #include "muse_pixel.h"
 #include "muse_ui.h"
+#include "muse_wifi.h"
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+#include "mg_voice.h"
+#endif
 
 #include "note4/note4_canvas_rot.h"
 #include "note4/note4_companion.h"
@@ -459,7 +464,7 @@ void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h)
 static bool display_lock(int timeout_ms);
 static void display_unlock(void);
 
-static uint16_t s_sleep_cells_565[MUSE_PX_W * MUSE_PX_H];
+EXT_RAM_BSS_ATTR static uint16_t s_sleep_cells_565[MUSE_PX_W * MUSE_PX_H];
 static volatile bool s_sleep_cells_ready = false;
 
 static uint16_t dim_rgb565_grid_edge(uint16_t rgb)
@@ -501,8 +506,9 @@ static void ensure_sleeping_muse_cache(void)
                 s_sleep_cells_565[cy * MUSE_PX_W + cx] = muse_pixel_cell_rgb565(cx, cy);
             }
         }
-        muse_pixel_set_sleeping(muse_state_asleep());
-        if (!muse_state_asleep() && s_display) {
+        const bool keep_px_asleep = muse_state_asleep() && !note4_companion_is_standby();
+        muse_pixel_set_sleeping(keep_px_asleep);
+        if (!keep_px_asleep && s_display) {
             lv_obj_invalidate(lv_screen_active());
         }
         s_sleep_cells_ready = true;
@@ -736,7 +742,7 @@ static void epd_worker_task(void *arg)
         if (!s_display_paused && !note4_companion_owns_screen() &&
             note4_companion_is_image_shown() && s_epd_gray4_pending) {
             if (s_gray4_dirty) {
-                static uint8_t s_gray4_copy[NOTE4_EPD_2BPP_BYTES];
+                EXT_RAM_BSS_ATTR static uint8_t s_gray4_copy[NOTE4_EPD_2BPP_BYTES];
                 xSemaphoreTake(s_fb_lock, portMAX_DELAY);
                 memcpy(s_gray4_copy, s_epd_gray4_pending->phys_2bpp, sizeof(s_gray4_copy));
                 s_gray4_dirty = false;
@@ -1121,7 +1127,11 @@ static void display_pause(bool pause)
     } else {
         s_sleep_panel_armed = false;
         s_sleep_settled = false;
+        muse_pixel_set_sleeping(false);
         note4_nfc_set_power(true);
+        if (!muse_wifi_connected()) {
+            muse_wifi_apply();
+        }
         (void)note4_companion_wake_from_standby();
         s_force_full_next = true;
         if (!note4_companion_owns_screen() && display_lock(100)) {
@@ -1587,7 +1597,11 @@ static unsigned poll_buttons(void)
         if (!sys_asleep) {
             s_sleep_settled = false;
             s_sleep_panel_armed = false;
+            muse_pixel_set_sleeping(false);
             note4_nfc_set_power(true);
+            if (!muse_wifi_connected()) {
+                muse_wifi_apply();
+            }
         }
         note4_companion_on_system_sleep_changed(sys_asleep);
         if (s_lvgl_task) xTaskNotifyGive(s_lvgl_task);
@@ -1621,12 +1635,19 @@ static unsigned poll_buttons(void)
         const bool was_asleep = was_standby || sys_asleep;
         s_sleep_settled = false;
         s_sleep_panel_armed = false;
+        muse_pixel_set_sleeping(false);
         note4_nfc_set_power(true);
         note4_companion_note_user_activity();
         if (was_standby) {
             (void)note4_companion_wake_from_standby();
         }
         muse_input_wake("note4 button");
+        if (!muse_wifi_connected()) {
+            muse_wifi_apply();
+        }
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+        mg_ble_link_user("key");
+#endif
         s_last_seen_asleep = false;
         if (s_lvgl_task) xTaskNotifyGive(s_lvgl_task);
         if (was_asleep) {

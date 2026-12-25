@@ -36,6 +36,7 @@
 extern "C" {
 #include "muse_battery.h"
 #include "muse_input.h"
+#include "muse_link.h"
 #include "muse_wifi.h"
 typedef enum { OTA_OWNER_NONE = 0, OTA_OWNER_WIFI = 1, OTA_OWNER_BLE = 2 } ota_owner_t;
 bool ota_claim(ota_owner_t who);
@@ -419,8 +420,9 @@ async function loadPower(reset){
     const locks=Array.isArray(m.locks)&&m.locks.length
       ?m.locks.slice(0,4).map(l=>`${l.name}:${l.held}%`).join(', ')
       :'none';
+    const vmUp=d.vm_channel_online?'Online':'Reconnecting/Offline';
     $('pwrSummary').innerHTML=
-      `<strong>${m.running?'On Battery':'USB Connected'}</strong> &middot; Run: ${hrs}${drain}<br>`+
+      `<strong>${m.running?'On Battery':'USB Connected'}</strong> &middot; Run: ${hrs}${drain} &middot; Tool Channel: <strong>${vmUp}</strong><br>`+
       `Gauge: ${bPct} (${bMv})<br>`+
       `Light Sleep: <strong>${m.slept??0}%</strong> (${m.sleeps??0} wakes) &middot; Resting: ${m.resting??0}% &middot; Busy: ${m.busy??0}%<br>`+
       `Top PM Locks: <code>${locks}</code>`;
@@ -507,7 +509,8 @@ esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_
     }
 
     constexpr size_t kChunk = 4096;
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_8BIT));
+    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) buf = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_8BIT));
     if (!buf) {
         std::fclose(fp);
         unlink(tmp_path.c_str());
@@ -584,12 +587,13 @@ esp_err_t HandleGetStatus(httpd_req_t *req)
     std::snprintf(num_buf, sizeof(num_buf),
                   "\"battery_pct\":%d,\"battery_mv\":%d,\"charging\":%s,\"rotation_deg\":%d,"
                   "\"tz_offset_min\":%d,\"standby_minutes\":%d,\"standby_active\":%s,"
-                  "\"voice_boost\":%s,\"chat_turns\":%d,"
+                  "\"vm_channel_online\":%s,\"voice_boost\":%s,\"chat_turns\":%d,"
                   "\"chapter\":%d,\"chapter_total\":%d,\"page\":%d,\"page_total\":%d,"
                   "\"fs_total\":%zu,\"fs_used\":%zu,\"pin_required\":%s,",
                   st.battery_pct, st.battery_mv, st.charging ? "true" : "false",
                   st.rotation_deg, st.tz_offset_min, st.standby_minutes,
                   st.standby_active ? "true" : "false",
+                  muse_link_req_ready() ? "true" : "false",
                   st.voice_boost_on ? "true" : "false", st.chat_turn_count,
                   st.chapter_index + 1, st.chapter_total,
                   st.page_index + 1, st.page_total,
@@ -951,14 +955,16 @@ esp_err_t HandlePower(httpd_req_t *req)
     const bool has_drain = muse_battery_drain(&b, &rate10, &full_h);
 
     constexpr size_t kCap = 2048;
-    char *live = static_cast<char *>(heap_caps_malloc(kCap, MALLOC_CAP_8BIT));
+    char *live = static_cast<char *>(heap_caps_malloc(kCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!live) live = static_cast<char *>(heap_caps_malloc(kCap, MALLOC_CAP_8BIT));
     if (!live) {
         return httpd_resp_send_500(req);
     }
     muse_battery_json(live, kCap);
     const char *saved = muse_battery_saved_json();
 
-    std::string out = "{";
+    std::string out = "{\"vm_channel_online\":";
+    out += muse_link_req_ready() ? "true," : "false,";
     if (has_drain) {
         char dbuf[96];
         std::snprintf(dbuf, sizeof(dbuf), "\"drain_pct_per_h\":%d.%d,\"est_full_hours\":%d,",
@@ -982,7 +988,8 @@ esp_err_t HandlePower(httpd_req_t *req)
 esp_err_t HandleGetScreenBmp(httpd_req_t *req)
 {
     constexpr size_t kBmpCap = 17000;
-    uint8_t *bmp = static_cast<uint8_t *>(heap_caps_malloc(kBmpCap, MALLOC_CAP_8BIT));
+    uint8_t *bmp = static_cast<uint8_t *>(heap_caps_malloc(kBmpCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!bmp) bmp = static_cast<uint8_t *>(heap_caps_malloc(kBmpCap, MALLOC_CAP_8BIT));
     if (!bmp) {
         return httpd_resp_send_500(req);
     }

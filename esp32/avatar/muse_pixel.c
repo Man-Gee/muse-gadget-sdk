@@ -101,6 +101,7 @@ static uint32_t s_background;
 void muse_pixel_set_background(uint32_t rgb) {s_background=rgb&0xffffff;}
 static bool s_sleeping;
 void muse_pixel_set_sleeping(bool sleeping) {s_sleeping=sleeping;}
+bool muse_pixel_is_sleeping(void) {return s_sleeping;}
 static uint16_t s_pal[C_COUNT];
 static uint16_t s_pal_dim[C_COUNT];
 

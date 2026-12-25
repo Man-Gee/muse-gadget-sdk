@@ -115,6 +115,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 #include <stdbool.h>
 extern void muse_pixel_set_sleeping(bool sleeping);
+extern bool muse_pixel_is_sleeping(void);
 extern void note4_companion_sync_boot_rotation(void);
 extern void note4_companion_notify_muse_image(bool active, int duration_ms);
 extern void note4_board_submit_gray4_rgb565(const uint16_t *rgb565, int w, int h);
@@ -3930,7 +3931,7 @@ static bool update_sleep(void)
         }
         return true;
     }
-    if (!asleep && s_dark) {
+    if (!asleep && (s_dark || muse_pixel_is_sleeping())) {
         s_dark = false;
         s_note4_sleep_drawn = false;
         note4_board_notify_sleep_state(false);

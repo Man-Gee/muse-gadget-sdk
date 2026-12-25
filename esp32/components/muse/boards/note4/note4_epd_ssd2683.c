@@ -477,7 +477,10 @@ esp_err_t note4_epd_init(note4_epd_handle_t *out_handle)
     ESP_RETURN_ON_FALSE(h != NULL, ESP_ERR_NO_MEM, TAG, "alloc handle");
 
     h->lock = xSemaphoreCreateMutex();
-    h->shadow = (uint8_t *)heap_caps_malloc(NOTE4_EPD_1BPP_BYTES, MALLOC_CAP_8BIT);
+    h->shadow = (uint8_t *)heap_caps_malloc(NOTE4_EPD_1BPP_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!h->shadow) {
+        h->shadow = (uint8_t *)heap_caps_malloc(NOTE4_EPD_1BPP_BYTES, MALLOC_CAP_8BIT);
+    }
     h->dma_buf = (uint8_t *)heap_caps_malloc(EPD_MAX_XFER_BYTES,
                                              MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!h->lock || !h->shadow || !h->dma_buf) {
