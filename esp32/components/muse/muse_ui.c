@@ -1488,7 +1488,23 @@ static const lv_font_t *latin_caption_font(void)
  * cells wide. */
 static const lv_font_t *caption_font(void)
 {
-#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    static lv_font_t font;
+    if (!font.get_glyph_dsc) {
+        font = note4_font_ui_16_reg;
+#if CONFIG_MUSE_EMOJI
+        static lv_font_t em_fb;
+        em_fb = MUSE_UI_EMOJI_FONT;
+#if CONFIG_MUSE_CJK_FONT
+        em_fb.fallback = &CJK_FONT;
+#endif
+        font.fallback = &em_fb;
+#elif CONFIG_MUSE_CJK_FONT
+        font.fallback = &CJK_FONT;
+#endif
+    }
+    return &font;
+#elif CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
         font = lv_font_unscii_16;
@@ -2794,11 +2810,8 @@ static void build_screen(void)
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     if (!s_note4_state_font.get_glyph_dsc) {
         static lv_font_t s_note4_state_fb16;
-        static lv_font_t s_note4_state_em;
-        s_note4_state_em = note4_font_emoji_mono_16;
-        s_note4_state_em.fallback = caption_font();
         s_note4_state_fb16 = note4_font_ui_16_bold;
-        s_note4_state_fb16.fallback = &s_note4_state_em;
+        s_note4_state_fb16.fallback = caption_font();
         s_note4_state_font = note4_font_ui_20_bold;
         s_note4_state_font.fallback = &s_note4_state_fb16;
     }
@@ -2905,11 +2918,7 @@ static void build_screen(void)
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
         (void)caption_band_h;
         if (!s_note4_cap_font.get_glyph_dsc) {
-            static lv_font_t s_note4_em_fb;
-            s_note4_em_fb = note4_font_emoji_mono_16;
-            s_note4_em_fb.fallback = caption_font();
-            s_note4_cap_font = note4_font_ui_16_reg;
-            s_note4_cap_font.fallback = &s_note4_em_fb;
+            s_note4_cap_font = *caption_font();
         }
         const int note4_lines = (s_h > s_w) ? 5 : 3;
         const int note4_lh = lv_font_get_line_height(&s_note4_cap_font);

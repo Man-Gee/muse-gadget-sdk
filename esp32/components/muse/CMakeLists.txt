@@ -134,8 +134,8 @@ if(CONFIG_MUSE_ENABLED)
     list(APPEND srcs "muse_chat_text.c")
     if(CONFIG_MUSE_CJK_FONT_NOTO)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
-    elseif(CONFIG_MUSE_CJK_FONT)
-        list(APPEND srcs "fonts/muse_font_cjk_16.c")
+    elseif(CONFIG_MUSE_CJK_FONT AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
+        list(APPEND srcs "fonts/muse_font_cjk_16.c")   # NOTE4 links 2-bpp Noto Sans CJK HK in note4_cjk_font.c
     endif()
     if(CONFIG_MUSE_LATIN_FONT AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
         list(APPEND srcs "fonts/muse_font_latin_16.c")   # captions with accented letters (NOTE4 aliases 2-bpp note4_font_ui_16_reg)
@@ -336,6 +336,7 @@ if(CONFIG_MUSE_ENABLED)
             "boards/note4/note4_epd_ssd2683.c"
             "boards/note4/note4_waveform_c.cpp"
             "boards/note4/note4_ui_fonts.c"
+            "boards/note4/note4_cjk_font.c"
             "boards/note4/note4_canvas_rot.c"
             "boards/note4/note4_rtc_pcf8563.c"
             "boards/note4/note4_nfc_nt3h.c"

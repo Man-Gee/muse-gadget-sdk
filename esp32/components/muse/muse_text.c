@@ -248,6 +248,9 @@ muse_text_cjk_t muse_text_cjk(const char *s)
                || (cp >= 0x2E80 && cp <= 0x9FFF)   /* radicals, punctuation, kana, ideographs */
                || (cp >= 0xAC00 && cp <= 0xD7AF)   /* Hangul syllables */
                || (cp >= 0xF900 && cp <= 0xFAFF)   /* compatibility ideographs */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+               || (cp >= 0x20000 && cp <= 0x2FA1F) /* Ext-B..F Cantonese ideographs */
+#endif
                || (cp >= 0xFF00 && cp <= 0xFFEF);  /* fullwidth forms */
     return cjk ? MUSE_TEXT_CJK : MUSE_TEXT_NOT_CJK;
 }

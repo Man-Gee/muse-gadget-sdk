@@ -105,7 +105,8 @@ bool IsCjkBreakable(uint32_t cp)
            (cp >= 0xF900U && cp <= 0xFAFFU) ||
            (cp >= 0xFE30U && cp <= 0xFE4FU) ||
            (cp >= 0xFF01U && cp <= 0xFF60U) ||
-           (cp >= 0x1F300U && cp <= 0x1FAFFU);
+           (cp >= 0x1F300U && cp <= 0x1FAFFU) ||
+           (cp >= 0x20000U && cp <= 0x2FA1FU);
 }
 
 bool IsCjkClosingPunct(uint32_t cp)

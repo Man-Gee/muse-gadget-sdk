@@ -753,11 +753,12 @@ enum {
     LV_FONT_GLYPH_FORMAT_A4 = 4,
     LV_FONT_GLYPH_FORMAT_A8 = 8,
 };
-static bool shim_get_glyph_dsc(const lv_font_t *f, lv_font_glyph_dsc_t *out, uint32_t cp)
+static bool shim_get_glyph_dsc(const lv_font_t *font_head, lv_font_glyph_dsc_t *out, uint32_t cp)
 {
-    if (!f || !f->dsc) return false;
-    const lv_font_fmt_txt_dsc_t *fd = (const lv_font_fmt_txt_dsc_t *)f->dsc;
-    for (uint16_t i = 0; i < fd->cmap_num; ++i) {
+    for (const lv_font_t *f = font_head; f != NULL; f = f->fallback) {
+        if (!f->dsc) continue;
+        const lv_font_fmt_txt_dsc_t *fd = (const lv_font_fmt_txt_dsc_t *)f->dsc;
+        for (uint16_t i = 0; i < fd->cmap_num; ++i) {
         const lv_font_fmt_txt_cmap_t *cm = &fd->cmaps[i];
         if (cp < cm->range_start || cp >= cm->range_start + cm->range_length) continue;
         uint32_t gid = 0;
@@ -776,7 +777,7 @@ static bool shim_get_glyph_dsc(const lv_font_t *f, lv_font_glyph_dsc_t *out, uin
                 else hi = mid - 1;
             }
         }
-        if (gid == 0) return false;
+        if (gid == 0) continue;
         const lv_font_fmt_txt_glyph_dsc_t *gd = &fd->glyph_dsc[gid];
         memset(out, 0, sizeof(*out));
         out->resolved_font = f;
@@ -791,6 +792,7 @@ static bool shim_get_glyph_dsc(const lv_font_t *f, lv_font_glyph_dsc_t *out, uin
                                      : LV_FONT_GLYPH_FORMAT_A1;
         out->gid_index = gd->bitmap_index;
         return true;
+        }
     }
     return false;
 }
@@ -880,6 +882,8 @@ static const lv_font_t *lookup_lv_glyph(note4_font_role_t role,
     if (cp >= 0x80U) {
         memset(out_gdsc, 0, sizeof(*out_gdsc));
         if (NOTE4_GET_GLYPH_DSC(NOTE4_CJK_LV_FONT, out_gdsc, cp, 0)) {
+            /* Counter-preserving 4-gray stroke boost handles bold CJK without +1px smearing */
+            if (out_native_bold) *out_native_bold = true;
             return NOTE4_CJK_LV_FONT;
         }
     }
@@ -1074,6 +1078,46 @@ static int draw_proportional_fallback_glyph(note4_canvas_t *c, int x, int y, uin
 }
 #endif /* NOTE4_HOST_TEST */
 
+#if !defined(NOTE4_HOST_TEST) || defined(NOTE4_LVGL_FONT_SHIM)
+static inline uint8_t raw_glyph_a2_at(const uint8_t *bm, int stride_bits,
+                                      int box_w, int box_h, int bpp, int maxv,
+                                      int gx, int gy)
+{
+    if (gx < 0 || gx >= box_w || gy < 0 || gy >= box_h) {
+        return 0U;
+    }
+    const int bit = gy * stride_bits + gx * bpp;
+    const int v = (bm[bit >> 3] >> (8 - bpp - (bit & 7))) & maxv;
+    if (v <= 0) return 0U;
+    if (bpp == 2) return (uint8_t)v;
+    if (bpp == 1) return 3U;
+    if (bpp == 4) return (uint8_t)((v * 3 + 7) / 15);
+    return (uint8_t)((v * 3 + 127) / 255);
+}
+
+static inline uint8_t sample_glyph_a2(const uint8_t *bm, int stride_bits,
+                                      int box_w, int box_h, int bpp, int maxv,
+                                      int gx, int gy, bool cjk_bold)
+{
+    const uint8_t a2 = raw_glyph_a2_at(bm, stride_bits, box_w, box_h, bpp, maxv, gx, gy);
+    if (!cjk_bold) {
+        return a2;
+    }
+    if (a2 >= 2U) return 3U;
+    if (a2 == 1U) return 2U;
+    if (gy >= 0 && gy < box_h && gx > 0 && gx <= box_w) {
+        const uint8_t left = raw_glyph_a2_at(bm, stride_bits, box_w, box_h, bpp, maxv, gx - 1, gy);
+        if (left >= 2U &&
+            raw_glyph_a2_at(bm, stride_bits, box_w, box_h, bpp, maxv, gx + 1, gy) == 0U &&
+            raw_glyph_a2_at(bm, stride_bits, box_w, box_h, bpp, maxv, gx + 2, gy) == 0U) {
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
+#endif
+
 int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
                                           uint32_t cp, uint32_t next_cp,
                                           note4_font_role_t role, int mult,
@@ -1158,38 +1202,64 @@ int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
 #endif
             if (bm) {
                 const int font_cell_h = (int)font->line_height * glyph_mult;
-                const int v_center_pad = (role_lh > font_cell_h) ? ((role_lh - font_cell_h) / 2) : 0;
+                const int v_center_pad = (role_lh != font_cell_h) ? ((role_lh - font_cell_h) / 2) : 0;
                 const int top_off = ((int)font->line_height - (int)font->base_line) -
                                     (int)gdsc.box_h - (int)gdsc.ofs_y;
                 const int stride_bits = (!direct_unpadded_fmt_txt && gdsc.stride)
                                             ? ((int)gdsc.stride * 8)
                                             : ((int)gdsc.box_w * bpp);
                 const int maxv = (1 << bpp) - 1;
+                const int bw = (int)gdsc.box_w;
+                const int bh = (int)gdsc.box_h;
+                bool is_cjk = false;
+#ifdef NOTE4_CJK_LV_FONT
+                is_cjk = (font == NOTE4_CJK_LV_FONT);
+#endif
+                const bool cjk_bold = bold && is_cjk && (bpp == 2);
+                const int end_gx = bw + ((cjk_bold && ((int)gdsc.ofs_x + bw < base_adv)) ? 1 : 0);
 
-                for (int gy = 0; gy < (int)gdsc.box_h; ++gy) {
-                    for (int gx = 0; gx < (int)gdsc.box_w; ++gx) {
-                        const int bit = gy * stride_bits + gx * bpp;
-                        const int v = (bm[bit >> 3] >> (8 - bpp - (bit & 7))) & maxv;
-                        if (v <= 0) continue;
-                        uint8_t a2;
-                        if (bpp == 2) {
-                            a2 = (uint8_t)v;
-                        } else if (bpp == 1) {
-                            a2 = 3U;
-                        } else if (bpp == 4) {
-                            a2 = (uint8_t)((v * 3 + 7) / 15);
-                        } else {
-                            a2 = (uint8_t)((v * 3 + 127) / 255);
-                        }
-                        if (a2 == 0) continue;
+                for (int gy = 0; gy < bh; ++gy) {
+                    for (int gx = 0; gx < end_gx; ++gx) {
+                        const uint8_t a2 = sample_glyph_a2(bm, stride_bits, bw, bh, bpp, maxv, gx, gy, cjk_bold);
                         const int dx = x + ((int)gdsc.ofs_x + gx) * glyph_mult;
                         const int dy = y + v_center_pad + (top_off + gy) * glyph_mult;
                         if (glyph_mult == 1) {
+                            if (a2 == 0) continue;
                             blend_ink_alpha2(c, dx, dy, a2, inverted);
                             if (extra_bold > 0) {
                                 blend_ink_alpha2(c, dx + 1, dy, a2, inverted);
                             }
+                        } else if (glyph_mult == 2 && bpp == 2 && extra_bold == 0) {
+                            /* 2x diagonal-smoothed 4-grayscale upscaling (preserves 90-deg box corners) */
+                            for (int sy = 0; sy < 2; ++sy) {
+                                const int dy_n = sy ? 1 : -1;
+                                const uint8_t nv = sample_glyph_a2(bm, stride_bits, bw, bh, bpp, maxv, gx, gy + dy_n, cjk_bold);
+                                for (int sx = 0; sx < 2; ++sx) {
+                                    const int dx_n = sx ? 1 : -1;
+                                    const uint8_t nh = sample_glyph_a2(bm, stride_bits, bw, bh, bpp, maxv, gx + dx_n, gy, cjk_bold);
+                                    const uint8_t nd = sample_glyph_a2(bm, stride_bits, bw, bh, bpp, maxv, gx + dx_n, gy + dy_n, cjk_bold);
+                                    uint8_t sub_a2;
+                                    if (a2 == 0U) {
+                                        if (nh >= 2U && nv >= 2U && nd <= 1U) {
+                                            sub_a2 = (nh + nv >= 5U && nd == 0U) ? 2U : 1U;
+                                        } else {
+                                            sub_a2 = 0U;
+                                        }
+                                    } else if (nh == 0U && nv == 0U && nd == 0U) {
+                                        sub_a2 = (uint8_t)(a2 - 1U);
+                                    } else if (a2 < 3U) {
+                                        const uint8_t nmax = (nh > nv) ? nh : nv;
+                                        sub_a2 = (uint8_t)((3U * a2 + nmax + 1U) / 4U);
+                                    } else {
+                                        sub_a2 = 3U;
+                                    }
+                                    if (sub_a2 > 0U) {
+                                        blend_ink_alpha2(c, dx + sx, dy + sy, sub_a2, inverted);
+                                    }
+                                }
+                            }
                         } else {
+                            if (a2 == 0) continue;
                             for (int sy = 0; sy < glyph_mult; ++sy) {
                                 for (int sx = 0; sx < glyph_mult + extra_bold; ++sx) {
                                     blend_ink_alpha2(c, dx + sx, dy + sy, a2, inverted);
