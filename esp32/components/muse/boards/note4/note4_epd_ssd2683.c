@@ -393,9 +393,16 @@ static esp_err_t refresh_gray4_ex_locked(note4_epd_handle_t h,
                                          bool keep_shadow_base)
 {
     size_t wf_len = 0;
-    const uint8_t *wf = note4_ssd2683_vendor_gray4_waveform(&wf_len);
+    /* UI typography mode uses our perceptually spaced 4-gray LUT (0.000 / 0.394 /
+     * 0.789 / 1.000-hold) over a clean OTP-white base so anti-aliased light/mid
+     * gray fringes never collapse to solid black or ghost over prior 1-bpp ink,
+     * while code 11 holds white paper steady with zero second background flash! */
+    const uint8_t *wf = keep_shadow_base
+                            ? note4_ssd2683_ui_gray4_waveform(&wf_len)
+                            : note4_ssd2683_vendor_gray4_waveform(&wf_len);
+    const bool need_white_base = pre_clear_white || keep_shadow_base;
 
-    if (pre_clear_white) {
+    if (need_white_base) {
         ESP_RETURN_ON_ERROR(refresh_full_white_otp_locked(h), TAG, "gray4 white base");
     } else {
         ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "gray4 power on");
@@ -534,7 +541,11 @@ static esp_err_t refresh_region_locked(note4_epd_handle_t h,
                fb + y * src_stride + byte_start,
                (size_t)byte_count);
     }
-    h->partial_since_full++;
+    /* Micro status-bar updates (e.g. battery % or Wi-Fi icon) must not inflate
+     * partial_since_full and trigger spontaneous full-screen anti-ghosting cleans. */
+    if ((y1_incl - y0 + 1) > 32 || win_w > 176) {
+        h->partial_since_full++;
+    }
     h->refresh_count++;
     return ESP_OK;
 }

@@ -285,9 +285,9 @@ void note4_canvas_threshold_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t r
     const int g8 = (g6 * 255) / 63;
     const int b8 = (b5 * 255) / 31;
     const int lum = (r8 * 299 + g8 * 587 + b8 * 114) / 1000;
-    /* 1-bpp fast preview threshold + lossless 4-grayscale A2 LVGL font/emoji reconstruction */
-    set_phys_1bpp_raw(c, px, py, lum < 140);
-    const uint8_t lv4 = (lum < 58) ? 0U : (lum < 138) ? 1U : (lum < 218) ? 2U : 3U;
+    /* 1-bpp fast preview threshold + exact LVGL opa2_table {0, 85, 170, 255} reconstruction */
+    set_phys_1bpp_raw(c, px, py, lum < 128);
+    const uint8_t lv4 = (lum < 43) ? 0U : (lum < 128) ? 1U : (lum < 213) ? 2U : 3U;
     set_phys_2bpp_raw(c, px, py, lv4);
 }
 
@@ -1137,13 +1137,21 @@ int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
         }
         if (bpp > 0 && gdsc.box_w > 0 && gdsc.box_h > 0 && gdsc.resolved_font) {
             const uint8_t *bm = NULL;
+            bool direct_unpadded_fmt_txt = false;
 #ifdef NOTE4_LVGL_FONT_SHIM
             const lv_font_fmt_txt_dsc_t *fd = (const lv_font_fmt_txt_dsc_t *)gdsc.resolved_font->dsc;
             if (fd && fd->glyph_bitmap) {
                 bm = fd->glyph_bitmap + gdsc.gid_index;
+                direct_unpadded_fmt_txt = true;
             }
 #else
-            if (gdsc.resolved_font->get_glyph_bitmap) {
+            const lv_font_fmt_txt_dsc_t *fd = (const lv_font_fmt_txt_dsc_t *)gdsc.resolved_font->dsc;
+            if (gdsc.resolved_font->get_glyph_bitmap == lv_font_get_bitmap_fmt_txt &&
+                fd && fd->bitmap_format == 0 && fd->glyph_bitmap && fd->glyph_dsc &&
+                gdsc.gid.index > 0) {
+                bm = fd->glyph_bitmap + fd->glyph_dsc[gdsc.gid.index].bitmap_index;
+                direct_unpadded_fmt_txt = true;
+            } else if (gdsc.resolved_font->get_glyph_bitmap) {
                 gdsc.req_raw_bitmap = 1;
                 bm = (const uint8_t *)gdsc.resolved_font->get_glyph_bitmap(&gdsc, NULL);
             }
@@ -1153,7 +1161,9 @@ int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
                 const int v_center_pad = (role_lh > font_cell_h) ? ((role_lh - font_cell_h) / 2) : 0;
                 const int top_off = ((int)font->line_height - (int)font->base_line) -
                                     (int)gdsc.box_h - (int)gdsc.ofs_y;
-                const int stride_bits = gdsc.stride ? ((int)gdsc.stride * 8) : ((int)gdsc.box_w * bpp);
+                const int stride_bits = (!direct_unpadded_fmt_txt && gdsc.stride)
+                                            ? ((int)gdsc.stride * 8)
+                                            : ((int)gdsc.box_w * bpp);
                 const int maxv = (1 << bpp) - 1;
 
                 for (int gy = 0; gy < (int)gdsc.box_h; ++gy) {

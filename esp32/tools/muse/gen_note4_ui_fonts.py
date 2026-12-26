@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Generate 2-bpp (4-Grayscale Anti-Aliased) HD UI, Mono & Emoji LVGL fonts for ZecTrix NOTE4.
 
-Uses FreeType (`FT_LOAD_TARGET_LIGHT` vertical auto-hinting + perceptual e-paper
-gamma quantization) on Inter (Regular, Medium, Bold), Roboto Mono (Regular, Bold),
+Uses FreeType (`FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_NORMAL` crisp axis-aligned stem
+grid-fitting + parallel stem-overhang de-haloing + calibrated SSD2683 4-gray LUT stops
+`[0.000, 0.394, 0.789, 1.000]`) on Inter (Regular, Medium, Bold), Roboto Mono (Regular, Bold),
 Noto Sans, DejaVu Sans, DroidSansFallbackFull (CJK punctuation), NotoSansSymbols2,
 and 4-grayscale dimensional conversion of `muse_font_emoji_16.c` Twemoji sprites.
 
@@ -157,7 +158,22 @@ class FT_FaceRec(ctypes.Structure):
 
 
 FT_LOAD_RENDER = 1 << 2
-FT_LOAD_TARGET_LIGHT = (1 & 15) << 16
+FT_LOAD_FORCE_AUTOHINT = 1 << 5
+FT_LOAD_TARGET_NORMAL = 0
+FT_LOAD_FLAGS = FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_NORMAL
+
+ft.FT_Init_FreeType.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+ft.FT_New_Face.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_char_p,
+    ctypes.c_long,
+    ctypes.POINTER(ctypes.POINTER(FT_FaceRec)),
+]
+ft.FT_Set_Pixel_Sizes.argtypes = [ctypes.POINTER(FT_FaceRec), ctypes.c_uint, ctypes.c_uint]
+ft.FT_Get_Char_Index.argtypes = [ctypes.POINTER(FT_FaceRec), ctypes.c_ulong]
+ft.FT_Get_Char_Index.restype = ctypes.c_uint
+ft.FT_Load_Glyph.argtypes = [ctypes.POINTER(FT_FaceRec), ctypes.c_uint, ctypes.c_int32]
+ft.FT_Done_Face.argtypes = [ctypes.POINTER(FT_FaceRec)]
 
 lib = ctypes.c_void_p()
 assert ft.FT_Init_FreeType(ctypes.byref(lib)) == 0
@@ -295,6 +311,7 @@ def rgb565_to_lum(lo: int, hi: int) -> int:
 
 def convert_twemoji_2bpp(cp: int, raw768: list[int]) -> list[list[int]]:
     """Convert 16x16 RGB565A8 Twemoji sprite into 4-level (0..3) dimensional shading."""
+    del cp
     lum = [[255] * 16 for _ in range(16)]
     alp = [[0] * 16 for _ in range(16)]
     opaque: list[int] = []
@@ -336,24 +353,64 @@ def convert_twemoji_2bpp(cp: int, raw768: list[int]) -> list[list[int]]:
             if is_edge:
                 dark = max(dark, 0.58)
             eff = dark * (a / 255.0)
-            if eff >= 0.66:
+            if eff >= 0.70:
                 out[y][x] = 3
-            elif eff >= 0.34:
+            elif eff >= 0.38:
                 out[y][x] = 2
-            elif eff >= 0.13:
+            elif eff >= 0.14:
                 out[y][x] = 1
     return out
 
 
-def quantize_a8_to_2bpp(a8: int, gamma: float) -> int:
-    if a8 <= 24:
-        return 0
-    v = (a8 / 255.0) ** gamma
-    if v < 0.40:
-        return 1
-    if v < 0.73:
-        return 2
-    return 3
+def quantize_grid_2bpp(raw: list[list[int]]) -> list[list[int]]:
+    """Quantize an A8 FreeType bitmap onto calibrated SSD2683 4-gray UI levels.
+
+    Calibrated SSD2683 UI LUT reflectances (measured in sRGB counts on NOTE4):
+      a2=0 -> 1.000 (0% ink, OTP white paper)
+      a2=1 -> 0.789 (21.1% ink, light anti-aliasing fringe)
+      a2=2 -> 0.394 (60.6% ink, medium-dark curve/diagonal shoulder)
+      a2=3 -> 0.000 (100% ink, razor-sharp solid black stem)
+
+    Also strips uniform faint subpixel overhang (< 82) running parallel to a
+    saturated (>= 225) straight vertical or horizontal stem so straight stems
+    stay 100% crisp while curves and diagonals keep full 4-gray anti-aliasing.
+    """
+    rows = len(raw)
+    cols = len(raw[0]) if rows else 0
+    out = [[0] * cols for _ in range(rows)]
+    for r in range(rows):
+        for c in range(cols):
+            a = raw[r][c]
+            if a < 34:
+                continue
+            if a < 82:
+                suppress = False
+                for dc in (-1, 1):
+                    nc = c + dc
+                    if 0 <= nc < cols and raw[r][nc] >= 225:
+                        same_up = r > 0 and abs(raw[r - 1][c] - a) <= 6 and raw[r - 1][nc] >= 225
+                        same_dn = r + 1 < rows and abs(raw[r + 1][c] - a) <= 6 and raw[r + 1][nc] >= 225
+                        if same_up or same_dn:
+                            suppress = True
+                            break
+                if not suppress:
+                    for dr in (-1, 1):
+                        nr = r + dr
+                        if 0 <= nr < rows and raw[nr][c] >= 225:
+                            same_lt = c > 0 and abs(raw[r][c - 1] - a) <= 6 and raw[nr][c - 1] >= 225
+                            same_rt = c + 1 < cols and abs(raw[r][c + 1] - a) <= 6 and raw[nr][c + 1] >= 225
+                            if same_lt or same_rt:
+                                suppress = True
+                                break
+                if suppress:
+                    continue
+            if a < 108:
+                out[r][c] = 1
+            elif a < 186:
+                out[r][c] = 2
+            else:
+                out[r][c] = 3
+    return out
 
 
 def pack_2bpp_box(grid: list[list[int]]) -> tuple[bytes, int, int, int, int]:
@@ -399,10 +456,10 @@ def open_face(path: str, px_size: int) -> ctypes.POINTER(FT_FaceRec):
     return face
 
 
-def rasterize_ft_2bpp(faces: list[ctypes.POINTER(FT_FaceRec)], cp: int, gamma: float) -> dict | None:
+def rasterize_ft_2bpp(faces: list[ctypes.POINTER(FT_FaceRec)], cp: int) -> dict | None:
     if cp == 0x00A0:
         g0 = ft.FT_Get_Char_Index(faces[0], 0x0020)
-        ft.FT_Load_Glyph(faces[0], g0, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)
+        ft.FT_Load_Glyph(faces[0], g0, FT_LOAD_FLAGS)
         adv16 = max(48, (faces[0].contents.glyph.contents.advance.x + 2) >> 2)
         return {"cp": cp, "adv_w16": adv16, "box_w": 0, "box_h": 0, "ofs_x": 0, "ofs_y": 0, "bits": b""}
 
@@ -410,26 +467,19 @@ def rasterize_ft_2bpp(faces: list[ctypes.POINTER(FT_FaceRec)], cp: int, gamma: f
         gidx = ft.FT_Get_Char_Index(face, cp)
         if gidx == 0:
             continue
-        if ft.FT_Load_Glyph(face, gidx, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) != 0:
+        if ft.FT_Load_Glyph(face, gidx, FT_LOAD_FLAGS) != 0:
             continue
         slot = face.contents.glyph.contents
         bm = slot.bitmap
-        # Keep LVGL 28.4 fixed-point precision for smooth kerning/spacing!
         adv_w16 = max(16 if cp != 0x0020 else 48, (slot.advance.x + 2) >> 2)
         if bm.rows == 0 or bm.width == 0:
             if cp == 0x0020:
                 return {"cp": cp, "adv_w16": adv_w16, "box_w": 0, "box_h": 0, "ofs_x": 0, "ofs_y": 0, "bits": b""}
             continue
-        grid = [[0] * bm.width for _ in range(bm.rows)]
-        has_ink = False
         pitch = abs(bm.pitch)
-        for r in range(bm.rows):
-            row_base = r * pitch
-            for c in range(bm.width):
-                q = quantize_a8_to_2bpp(bm.buffer[row_base + c], gamma)
-                if q > 0:
-                    grid[r][c] = q
-                    has_ink = True
+        raw = [[bm.buffer[r * pitch + c] for c in range(bm.width)] for r in range(bm.rows)]
+        grid = quantize_grid_2bpp(raw)
+        has_ink = any(v > 0 for row in grid for v in row)
         if not has_ink and cp != 0x0020:
             continue
         bits, bw, bh, crop_x, crop_y = pack_2bpp_box(grid)
@@ -598,13 +648,12 @@ def build_ui_font(
     line_height: int,
     base_line: int,
     cps: list[int],
-    gamma: float,
 ) -> tuple[str, int, set[int]]:
     faces = [open_face(p, px_size) for p in face_paths]
     glyphs: list[dict] = []
     covered: set[int] = set()
     for cp in cps:
-        g = rasterize_ft_2bpp(faces, cp, gamma)
+        g = rasterize_ft_2bpp(faces, cp)
         if g is not None:
             glyphs.append(g)
             covered.add(cp)
@@ -648,7 +697,7 @@ def build_emoji_2bpp_font(exclude_cps: set[int]) -> tuple[str, int, set[int]]:
     for cp in extra_cps:
         if cp in glyph_map or cp in exclude_cps:
             continue
-        g = rasterize_ft_2bpp([f_sym2, f_sym1, f_djv], cp, 0.76)
+        g = rasterize_ft_2bpp([f_sym2, f_sym1, f_djv], cp)
         if g is not None and g["box_w"] > 0 and g["box_h"] > 0 and g["box_w"] <= 20 and g["box_h"] <= 18:
             adv_px = max((g["adv_w16"] + 8) >> 4, g["box_w"] + 2, 14 if cp >= 0x2600 else ((g["adv_w16"] + 8) >> 4))
             adv_px = min(18, adv_px)
@@ -683,16 +732,16 @@ def main() -> None:
     sections: list[str] = []
     total_bytes = 0
 
-    c14r, s14r, _ = build_ui_font("note4_font_ui_14_reg", reg_stack, 14, 17, 3, common_cps, 0.66)
-    c14b, s14b, _ = build_ui_font("note4_font_ui_14_bold", bold_stack, 14, 17, 3, aux_latin_cps, 0.78)
-    c16r, s16r, cov16 = build_ui_font("note4_font_ui_16_reg", reg_stack, 16, 20, 4, common_cps, 0.68)
-    c16b, s16b, _ = build_ui_font("note4_font_ui_16_bold", bold_stack, 16, 20, 4, common_cps, 0.78)
-    c20r, s20r, _ = build_ui_font("note4_font_ui_20_reg", med_stack, 20, 24, 5, aux_latin_cps, 0.78)
-    c20b, s20b, _ = build_ui_font("note4_font_ui_20_bold", bold_stack, 20, 24, 5, title_cps, 0.80)
-    c28r, s28r, _ = build_ui_font("note4_font_ui_28_reg", reg_stack, 27, 32, 6, hero_cps, 0.74)
-    c28b, s28b, _ = build_ui_font("note4_font_ui_28_bold", bold_stack, 27, 32, 6, aux_latin_cps, 0.80)
-    cmr, smr, _ = build_ui_font("note4_font_mono_16_reg", mono_reg_stack, 15, 18, 3, mono_cps, 0.68)
-    cmb, smb, _ = build_ui_font("note4_font_mono_16_bold", mono_bold_stack, 15, 18, 3, mono_cps, 0.78)
+    c14r, s14r, _ = build_ui_font("note4_font_ui_14_reg", reg_stack, 14, 17, 3, common_cps)
+    c14b, s14b, _ = build_ui_font("note4_font_ui_14_bold", bold_stack, 14, 17, 3, aux_latin_cps)
+    c16r, s16r, cov16 = build_ui_font("note4_font_ui_16_reg", reg_stack, 16, 20, 4, common_cps)
+    c16b, s16b, _ = build_ui_font("note4_font_ui_16_bold", bold_stack, 16, 20, 4, common_cps)
+    c20r, s20r, _ = build_ui_font("note4_font_ui_20_reg", med_stack, 20, 24, 5, aux_latin_cps)
+    c20b, s20b, _ = build_ui_font("note4_font_ui_20_bold", bold_stack, 20, 24, 5, title_cps)
+    c28r, s28r, _ = build_ui_font("note4_font_ui_28_reg", reg_stack, 27, 32, 6, hero_cps)
+    c28b, s28b, _ = build_ui_font("note4_font_ui_28_bold", bold_stack, 27, 32, 6, aux_latin_cps)
+    cmr, smr, _ = build_ui_font("note4_font_mono_16_reg", mono_reg_stack, 15, 18, 3, mono_cps)
+    cmb, smb, _ = build_ui_font("note4_font_mono_16_bold", mono_bold_stack, 15, 18, 3, mono_cps)
 
     twemoji_set = set(int(x, 16) for x in re.findall(r"0x[0-9A-Fa-f]+", EMOJI_H.read_text()))
     c_em, s_em, cov_em = build_emoji_2bpp_font(cov16 - twemoji_set)

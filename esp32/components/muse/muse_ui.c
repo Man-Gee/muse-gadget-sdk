@@ -138,6 +138,7 @@ extern bool note4_companion_get_face_caption(const char *live_muse_caption,
 void muse_ui_note4_sync_caption_pager(void);
 static lv_obj_t *s_note4_status_row = NULL;
 static lv_font_t s_note4_cap_font;
+static lv_font_t s_note4_state_font;
 static bool s_note4_sleep_drawn = false;
 MUSE_CAPTION_BSS static char s_note4_face_caption[MUSE_CAPTION_MAX];
 MUSE_CAPTION_BSS static char s_note4_prev_caption[MUSE_CAPTION_MAX];
@@ -2791,25 +2792,41 @@ static void build_screen(void)
     lv_obj_set_flex_flow(status, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(status, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (!s_note4_state_font.get_glyph_dsc) {
+        static lv_font_t s_note4_state_fb16;
+        static lv_font_t s_note4_state_em;
+        s_note4_state_em = note4_font_emoji_mono_16;
+        s_note4_state_em.fallback = caption_font();
+        s_note4_state_fb16 = note4_font_ui_16_bold;
+        s_note4_state_fb16.fallback = &s_note4_state_em;
+        s_note4_state_font = note4_font_ui_20_bold;
+        s_note4_state_font.fallback = &s_note4_state_fb16;
+    }
     s_note4_status_row = status;
     lv_obj_set_style_pad_column(status, 8, 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 10);
     s_mute_icon = muse_board->audio_init ? make_label(status, &lv_font_montserrat_20, 0xffffff) : NULL;
     s_wifi_icon = make_label(status, &lv_font_montserrat_20, 0xffffff);
     s_ble_icon  = make_label(status, &lv_font_montserrat_20, 0xffffff);
+    if (s_mute_icon) lv_obj_set_style_text_color(s_mute_icon, lv_color_black(), 0);
+    lv_obj_set_style_text_color(s_wifi_icon, lv_color_black(), 0);
+    lv_obj_set_style_text_color(s_ble_icon, lv_color_black(), 0);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     s_listen_icon = make_mic(status, 16);
     lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
 #endif
     s_power_lbl = make_label(status, &note4_font_ui_16_bold, 0xffffff);
+    lv_obj_set_style_text_color(s_power_lbl, lv_color_black(), 0);
     lv_obj_set_flag(status, LV_OBJ_FLAG_HIDDEN, false);
 
-    s_state_lbl = make_label(face, &note4_font_ui_20_bold, 0xffffff);
+    s_state_lbl = make_label(face, &s_note4_state_font, 0xffffff);
+    lv_obj_set_style_text_color(s_state_lbl, lv_color_black(), 0);
     lv_obj_set_style_text_letter_space(s_state_lbl, 0, 0);
     lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 34);
     lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, false);
 
     s_name_lbl = make_label(face, &note4_font_ui_14_reg, 0xffffff);
+    lv_obj_set_style_text_color(s_name_lbl, lv_color_black(), 0);
     lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, 58);
 #else
     lv_obj_set_style_pad_column(status, s_small ? 4 : 8, 0);
@@ -3790,6 +3807,28 @@ static void build_overlays(void)
     lv_obj_set_style_pad_row(s_pair, s_small ? 4 : 10, 0);
     lv_obj_set_style_radius(s_pair, s_small ? 10 : 24, 0);
     lv_obj_set_style_bg_opa(s_pair, LV_OPA_COVER, 0);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    lv_obj_set_style_bg_color(s_pair, lv_color_white(), 0);
+    lv_obj_set_style_border_color(s_pair, lv_color_black(), 0);
+    lv_obj_set_style_border_width(s_pair, 2, 0);
+    lv_obj_remove_flag(s_pair, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_pair, LV_OBJ_FLAG_HIDDEN);
+    s_pair_title = make_label(s_pair, &note4_font_ui_20_bold, COLOR_LIT);
+    lv_obj_set_style_text_color(s_pair_title, lv_color_black(), 0);
+    lv_label_set_text(s_pair_title, muse_lang_menu("Pairing code"));
+    s_pair_code = make_label(s_pair, &note4_font_ui_28_bold, COLOR_ACCENT);
+    lv_obj_set_style_text_color(s_pair_code, lv_color_black(), 0);
+    lv_obj_set_style_text_letter_space(s_pair_code, 2, 0);
+    lv_obj_set_style_radius(s_pair_code, 8, 0);
+    lv_obj_set_style_border_color(s_pair_code, lv_color_black(), 0);
+    lv_obj_set_style_border_width(s_pair_code, 0, 0);
+    lv_obj_remove_flag(s_pair_code, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_pair_code, on_pair_ok, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_pair_code, on_pair_ok, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_pair_code, on_pair_ok, LV_EVENT_PRESS_LOST, NULL);
+    s_pair_hint = make_label(s_pair, &note4_font_ui_14_reg, COLOR_DIM);
+    lv_obj_set_style_text_color(s_pair_hint, lv_color_black(), 0);
+#else
     muse_theme_set_style_bg_color(s_pair, lv_color_hex(0x1a1530), 0);
     muse_theme_set_style_border_color(s_pair, lv_color_hex(COLOR_ACCENT), 0);
     lv_obj_set_style_border_width(s_pair, 2, 0);
@@ -3809,6 +3848,7 @@ static void build_overlays(void)
     lv_obj_add_event_cb(s_pair_code, on_pair_ok, LV_EVENT_PRESS_LOST, NULL);
     s_pair_hint = make_label(s_pair, font_pick(&lv_font_montserrat_14, FONT_COMPACT), COLOR_DIM);
     lv_obj_set_style_text_font(s_pair_hint, muse_lang_montserrat(lv_obj_get_style_text_font(s_pair_hint, 0)), 0);   /* and the UI language's letters */
+#endif
     lv_label_set_text(s_pair_hint, muse_lang_menu(s_small ? "Enter on phone" : "Enter it on your phone"));
     /* Wraps: "bottom right button" is wider than the AIPI's card. */
     lv_obj_set_width(s_pair_hint, lv_pct(100));
@@ -4159,7 +4199,7 @@ static void update_chrome(float now)
     if (strcmp(ble, lv_label_get_text(s_ble_icon)) != 0) {
         lv_label_set_text(s_ble_icon, ble);
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        muse_theme_set_style_text_color(s_ble_icon, lv_color_hex(0xffffff), 0);
+        lv_obj_set_style_text_color(s_ble_icon, lv_color_black(), 0);
 #else
         muse_theme_set_style_text_color(s_ble_icon, lv_color_hex(b.state == MUSE_BLE_CONNECTED ? COLOR_ACCENT : COLOR_DIM), 0);
 #endif
@@ -4189,7 +4229,7 @@ static void update_chrome(float now)
      * on its own, which is the part that differs between two of them, rather
      * than a head that ends in dots before it gets there. */
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-    const lv_font_t *name_font = &lv_font_montserrat_14;
+    const lv_font_t *name_font = &note4_font_ui_14_reg;
 #else
     const lv_font_t *name_font = s_small ? &lv_font_unscii_8 : &lv_font_unscii_16;
 #endif
@@ -4500,7 +4540,8 @@ static void update_power(float now)
     }
     if (strcmp(buf, lv_label_get_text(s_power_lbl)) != 0) {
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        lv_obj_set_style_text_font(s_power_lbl, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_font(s_power_lbl, &note4_font_ui_16_bold, 0);
+        lv_obj_set_style_text_color(s_power_lbl, lv_color_black(), 0);
 #else
         lv_obj_set_style_text_font(s_power_lbl, muse_lang_label_font(buf, &lv_font_unscii_8), 0);
 #endif
@@ -4601,7 +4642,7 @@ static void update_status(muse_mode_t mode, float now)
         const char *shown = server_text ? name : muse_lang_status(name);   /* the server's is translated already */
         /* The state in the UI font (Montserrat 20), the compact layout in its 8 px cell. */
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        const lv_font_t *font = muse_lang_label_font(shown, &lv_font_montserrat_20);
+        const lv_font_t *font = &s_note4_state_font;
 #else
         const lv_font_t *font = muse_lang_label_font(shown, s_small ? &lv_font_unscii_8 : &lv_font_montserrat_20);
 #endif
@@ -4642,7 +4683,7 @@ static void update_status(muse_mode_t mode, float now)
     }
     if ((int)mode != s_shown_state || accent != s_shown_status_accent) {
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        muse_theme_set_style_text_color(s_state_lbl, lv_color_hex(0xffffff), 0);
+        lv_obj_set_style_text_color(s_state_lbl, lv_color_black(), 0);
 #else
         muse_theme_set_style_text_color(s_state_lbl, lv_color_hex(accent), 0);
 #endif

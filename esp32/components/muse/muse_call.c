@@ -47,6 +47,9 @@
 #include "mg_lct.h"
 #include "mgcommands.h"
 #include "muse_board.h"
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include "boards/note4/note4_ui_fonts.h"
+#endif
 #include "muse_call_backstop.h"
 #include "muse_call_video_met.h"
 #include "muse_call_lock.h"
@@ -1878,6 +1881,12 @@ LV_FONT_DECLARE(muse_font_ellipsis_28)
 
 static const lv_font_t *calling_font(bool small)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    (void)small;
+    (void)muse_font_ellipsis_20;
+    (void)muse_font_ellipsis_28;
+    return &note4_font_ui_20_bold;
+#else
     static lv_font_t f20, f28;
     lv_font_t *f = small ? &f20 : &f28;
     if (!f->get_glyph_dsc) {
@@ -1885,6 +1894,7 @@ static const lv_font_t *calling_font(bool small)
         f->fallback = small ? &muse_font_ellipsis_20 : &muse_font_ellipsis_28;
     }
     return f;
+#endif
 }
 
 /* The automation line's step for the BLE call: asked (the phone hasn't
@@ -2010,7 +2020,12 @@ void muse_call_build(lv_obj_t *face, int top, bool small)
     lv_obj_remove_flag(s_pill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_align(s_pill, LV_ALIGN_TOP_MID, 0, top);
     s_pill_lbl = lv_label_create(s_pill);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    (void)small;
+    lv_obj_set_style_text_font(s_pill_lbl, &note4_font_ui_14_bold, 0);
+#else
     lv_obj_set_style_text_font(s_pill_lbl, small ? &lv_font_montserrat_14 : &lv_font_montserrat_20, 0);
+#endif
     lv_obj_set_style_bg_color(s_pill, lv_color_hex(COLOR_LIVE_BG), 0);
     lv_obj_set_style_text_color(s_pill_lbl, lv_color_hex(COLOR_LIVE_TEXT), 0);
     lv_label_set_text(s_pill_lbl, "");
@@ -2027,7 +2042,11 @@ void muse_call_build(lv_obj_t *face, int top, bool small)
     lv_obj_remove_flag(s_banner_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_center(s_banner_box);
     s_banner_lbl = lv_label_create(s_banner_box);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    lv_obj_set_style_text_font(s_banner_lbl, &note4_font_ui_16_bold, 0);
+#else
     lv_obj_set_style_text_font(s_banner_lbl, small ? &lv_font_montserrat_14 : &lv_font_montserrat_20, 0);
+#endif
     lv_obj_set_style_text_color(s_banner_lbl, lv_color_hex(0xf2efff), 0);
     /* The long ones (the setup line) wrap, centered, inside the round panel's middle. */
     lv_obj_set_width(s_banner_lbl, LV_SIZE_CONTENT);
@@ -2067,7 +2086,11 @@ void muse_call_build(lv_obj_t *face, int top, bool small)
     lv_obj_set_style_text_align(s_calling_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(s_calling_lbl);
     s_calling_step = lv_label_create(s_calling);   /* hidden unless muse_call_steps_visible() */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    lv_obj_set_style_text_font(s_calling_step, &note4_font_ui_14_reg, 0);
+#else
     lv_obj_set_style_text_font(s_calling_step, small ? &lv_font_montserrat_14 : &lv_font_montserrat_20, 0);
+#endif
     lv_obj_set_style_text_color(s_calling_step, lv_color_hex(0xb8b2d6), 0);
     lv_obj_set_width(s_calling_step, muse_board->width * 7 / 10);
     lv_label_set_long_mode(s_calling_step, LV_LABEL_LONG_WRAP);

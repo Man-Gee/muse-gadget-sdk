@@ -1,10 +1,15 @@
 /*
- * C-Callable Accessor for Calibrated SSD2683 4-Grayscale External Waveform
+ * C-Callable Accessors for Calibrated SSD2683 4-Grayscale External Waveforms
  *
- * Self-contained 535-byte vendor 4-grayscale LUT (7 analog config bytes:
- * PWR 00 14 78 78 14, VCOM 0x85, PLL 0x08 + 6 * 88-byte code/border tables),
- * verified at compile time via FNV-1a (0x54F54E58u). Avoids pulling in the
- * experimental gray16/screening constexpr generators from ssd2683_waveform.h.
+ * 1) kVendorGray4Waveform (0x54F54E58u): self-contained 535-byte vendor 4-gray
+ *    LUT (measured sRGB levels 0.000 / 0.152 / 0.512 / 1.000), used for full-bleed
+ *    4-gray agent images.
+ * 2) kUiGray4Waveform: perceptually spaced 4-gray typography LUT built at compile
+ *    time from whole 11-byte vendor records (ssd2683_waveform.h calibration):
+ *      code 00 (lv=0): {1, 1, 0x00} -> 0.000 (100% black ink)
+ *      code 01 (lv=1): {3, 4, 0x04} -> 0.394 (60.6% ink, T3<-T4 rec2)
+ *      code 10 (lv=2): {3, 4, 0x40} -> 0.789 (21.1% ink, T3<-T4 rec6)
+ *      code 11 (lv=3): {5, 5, 0x00} -> 1.000 (no-drive hold on OTP-white base)
  */
 #include "note4_waveform_c.h"
 
@@ -15,6 +20,16 @@
 namespace {
 
 constexpr size_t kWaveformSize = 535;
+constexpr size_t kAnalogConfigSize = 7;
+constexpr size_t kTableSize = 88;
+constexpr size_t kRecordsPerTable = 8;
+constexpr size_t kRecordSize = 11;
+
+struct VendorGraySpec {
+    size_t base_table;
+    size_t alternate_table;
+    uint8_t alternate_mask;
+};
 
 constexpr uint32_t Fnv1a32(const std::array<uint8_t, kWaveformSize> &waveform)
 {
@@ -77,6 +92,57 @@ constexpr std::array<uint8_t, kWaveformSize> kVendorGray4Waveform = {{
 static_assert(Fnv1a32(kVendorGray4Waveform) == 0x54F54E58u,
               "SSD2683 vendor four-gray waveform changed");
 
+constexpr std::array<uint8_t, kWaveformSize> MakeVendorCodeWaveform(
+    const std::array<VendorGraySpec, 4> &codes)
+{
+    std::array<uint8_t, kWaveformSize> waveform = kVendorGray4Waveform;
+    for (size_t code = 0; code < 4; ++code) {
+        const size_t destination_begin = kAnalogConfigSize + (code + 1) * kTableSize;
+        for (size_t record = 0; record < kRecordsPerTable; ++record) {
+            const bool use_alternate = ((codes[code].alternate_mask >> record) & 0x01u) != 0;
+            const size_t source =
+                kAnalogConfigSize +
+                (use_alternate ? codes[code].alternate_table : codes[code].base_table) *
+                    kTableSize +
+                record * kRecordSize;
+            const size_t destination = destination_begin + record * kRecordSize;
+            for (size_t byte = 0; byte < kRecordSize; ++byte) {
+                waveform[destination + byte] = kVendorGray4Waveform[source + byte];
+            }
+        }
+    }
+    return waveform;
+}
+
+constexpr std::array<VendorGraySpec, 4> kUiGray4Specs = {{
+    {1, 1, 0x00},  // code 00 (lv=0): 0.000 pure black
+    {3, 4, 0x04},  // code 01 (lv=1): 0.394 medium-dark gray (T3<-T4 rec2)
+    {3, 4, 0x40},  // code 10 (lv=2): 0.789 light gray fringe (T3<-T4 rec6)
+    {5, 5, 0x00},  // code 11 (lv=3): 1.000 zero-drive hold on OTP-white base
+}};
+
+constexpr auto kUiGray4Waveform = MakeVendorCodeWaveform(kUiGray4Specs);
+
+constexpr bool ValidateUiGray4Waveform()
+{
+    for (size_t i = 0; i < kAnalogConfigSize; ++i) {
+        if (kUiGray4Waveform[i] != kVendorGray4Waveform[i]) {
+            return false;
+        }
+    }
+    // Code 11 (table slot 4) must hold with zero drive (byte1=0xFF, byte2=0xFF)
+    for (size_t record = 0; record < kRecordsPerTable; ++record) {
+        const size_t offset = kAnalogConfigSize + 4 * kTableSize + record * kRecordSize;
+        if (kUiGray4Waveform[offset + 1] != 0xFF || kUiGray4Waveform[offset + 2] != 0xFF) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(ValidateUiGray4Waveform(),
+              "SSD2683 UI 4-gray LUT must preserve vendor analog header and hold on code 11");
+
 }  // namespace
 
 extern "C" const uint8_t *note4_ssd2683_vendor_gray4_waveform(size_t *out_len)
@@ -85,4 +151,12 @@ extern "C" const uint8_t *note4_ssd2683_vendor_gray4_waveform(size_t *out_len)
         *out_len = kVendorGray4Waveform.size();
     }
     return kVendorGray4Waveform.data();
+}
+
+extern "C" const uint8_t *note4_ssd2683_ui_gray4_waveform(size_t *out_len)
+{
+    if (out_len) {
+        *out_len = kUiGray4Waveform.size();
+    }
+    return kUiGray4Waveform.data();
 }

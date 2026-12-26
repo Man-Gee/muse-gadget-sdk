@@ -130,9 +130,8 @@ static volatile bool s_sleep_panel_armed = false;
 static volatile bool s_sleep_settled = false;
 static volatile bool s_shutdown_requested = false;
 static int64_t s_last_epd_activity_ms = 0;
-static bool s_hd_settle_pending = false;
-static int64_t s_hd_settle_due_ms = 0;
-static uint32_t s_hd_settle_count = 0;
+static volatile bool s_hd_settle_pending = false;
+static volatile int64_t s_hd_settle_due_ms = 0;
 static volatile int64_t s_last_btn_touch_ms = 0;
 static volatile bool s_any_btn_held = false;
 
@@ -557,6 +556,7 @@ void note4_board_request_lvgl_full_refresh(void)
     s_sleep_settled = false;
     s_gray4_dirty = false;
     s_gray4_on_panel = false;
+    s_hd_settle_pending = false;
     s_force_full_next = true;
     const note4_rotation_t rot = note4_companion_get_rotation();
     if (!s_lvgl_staging || s_lvgl_staging->rotation != rot) {
@@ -614,7 +614,7 @@ static void request_board_power_off(void)
     }
 }
 
-static void schedule_hd_gray4_settle(int64_t now_ms)
+void note4_board_arm_hd_settle(uint32_t delay_ms)
 {
     if (!note4_companion_is_hd_gray4_enabled() ||
         note4_companion_is_standby() ||
@@ -622,9 +622,12 @@ static void schedule_hd_gray4_settle(int64_t now_ms)
         s_hd_settle_pending = false;
         return;
     }
-    const int64_t delay_ms = note4_companion_is_menu_open() ? 750 : 480;
-    s_hd_settle_due_ms = now_ms + delay_ms;
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    s_hd_settle_due_ms = now_ms + (int64_t)(delay_ms < 250U ? 250U : delay_ms);
     s_hd_settle_pending = true;
+    if (s_epd_worker) {
+        xTaskNotifyGive(s_epd_worker);
+    }
 }
 
 static void flush_companion_canvas(bool comp_force_full,
@@ -639,14 +642,14 @@ static void flush_companion_canvas(bool comp_force_full,
     const bool want_full = comp_force_full || need_clean;
 
     esp_err_t err = ESP_OK;
-    if (hd_on && want_full && !turn_busy) {
+    if (hd_on && want_full && !turn_busy && !in_standby &&
+        !enter_standby_poweroff && !sys_asleep) {
         s_hd_settle_pending = false;
-        const bool pre_white = need_clean || ((++s_hd_settle_count % 16U) == 0U);
         err = note4_epd_refresh_gray4_ui_2bpp(
             s_epd,
             s_epd_pending->phys_2bpp,
             sizeof(s_epd_pending->phys_2bpp),
-            pre_white);
+            true);
     } else {
         const int part_limit = in_standby ? NOTE4_STANDBY_CLEAN_LIMIT
                                           : CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT;
@@ -659,10 +662,7 @@ static void flush_companion_canvas(bool comp_force_full,
             !turn_busy,
             part_limit,
             &did_refresh);
-        if (err == ESP_OK && did_refresh && hd_on && !in_standby &&
-            !enter_standby_poweroff && !sys_asleep) {
-            schedule_hd_gray4_settle(esp_timer_get_time() / 1000LL);
-        } else if (in_standby || sys_asleep || !hd_on) {
+        if (in_standby || sys_asleep || !hd_on) {
             s_hd_settle_pending = false;
         }
     }
@@ -842,7 +842,7 @@ static void epd_worker_task(void *arg)
             s_gray4_on_panel = false;
         }
 
-        /* 3. Automatic High-Definition 4-Grayscale Settle & Deferred Anti-Ghosting Clean */
+        /* 3. Explicit User Page-Skim / Turn-End 4-Grayscale Settle & Deferred Anti-Ghosting Clean */
         if (!s_display_paused && !sys_asleep && !turn_busy && !s_frame_dirty && !s_gray4_dirty &&
             !note4_companion_is_image_shown() && !note4_companion_is_standby() &&
             !note4_companion_has_pending_render()) {
@@ -850,19 +850,28 @@ static void epd_worker_task(void *arg)
                 s_hd_settle_pending = false;
             } else if (s_hd_settle_pending &&
                        now_ms >= s_hd_settle_due_ms &&
-                       (now_ms - s_last_btn_touch_ms) >= 420 &&
+                       (now_ms - s_last_btn_touch_ms) >= 480 &&
                        !s_any_btn_held) {
                 s_hd_settle_pending = false;
-                const bool pre_white = note4_epd_needs_clean(s_epd) || ((++s_hd_settle_count % 16U) == 0U);
+                if (!note4_companion_owns_screen()) {
+                    xSemaphoreTake(s_fb_lock, portMAX_DELAY);
+                    memcpy(s_epd_pending, s_lvgl_staging, sizeof(note4_canvas_t));
+                    xSemaphoreGive(s_fb_lock);
+                }
                 (void)note4_epd_refresh_gray4_ui_2bpp(
                     s_epd,
                     s_epd_pending->phys_2bpp,
                     sizeof(s_epd_pending->phys_2bpp),
-                    pre_white);
+                    true);
                 s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
                 continue;
             }
             if (note4_epd_needs_clean(s_epd)) {
+                if (!note4_companion_owns_screen()) {
+                    xSemaphoreTake(s_fb_lock, portMAX_DELAY);
+                    memcpy(s_epd_pending, s_lvgl_staging, sizeof(note4_canvas_t));
+                    xSemaphoreGive(s_fb_lock);
+                }
                 if (note4_companion_is_hd_gray4_enabled()) {
                     s_hd_settle_pending = false;
                     (void)note4_epd_refresh_gray4_ui_2bpp(
@@ -871,10 +880,7 @@ static void epd_worker_task(void *arg)
                         sizeof(s_epd_pending->phys_2bpp),
                         true);
                 } else {
-                    const uint8_t *src_fb = note4_companion_owns_screen()
-                                                ? s_epd_pending->phys
-                                                : s_lvgl_staging->phys;
-                    (void)note4_epd_refresh_full_1bpp(s_epd, src_fb, NOTE4_PHYS_BYTES);
+                    (void)note4_epd_refresh_full_1bpp(s_epd, s_epd_pending->phys, NOTE4_PHYS_BYTES);
                 }
                 s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
                 continue;
@@ -939,14 +945,13 @@ static void epd_worker_task(void *arg)
         const bool need_clean = !busy_now && note4_epd_needs_clean(s_epd);
         const bool want_full = force_full || need_clean;
         esp_err_t err = ESP_OK;
-        if (hd_on && want_full && !busy_now) {
+        if (hd_on && want_full && !busy_now && !muse_state_asleep() && !s_sleep_panel_armed) {
             s_hd_settle_pending = false;
-            const bool pre_white = need_clean || ((++s_hd_settle_count % 16U) == 0U);
             err = note4_epd_refresh_gray4_ui_2bpp(
                 s_epd,
                 s_epd_pending->phys_2bpp,
                 sizeof(s_epd_pending->phys_2bpp),
-                pre_white);
+                true);
         } else {
             bool did_refresh = false;
             err = note4_epd_refresh_smart_1bpp_ex(
@@ -957,9 +962,6 @@ static void epd_worker_task(void *arg)
                 !busy_now,
                 CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT,
                 &did_refresh);
-            if (err == ESP_OK && did_refresh && hd_on && !muse_state_asleep() && !s_sleep_panel_armed) {
-                schedule_hd_gray4_settle(esp_timer_get_time() / 1000LL);
-            }
         }
         s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
         if (err != ESP_OK) {
@@ -1320,15 +1322,61 @@ static esp_err_t read_power(muse_power_t *out)
         return ESP_FAIL;
     }
 
-    const int64_t avg_mv = mv_sum / valid_samples;
-    int64_t calc_pct = (-avg_mv * avg_mv + 9016LL * avg_mv - 19189000LL) / 10000LL;
-    if (calc_pct < 0) calc_pct = 0;
-    if (calc_pct > 100) calc_pct = 100;
-
+    const int raw_mv = (int)(mv_sum / valid_samples);
     const bool charging = (gpio_get_level(NOTE4_PIN_CHG_DETECT) == 0);
     const bool chg_full = (gpio_get_level(NOTE4_PIN_CHG_FULL) == 1);
     const bool usb_present = charging || chg_full || usb_serial_jtag_is_connected();
-    const int final_pct = chg_full ? 100 : (int)calc_pct;
+
+    static bool s_bat_filt_init = false;
+    static bool s_prev_charging = false;
+    static bool s_prev_chg_full = false;
+    static int s_filt_mv = 0;
+    static int s_anchor_mv = 0;
+    static int s_stable_pct = -1;
+
+    if (!s_bat_filt_init ||
+        charging != s_prev_charging ||
+        chg_full != s_prev_chg_full ||
+        abs(raw_mv - s_filt_mv) >= 120) {
+        s_filt_mv = raw_mv;
+    } else {
+        s_filt_mv = (s_filt_mv * 3 + raw_mv + 2) / 4;
+    }
+
+    const int64_t avg_mv = s_filt_mv;
+    int64_t calc_pct = (-avg_mv * avg_mv + 9016LL * avg_mv - 19189000LL) / 10000LL;
+    if (calc_pct < 0) calc_pct = 0;
+    if (calc_pct > 100) calc_pct = 100;
+    const int raw_pct = chg_full ? 100 : (int)calc_pct;
+
+    if (!s_bat_filt_init || charging != s_prev_charging || chg_full != s_prev_chg_full) {
+        s_stable_pct = raw_pct;
+        s_anchor_mv = s_filt_mv;
+        s_bat_filt_init = true;
+    } else if (chg_full) {
+        s_stable_pct = 100;
+        s_anchor_mv = s_filt_mv;
+    } else {
+        const int pct_diff = raw_pct - s_stable_pct;
+        const int mv_diff = abs(s_filt_mv - s_anchor_mv);
+        if (charging) {
+            /* While charging, step upward cleanly; resist downward ADC ripple unless >= 3% & 45 mV */
+            if ((pct_diff >= 1 && mv_diff >= 18) || pct_diff >= 2 || (pct_diff <= -3 && mv_diff >= 45)) {
+                s_stable_pct = raw_pct;
+                s_anchor_mv = s_filt_mv;
+            }
+        } else {
+            /* While discharging, step downward cleanly; resist upward ADC bounce unless >= 3% & 45 mV */
+            if ((pct_diff <= -1 && mv_diff >= 18) || pct_diff <= -2 || raw_pct == 0 ||
+                (pct_diff >= 3 && mv_diff >= 45)) {
+                s_stable_pct = raw_pct;
+                s_anchor_mv = s_filt_mv;
+            }
+        }
+    }
+    s_prev_charging = charging;
+    s_prev_chg_full = chg_full;
+    const int final_pct = s_stable_pct;
 
     note4_companion_update_power_cache(final_pct, (int)avg_mv, charging, chg_full);
 
