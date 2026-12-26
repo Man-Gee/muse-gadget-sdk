@@ -5695,7 +5695,12 @@ extern "C" size_t muse_chat_mp3_decode(const uint8_t *mp3, size_t len, size_t ma
 /* Bench test: decodes the embedded test_reply.mp3 exactly as a reply is decoded. */
 extern "C" size_t muse_chat_mp3_selftest(int16_t **pcm_out)
 {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (pcm_out) *pcm_out = nullptr;
+    return 0;
+#else
     extern const uint8_t mp3_start[] asm("_binary_test_reply_mp3_start");
     extern const uint8_t mp3_end[] asm("_binary_test_reply_mp3_end");
     return muse_chat_mp3_decode(mp3_start, (size_t)(mp3_end - mp3_start), MIC_RATE * 10, pcm_out, nullptr, 0);
+#endif
 }

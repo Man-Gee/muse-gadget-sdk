@@ -242,6 +242,16 @@ HERO_RANGES: list[tuple[int, int] | int] = [
     0x25B6, 0x25C0, 0x25CF, 0x2605, 0x2665, 0x2713, 0x2714, 0x2717,
 ]
 
+AUX_LATIN_RANGES: list[tuple[int, int] | int] = [
+    (0x0020, 0x007E),
+    (0x00A0, 0x00FF),
+    (0x2010, 0x2026),
+    0x2039, 0x203A, 0x20AC, 0x2103, 0x2109, 0x2122,
+    (0x2190, 0x2193),
+    0x2212, 0x2248, 0x2260, 0x2264, 0x2265,
+    0x25B6, 0x25C0, 0x25CF, 0x2605, 0x2665, 0x2713, 0x2714, 0x2717,
+]
+
 MONO_RANGES: list[tuple[int, int] | int] = [
     (0x0020, 0x007E),
 ]
@@ -661,6 +671,7 @@ def main() -> None:
     common_cps = expand_ranges(COMMON_RANGES)
     title_cps = expand_ranges(TITLE_RANGES)
     hero_cps = expand_ranges(HERO_RANGES)
+    aux_latin_cps = expand_ranges(AUX_LATIN_RANGES)
     mono_cps = expand_ranges(MONO_RANGES)
 
     reg_stack = [INTER_REG, NOTO_REG, DEJAVU_REG, NOTO_MATH, DROID_CJK, NOTO_SYM1, NOTO_SYM2]
@@ -673,13 +684,13 @@ def main() -> None:
     total_bytes = 0
 
     c14r, s14r, _ = build_ui_font("note4_font_ui_14_reg", reg_stack, 14, 17, 3, common_cps, 0.66)
-    c14b, s14b, _ = build_ui_font("note4_font_ui_14_bold", bold_stack, 14, 17, 3, title_cps, 0.78)
+    c14b, s14b, _ = build_ui_font("note4_font_ui_14_bold", bold_stack, 14, 17, 3, aux_latin_cps, 0.78)
     c16r, s16r, cov16 = build_ui_font("note4_font_ui_16_reg", reg_stack, 16, 20, 4, common_cps, 0.68)
     c16b, s16b, _ = build_ui_font("note4_font_ui_16_bold", bold_stack, 16, 20, 4, common_cps, 0.78)
-    c20r, s20r, _ = build_ui_font("note4_font_ui_20_reg", med_stack, 20, 24, 5, title_cps, 0.78)
+    c20r, s20r, _ = build_ui_font("note4_font_ui_20_reg", med_stack, 20, 24, 5, aux_latin_cps, 0.78)
     c20b, s20b, _ = build_ui_font("note4_font_ui_20_bold", bold_stack, 20, 24, 5, title_cps, 0.80)
     c28r, s28r, _ = build_ui_font("note4_font_ui_28_reg", reg_stack, 27, 32, 6, hero_cps, 0.74)
-    c28b, s28b, _ = build_ui_font("note4_font_ui_28_bold", bold_stack, 27, 32, 6, hero_cps, 0.80)
+    c28b, s28b, _ = build_ui_font("note4_font_ui_28_bold", bold_stack, 27, 32, 6, aux_latin_cps, 0.80)
     cmr, smr, _ = build_ui_font("note4_font_mono_16_reg", mono_reg_stack, 15, 18, 3, mono_cps, 0.68)
     cmb, smb, _ = build_ui_font("note4_font_mono_16_bold", mono_bold_stack, 15, 18, 3, mono_cps, 0.78)
 
@@ -809,6 +820,29 @@ bool note4_ui_has_emoji_glyph(uint32_t cp);
         "{",
         f"    return range_contains(kNote4EmojiRanges, {len(emoji_intervals)}U, cp);",
         "}",
+        "",
+        "/* Zero-cost 32-byte alias so upstream muse_ui.c / muse_lang.c accented-Latin fallback",
+        " * uses 2-bpp anti-aliased Inter 16 directly without linking 1-bpp muse_font_latin_16.c */",
+        "#if !defined(NOTE4_HOST_TEST)",
+        "const lv_font_t muse_font_latin_16 = {",
+        "#ifndef NOTE4_LVGL_FONT_SHIM",
+        "    .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,",
+        "    .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,",
+        "#endif",
+        "    .line_height = 20,",
+        "    .base_line = 4,",
+        "#ifndef NOTE4_LVGL_FONT_SHIM",
+        "    .subpx = LV_FONT_SUBPX_NONE,",
+        "    .underline_position = -1,",
+        "    .underline_thickness = 1,",
+        "#endif",
+        "    .dsc = &note4_font_ui_16_reg_dsc,",
+        "#ifndef NOTE4_LVGL_FONT_SHIM",
+        "    .fallback = NULL,",
+        "    .user_data = NULL,",
+        "#endif",
+        "};",
+        "#endif",
         "",
     ])
     (OUT_DIR / "note4_ui_fonts.c").write_text(c_body)

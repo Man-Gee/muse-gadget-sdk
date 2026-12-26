@@ -14,6 +14,30 @@
  * limitations under the License.
  */
 
+#if defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#endif
+
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include "muse_keypad.h"
+lv_obj_t *muse_keypad_create(lv_obj_t *parent, lv_obj_t *ta, bool round)
+{
+    (void)parent;
+    (void)ta;
+    (void)round;
+    return NULL;
+}
+void muse_keypad_reset(lv_obj_t *kp, bool password)
+{
+    (void)kp;
+    (void)password;
+}
+lv_obj_t *muse_keypad_for_textarea(lv_obj_t *ta)
+{
+    (void)ta;
+    return NULL;
+}
+#else
 #include "muse_theme_lvgl.h"
 #include "muse_keypad.h"
 
@@ -327,3 +351,5 @@ lv_obj_t *muse_keypad_for_textarea(lv_obj_t *ta)
     commit();
     return s_kp;
 }
+
+#endif /* !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 */

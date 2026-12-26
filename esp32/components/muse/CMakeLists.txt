@@ -50,7 +50,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_settings.c"
         "muse_text.c"
         "muse_lang.c")
-    if(CONFIG_MUSE_GADGET_BLE_AUDIO)
+    if(CONFIG_MUSE_GADGET_BLE_AUDIO AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
         # The passcode lock, with the v1.0 home (muse_home_ui.h): without them, the headers' stubs.
         list(APPEND srcs
             "muse_passcode_core.c"  # its rules, pure C
@@ -98,19 +98,21 @@ if(CONFIG_MUSE_ENABLED)
         # The LVGL UI: the face, home, menu, Settings, keypad and passcode screens. The v1.0 home's icon set and
         # passcode screens only with BLE gadget audio (muse_home_ui.h).
         list(APPEND srcs "muse_ui.c")
-        if(CONFIG_MUSE_GADGET_BLE_AUDIO)
+        if(CONFIG_MUSE_GADGET_BLE_AUDIO AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
             list(APPEND srcs "muse_icons.c")
         endif()
         list(APPEND srcs "muse_home.c" "muse_type.c" "muse_touch.c"
                          "muse_options_ui.c" "muse_menu.c" "muse_settings_ui.c" "muse_keypad.c")
-        if(CONFIG_MUSE_GADGET_BLE_AUDIO)
+        if(CONFIG_MUSE_GADGET_BLE_AUDIO AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
             list(APPEND srcs "muse_passcode_ui.c")
         endif()
         list(APPEND srcs "muse_lv_mem.c")
     endif()
     if(CONFIG_MUSE_VOICE_SESSION)
         list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_options_json.c")
-        list(APPEND embed "test_reply.mp3")   # muse_chat_mp3_selftest
+        if(NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
+            list(APPEND embed "test_reply.mp3")   # muse_chat_mp3_selftest
+        endif()
         if(CONFIG_MUSE_RESEND_NOTES)
             list(APPEND srcs "muse_resend.c")   # when a note that didn't send goes again
         endif()
@@ -135,8 +137,8 @@ if(CONFIG_MUSE_ENABLED)
     elseif(CONFIG_MUSE_CJK_FONT)
         list(APPEND srcs "fonts/muse_font_cjk_16.c")
     endif()
-    if(CONFIG_MUSE_LATIN_FONT)
-        list(APPEND srcs "fonts/muse_font_latin_16.c")   # captions with accented letters
+    if(CONFIG_MUSE_LATIN_FONT AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
+        list(APPEND srcs "fonts/muse_font_latin_16.c")   # captions with accented letters (NOTE4 aliases 2-bpp note4_font_ui_16_reg)
     endif()
     if(CONFIG_MUSE_EMOJI AND NOT CONFIG_MUSE_BOARD_ZECTRIX_NOTE4)
         list(APPEND srcs "fonts/muse_font_emoji_16.c")   # captions' emoji (NOTE4 uses 1-bpp note4_font_emoji_mono_16)

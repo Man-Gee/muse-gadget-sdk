@@ -19,13 +19,15 @@
 /*
  * The v1.0 home (muse_home.c), its icon set (muse_icons.c) and the passcode
  * lock (muse_passcode*.c): the Muse Gadgets UI, in builds with BLE gadget
- * audio. Without it a touch board draws the face as boards without the home
- * do, Settings rows lead with the font's symbols, and there is no passcode
- * (the headers' stubs). The simulator and the host tests build all of it.
+ * audio (excluding the 3-button e-paper ZecTrix NOTE4, which has no touch
+ * panel and runs its own native e-paper menu UI). Without it a board draws
+ * the face without the home, Settings rows lead with the font's symbols, and
+ * there is no passcode (the headers' stubs). The simulator and host tests
+ * build all of it.
  */
 #if defined(ESP_PLATFORM)
 #include "sdkconfig.h"
-#if CONFIG_MUSE_GADGET_BLE_AUDIO
+#if CONFIG_MUSE_GADGET_BLE_AUDIO && !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
 #define MUSE_HOME_UI 1
 #else
 #define MUSE_HOME_UI 0

@@ -14,6 +14,75 @@
  * limitations under the License.
  */
 
+#if defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#endif
+
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include <string.h>
+#include "muse_settings_ui.h"
+#include "muse_settings_card.h"
+#include "muse_restart.h"
+
+void muse_settings_ui_build(lv_obj_t *tile) { (void)tile; }
+void muse_settings_ui_tick(bool visible) { (void)visible; }
+bool muse_settings_ui_in_subpage(void) { return false; }
+void muse_settings_ui_go_home(void) {}
+void muse_settings_ui_open(const char *name) { (void)name; }
+const char *muse_settings_ui_page_name(void) { return "home"; }
+bool muse_settings_ui_bench_point(const char *what, muse_touch_gesture_t *g)
+{
+    (void)what;
+    (void)g;
+    return false;
+}
+lv_obj_t *muse_settings_ui_find(const char *what)
+{
+    (void)what;
+    return NULL;
+}
+#if !CONFIG_MUSE_SETTINGS_RESTART_HOOKS
+const char *muse_settings_ui_last_reset(void) { return "Restart"; }
+void muse_settings_ui_restart(void) { muse_restart_soon(MUSE_RESTART_CONSOLE); }
+#endif
+#if LV_USE_SNAPSHOT
+bool muse_settings_ui_bench_open(const char *name)
+{
+    (void)name;
+    return false;
+}
+#if CONFIG_MUSE_AVATAR_SYNC && CONFIG_MUSE_UI_THEME
+bool muse_settings_ui_bench_action(const char *action)
+{
+    (void)action;
+    return false;
+}
+#endif
+#endif
+void muse_settings_ui_geom(muse_settings_ui_geom_t *g)
+{
+    if (g) memset(g, 0, sizeof(*g));
+}
+lv_obj_t *muse_settings_ui_card(lv_obj_t *parent, muse_icon_t icon, uint32_t icon_color, const char *text,
+                                uint32_t text_color, lv_obj_t **value_out, lv_event_cb_t cb, void *user)
+{
+    (void)parent;
+    (void)icon;
+    (void)icon_color;
+    (void)text;
+    (void)text_color;
+    if (value_out) *value_out = NULL;
+    (void)cb;
+    (void)user;
+    return NULL;
+}
+void muse_settings_ui_card_fit(lv_obj_t *c, int card_w, int trailing)
+{
+    (void)c;
+    (void)card_w;
+    (void)trailing;
+}
+#else
 #include "muse_theme_lvgl.h"
 #include "muse_settings_ui.h"
 #include "muse_settings_card.h"
@@ -4478,3 +4547,5 @@ void muse_settings_ui_card_fit(lv_obj_t *c, int card_w, int trailing)
     lv_obj_set_height(t, lv_font_get_line_height(lv_obj_get_style_text_font(t, 0)));
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
 }
+
+#endif /* !CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 */

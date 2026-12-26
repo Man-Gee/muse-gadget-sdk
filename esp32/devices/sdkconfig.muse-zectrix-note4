@@ -12,8 +12,8 @@ CONFIG_MUSE_BOARD_ZECTRIX_NOTE4=y
 CONFIG_MUSE_DEVICE_GUIDE="devices/guides/zectrix-note4.md"
 
 # Optimize all ESP-IDF, mbedTLS, lwIP, NimBLE, and Muse components for size (-Os)
-# so the 1.2 MB GNU Unifont CJK glyph table, hinted 1-bpp Unicode/Emoji fonts,
-# EPUB reader, and PM light sleep fit comfortably inside the 4 MB dual-OTA slots
+# so the 1.2 MB GNU Unifont CJK glyph table, 2-bpp 4-grayscale HD Inter/RobotoMono/Emoji
+# fonts, EPUB reader, and PM light sleep fit comfortably inside the 4 MB dual-OTA slots
 # while reducing 32 KB instruction-cache misses under XIP-from-PSRAM.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 # CONFIG_COMPILER_OPTIMIZATION_PERF is not set
@@ -82,25 +82,34 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_HOMEHUB_BUTTON_GPIO=0
 
 # Pure Light e-paper theme (white paper background, crisp black ink; no dark flashes)
-# Skip compiling unused LVGL examples, demos, extra themes, and unreferenced widgets
-# that lv_theme_default would otherwise pull into flash.
+# Skip compiling unused LVGL examples, demos, extra themes, and unreferenced touchscreen
+# widgets that lv_theme_default would otherwise pull into the 4 MB OTA slot.
 CONFIG_LV_THEME_DEFAULT_DARK=n
 CONFIG_LV_BUILD_EXAMPLES=n
 CONFIG_LV_BUILD_DEMOS=n
 CONFIG_LV_USE_THEME_SIMPLE=n
 CONFIG_LV_USE_THEME_MONO=n
 CONFIG_LV_USE_ANIMIMG=n
+CONFIG_LV_USE_BUTTONMATRIX=n
 CONFIG_LV_USE_CALENDAR=n
 CONFIG_LV_USE_CHART=n
+CONFIG_LV_USE_CHECKBOX=n
+CONFIG_LV_USE_DROPDOWN=n
 CONFIG_LV_USE_IMAGEBUTTON=n
+CONFIG_LV_USE_KEYBOARD=n
 CONFIG_LV_USE_LED=n
+CONFIG_LV_USE_LINE=n
 CONFIG_LV_USE_LIST=n
 CONFIG_LV_USE_MENU=n
 CONFIG_LV_USE_MSGBOX=n
+CONFIG_LV_USE_ROLLER=n
+CONFIG_LV_USE_SCALE=n
 CONFIG_LV_USE_SPAN=n
 CONFIG_LV_USE_SPINBOX=n
+CONFIG_LV_USE_SWITCH=n
 CONFIG_LV_USE_TABLE=n
 CONFIG_LV_USE_TABVIEW=n
+CONFIG_LV_USE_TEXTAREA=n
 CONFIG_LV_USE_WIN=n
 CONFIG_MUSE_UI_THEME=y
 

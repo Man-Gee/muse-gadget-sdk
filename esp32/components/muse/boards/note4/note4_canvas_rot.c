@@ -20,10 +20,7 @@ extern const lv_font_t muse_font_cjk_16;
 #define NOTE4_CJK_LV_FONT (&muse_font_cjk_16)
 #endif
 #endif
-#if CONFIG_MUSE_LATIN_FONT
-extern const lv_font_t muse_font_latin_16;
-#define NOTE4_LATIN_LV_FONT (&muse_font_latin_16)
-#endif
+/* note4_font_ui_16_reg natively covers all Latin-1/Extended-A/B & Vietnamese glyphs in 2-bpp */
 #elif defined(NOTE4_LVGL_FONT_SHIM)
 #include "note4_ui_fonts.h"
 extern const lv_font_t muse_font_cjk_16;
@@ -845,6 +842,12 @@ static const lv_font_t *lookup_lv_glyph(note4_font_role_t role,
             return &note4_font_ui_14_reg;
         }
     }
+    if (role == NOTE4_FONT_UI_HERO && bold && cp >= 0x80U) {
+        memset(out_gdsc, 0, sizeof(*out_gdsc));
+        if (NOTE4_GET_GLYPH_DSC(&note4_font_ui_28_reg, out_gdsc, cp, kern_next)) {
+            return &note4_font_ui_28_reg;
+        }
+    }
 
     /* Fall back to full 1,247-glyph 16px 2-bpp font for extended symbols in TITLE / HERO / MONO */
     if (cp >= 0x80U && (role == NOTE4_FONT_UI_TITLE || role == NOTE4_FONT_UI_HERO || role == NOTE4_FONT_UI_MONO)) {
@@ -922,7 +925,7 @@ int note4_font_role_pair_width(note4_font_role_t role, uint32_t cp, uint32_t nex
     if (f) {
         int adv = (int)gdsc.adv_w;
         if (adv <= 0) adv = (gdsc.box_w > 0) ? (int)gdsc.box_w : 10;
-        if (role == NOTE4_FONT_UI_HERO && f != resolve_primary_lv_font(NOTE4_FONT_UI_HERO, bold)) {
+        if (role == NOTE4_FONT_UI_HERO && f != &note4_font_ui_28_reg && f != &note4_font_ui_28_bold) {
             adv *= 2;
         }
         if (bold && !native_bold && cp != ' ' && cp != 0x00A0U) {
@@ -1112,7 +1115,7 @@ int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
     const lv_font_t *font = lookup_lv_glyph(role, bold, cp, next_cp, &gdsc, &native_bold);
     if (font) {
         int glyph_mult = mult;
-        if (role == NOTE4_FONT_UI_HERO && font != resolve_primary_lv_font(NOTE4_FONT_UI_HERO, bold)) {
+        if (role == NOTE4_FONT_UI_HERO && font != &note4_font_ui_28_reg && font != &note4_font_ui_28_bold) {
             glyph_mult *= 2;
         }
         int base_adv = (int)gdsc.adv_w;
