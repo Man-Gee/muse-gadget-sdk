@@ -88,11 +88,39 @@ static inline bool map_logical_to_phys(note4_rotation_t rot,
     }
 }
 
+static inline void set_phys_1bpp_raw(note4_canvas_t *c, int px, int py, bool black)
+{
+    const size_t byte_idx = (size_t)py * NOTE4_PHYS_STRIDE + (size_t)(px >> 3);
+    const uint8_t mask = (uint8_t)(1U << (7 - (px & 7)));
+    if (black) {
+        c->phys[byte_idx] &= (uint8_t)~mask; /* 0 = black */
+    } else {
+        c->phys[byte_idx] |= mask;           /* 1 = white */
+    }
+}
+
+static inline void set_phys_2bpp_raw(note4_canvas_t *c, int px, int py, uint8_t lv)
+{
+    const size_t byte_idx = (size_t)py * NOTE4_PHYS_2BPP_STRIDE + (size_t)(px >> 2);
+    const int shift = (3 - (px & 3)) * 2;
+    const uint8_t clear_mask = (uint8_t)~(0x03U << shift);
+    c->phys_2bpp[byte_idx] = (uint8_t)((c->phys_2bpp[byte_idx] & clear_mask) |
+                                       ((lv & 0x03U) << shift));
+}
+
+static inline uint8_t get_phys_2bpp_raw(const note4_canvas_t *c, int px, int py)
+{
+    const size_t byte_idx = (size_t)py * NOTE4_PHYS_2BPP_STRIDE + (size_t)(px >> 2);
+    const int shift = (3 - (px & 3)) * 2;
+    return (uint8_t)((c->phys_2bpp[byte_idx] >> shift) & 0x03U);
+}
+
 void note4_canvas_init(note4_canvas_t *c, note4_rotation_t rot)
 {
     if (!c) return;
     c->rotation = (note4_rotation_t)(rot & 3);
     memset(c->phys, 0xFF, sizeof(c->phys));
+    memset(c->phys_2bpp, 0xFF, sizeof(c->phys_2bpp));
 }
 
 void note4_canvas_set_rotation(note4_canvas_t *c, note4_rotation_t rot)
@@ -131,6 +159,7 @@ void note4_canvas_clear(note4_canvas_t *c, bool white)
 {
     if (!c) return;
     memset(c->phys, white ? 0xFF : 0x00, sizeof(c->phys));
+    memset(c->phys_2bpp, white ? 0xFF : 0x00, sizeof(c->phys_2bpp));
 }
 
 void note4_canvas_set_pixel(note4_canvas_t *c, int lx, int ly, bool black)
@@ -140,13 +169,8 @@ void note4_canvas_set_pixel(note4_canvas_t *c, int lx, int ly, bool black)
     if (!map_logical_to_phys(c->rotation, lx, ly, &px, &py)) {
         return;
     }
-    const size_t byte_idx = (size_t)py * NOTE4_PHYS_STRIDE + (size_t)(px >> 3);
-    const uint8_t mask = (uint8_t)(1U << (7 - (px & 7)));
-    if (black) {
-        c->phys[byte_idx] &= (uint8_t)~mask; /* 0 = black */
-    } else {
-        c->phys[byte_idx] |= mask;           /* 1 = white */
-    }
+    set_phys_1bpp_raw(c, px, py, black);
+    set_phys_2bpp_raw(c, px, py, black ? 0U : 3U);
 }
 
 bool note4_canvas_get_pixel(const note4_canvas_t *c, int lx, int ly)
@@ -161,8 +185,62 @@ bool note4_canvas_get_pixel(const note4_canvas_t *c, int lx, int ly)
     return (c->phys[byte_idx] & mask) == 0;
 }
 
+void note4_canvas_set_gray4(note4_canvas_t *c, int lx, int ly, uint8_t level_0_to_3)
+{
+    if (!c) return;
+    int px = 0, py = 0;
+    if (!map_logical_to_phys(c->rotation, lx, ly, &px, &py)) {
+        return;
+    }
+    const uint8_t lv = (uint8_t)(level_0_to_3 & 0x03U);
+    set_phys_2bpp_raw(c, px, py, lv);
+    set_phys_1bpp_raw(c, px, py, lv <= 1U);
+}
+
+uint8_t note4_canvas_get_gray4(const note4_canvas_t *c, int lx, int ly)
+{
+    if (!c) return 3U;
+    int px = 0, py = 0;
+    if (!map_logical_to_phys(c->rotation, lx, ly, &px, &py)) {
+        return 3U;
+    }
+    return get_phys_2bpp_raw(c, px, py);
+}
+
+static inline void blend_ink_alpha2(note4_canvas_t *c, int lx, int ly, uint8_t a2, bool inverted)
+{
+    if (!c || a2 == 0) return;
+    int px = 0, py = 0;
+    if (!map_logical_to_phys(c->rotation, lx, ly, &px, &py)) {
+        return;
+    }
+    const uint8_t cur = get_phys_2bpp_raw(c, px, py);
+    if (!inverted) {
+        const uint8_t target = (uint8_t)(3U - (a2 & 0x03U));
+        if (target < cur) {
+            set_phys_2bpp_raw(c, px, py, target);
+        }
+        if (a2 >= 2U) {
+            set_phys_1bpp_raw(c, px, py, true);
+        }
+    } else {
+        const uint8_t target = (uint8_t)(a2 & 0x03U);
+        if (target > cur) {
+            set_phys_2bpp_raw(c, px, py, target);
+        }
+        if (a2 >= 2U) {
+            set_phys_1bpp_raw(c, px, py, false);
+        }
+    }
+}
+
 void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565)
 {
+    if (!c) return;
+    int px = 0, py = 0;
+    if (!map_logical_to_phys(c->rotation, lx, ly, &px, &py)) {
+        return;
+    }
     const int r5 = (rgb565 >> 11) & 0x1F;
     const int g6 = (rgb565 >> 5)  & 0x3F;
     const int b5 =  rgb565        & 0x1F;
@@ -172,19 +250,37 @@ void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb5
     const int lum = (r8 * 299 + g8 * 587 + b8 * 114) / 1000;
 
     bool black;
+    const int bayer = (int)kBayer8x8[((ly & 7) << 3) | (lx & 7)];
     if (lum < 36) {
         black = true;
     } else if (lum > 220) {
         black = false;
     } else {
-        const int thresh = (int)kBayer8x8[((ly & 7) << 3) | (lx & 7)] * 4 + 2;
-        black = lum < thresh;
+        black = lum < (bayer * 4 + 2);
     }
-    note4_canvas_set_pixel(c, lx, ly, black);
+    set_phys_1bpp_raw(c, px, py, black);
+
+    /* Smooth 4-grayscale shading for Pixel Muse avatar with gentle micro-dither between 4 stops */
+    uint8_t lv4;
+    if (lum <= 24) {
+        lv4 = 0U;
+    } else if (lum >= 234) {
+        lv4 = 3U;
+    } else {
+        const int jitter = ((bayer * 52) / 64) - 26;
+        const int jl = lum + jitter;
+        lv4 = (jl < 64) ? 0U : (jl < 138) ? 1U : (jl < 208) ? 2U : 3U;
+    }
+    set_phys_2bpp_raw(c, px, py, lv4);
 }
 
 void note4_canvas_threshold_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565)
 {
+    if (!c) return;
+    int px = 0, py = 0;
+    if (!map_logical_to_phys(c->rotation, lx, ly, &px, &py)) {
+        return;
+    }
     const int r5 = (rgb565 >> 11) & 0x1F;
     const int g6 = (rgb565 >> 5)  & 0x3F;
     const int b5 =  rgb565        & 0x1F;
@@ -192,8 +288,10 @@ void note4_canvas_threshold_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t r
     const int g8 = (g6 * 255) / 63;
     const int b8 = (b5 * 255) / 31;
     const int lum = (r8 * 299 + g8 * 587 + b8 * 114) / 1000;
-    /* Sharp optical ink threshold (~45% alpha on white) so LVGL text & borders have zero Bayer fuzz */
-    note4_canvas_set_pixel(c, lx, ly, lum < 140);
+    /* 1-bpp fast preview threshold + lossless 4-grayscale A2 LVGL font/emoji reconstruction */
+    set_phys_1bpp_raw(c, px, py, lum < 140);
+    const uint8_t lv4 = (lum < 58) ? 0U : (lum < 138) ? 1U : (lum < 218) ? 2U : 3U;
+    set_phys_2bpp_raw(c, px, py, lv4);
 }
 
 /* ---------------- 4-Grayscale (2bpp) Physical Canvas ---------------- */
@@ -335,6 +433,10 @@ void note4_canvas_fill_round_rect(note4_canvas_t *c, int x, int y, int w, int h,
         const int inset = round_inset_for_row(r, dist);
         if (w - inset * 2 > 0) {
             note4_canvas_hline(c, x + inset, y + row, w - inset * 2, black);
+            if (r >= 4 && inset > 0 && dist > 0) {
+                blend_ink_alpha2(c, x + inset - 1, y + row, 1U, !black);
+                blend_ink_alpha2(c, x + w - inset, y + row, 1U, !black);
+            }
         }
     }
 }
@@ -686,7 +788,10 @@ static bool shim_get_glyph_dsc(const lv_font_t *f, lv_font_glyph_dsc_t *out, uin
         out->box_h = gd->box_h;
         out->ofs_x = gd->ofs_x;
         out->ofs_y = gd->ofs_y;
-        out->format = LV_FONT_GLYPH_FORMAT_A1;
+        out->format = (fd->bpp == 2) ? LV_FONT_GLYPH_FORMAT_A2
+                    : (fd->bpp == 4) ? LV_FONT_GLYPH_FORMAT_A4
+                    : (fd->bpp == 8) ? LV_FONT_GLYPH_FORMAT_A8
+                                     : LV_FONT_GLYPH_FORMAT_A1;
         out->gid_index = gd->bitmap_index;
         return true;
     }
@@ -709,6 +814,7 @@ static const lv_font_t *resolve_primary_lv_font(note4_font_role_t role, bool bol
         case NOTE4_FONT_UI_HERO:
             return bold ? &note4_font_ui_28_bold : &note4_font_ui_28_reg;
         case NOTE4_FONT_UI_MONO:
+            return bold ? &note4_font_mono_16_bold : &note4_font_mono_16_reg;
         default:
             return NULL;
     }
@@ -733,8 +839,15 @@ static const lv_font_t *lookup_lv_glyph(note4_font_role_t role,
         }
     }
 
-    /* For HERO or MONO non-ASCII characters (Greek, Cyrillic, symbols), fall back to 16px hinted font */
-    if (cp >= 0x80U && (role == NOTE4_FONT_UI_HERO || role == NOTE4_FONT_UI_MONO)) {
+    if (role == NOTE4_FONT_UI_SMALL && bold && cp >= 0x80U) {
+        memset(out_gdsc, 0, sizeof(*out_gdsc));
+        if (NOTE4_GET_GLYPH_DSC(&note4_font_ui_14_reg, out_gdsc, cp, kern_next)) {
+            return &note4_font_ui_14_reg;
+        }
+    }
+
+    /* Fall back to full 1,247-glyph 16px 2-bpp font for extended symbols in TITLE / HERO / MONO */
+    if (cp >= 0x80U && (role == NOTE4_FONT_UI_TITLE || role == NOTE4_FONT_UI_HERO || role == NOTE4_FONT_UI_MONO)) {
         const lv_font_t *fb16 = bold ? &note4_font_ui_16_bold : &note4_font_ui_16_reg;
         memset(out_gdsc, 0, sizeof(*out_gdsc));
         if (NOTE4_GET_GLYPH_DSC(fb16, out_gdsc, cp, kern_next)) {
@@ -796,9 +909,11 @@ int note4_font_role_pair_width(note4_font_role_t role, uint32_t cp, uint32_t nex
         const int base = (role == NOTE4_FONT_UI_HERO) ? 10 : (role == NOTE4_FONT_UI_TITLE ? 8 : 6);
         return base + (bold ? 1 : 0);
     }
+#if defined(NOTE4_HOST_TEST) && !defined(NOTE4_LVGL_FONT_SHIM)
     if (role == NOTE4_FONT_UI_MONO && cp <= 0x7EU) {
         return true_mono_ascii_width(cp, 1, bold);
     }
+#endif
 
 #if !defined(NOTE4_HOST_TEST) || defined(NOTE4_LVGL_FONT_SHIM)
     lv_font_glyph_dsc_t gdsc;
@@ -973,14 +1088,23 @@ int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
             note4_canvas_fill_rect(c, x, y, adv, role_lh, true);
         }
         const int dot_sz = (role == NOTE4_FONT_UI_HERO ? 4 : 3) * mult;
-        note4_canvas_fill_rect(c, x + (adv - dot_sz) / 2, y + (role_lh - dot_sz) / 2,
-                               dot_sz, dot_sz, !inverted);
+        const int dx0 = x + (adv - dot_sz) / 2;
+        const int dy0 = y + (role_lh - dot_sz) / 2;
+        for (int ry = 0; ry < dot_sz; ++ry) {
+            for (int rx = 0; rx < dot_sz; ++rx) {
+                const bool corner = (dot_sz >= 3) &&
+                    (rx == 0 || rx == dot_sz - 1) && (ry == 0 || ry == dot_sz - 1);
+                blend_ink_alpha2(c, dx0 + rx, dy0 + ry, corner ? 1U : 3U, inverted);
+            }
+        }
         return adv;
     }
 
+#if defined(NOTE4_HOST_TEST) && !defined(NOTE4_LVGL_FONT_SHIM)
     if (role == NOTE4_FONT_UI_MONO && cp <= 0x7EU) {
         return draw_true_mono_8x16_glyph(c, x, y + 1 * mult, cp, mult, bold, inverted);
     }
+#endif
 
 #if !defined(NOTE4_HOST_TEST) || defined(NOTE4_LVGL_FONT_SHIM)
     lv_font_glyph_dsc_t gdsc;
@@ -1028,24 +1152,35 @@ int note4_canvas_draw_role_codepoint_kern(note4_canvas_t *c, int x, int y,
                                     (int)gdsc.box_h - (int)gdsc.ofs_y;
                 const int stride_bits = gdsc.stride ? ((int)gdsc.stride * 8) : ((int)gdsc.box_w * bpp);
                 const int maxv = (1 << bpp) - 1;
-                const int thresh = (bpp == 4) ? (bold ? 6 : 7) : ((maxv + 1) / 2);
-                const bool pixel_black = !inverted;
 
                 for (int gy = 0; gy < (int)gdsc.box_h; ++gy) {
                     for (int gx = 0; gx < (int)gdsc.box_w; ++gx) {
                         const int bit = gy * stride_bits + gx * bpp;
                         const int v = (bm[bit >> 3] >> (8 - bpp - (bit & 7))) & maxv;
-                        if (v >= thresh) {
-                            const int dx = x + ((int)gdsc.ofs_x + gx) * glyph_mult;
-                            const int dy = y + v_center_pad + (top_off + gy) * glyph_mult;
-                            if (glyph_mult == 1) {
-                                note4_canvas_set_pixel(c, dx, dy, pixel_black);
-                                if (extra_bold > 0) {
-                                    note4_canvas_set_pixel(c, dx + 1, dy, pixel_black);
+                        if (v <= 0) continue;
+                        uint8_t a2;
+                        if (bpp == 2) {
+                            a2 = (uint8_t)v;
+                        } else if (bpp == 1) {
+                            a2 = 3U;
+                        } else if (bpp == 4) {
+                            a2 = (uint8_t)((v * 3 + 7) / 15);
+                        } else {
+                            a2 = (uint8_t)((v * 3 + 127) / 255);
+                        }
+                        if (a2 == 0) continue;
+                        const int dx = x + ((int)gdsc.ofs_x + gx) * glyph_mult;
+                        const int dy = y + v_center_pad + (top_off + gy) * glyph_mult;
+                        if (glyph_mult == 1) {
+                            blend_ink_alpha2(c, dx, dy, a2, inverted);
+                            if (extra_bold > 0) {
+                                blend_ink_alpha2(c, dx + 1, dy, a2, inverted);
+                            }
+                        } else {
+                            for (int sy = 0; sy < glyph_mult; ++sy) {
+                                for (int sx = 0; sx < glyph_mult + extra_bold; ++sx) {
+                                    blend_ink_alpha2(c, dx + sx, dy + sy, a2, inverted);
                                 }
-                            } else {
-                                note4_canvas_fill_rect(c, dx, dy, glyph_mult + extra_bold,
-                                                       glyph_mult, pixel_black);
                             }
                         }
                     }

@@ -130,6 +130,11 @@ static volatile bool s_sleep_panel_armed = false;
 static volatile bool s_sleep_settled = false;
 static volatile bool s_shutdown_requested = false;
 static int64_t s_last_epd_activity_ms = 0;
+static bool s_hd_settle_pending = false;
+static int64_t s_hd_settle_due_ms = 0;
+static uint32_t s_hd_settle_count = 0;
+static volatile int64_t s_last_btn_touch_ms = 0;
+static volatile bool s_any_btn_held = false;
 
 /* ES8311 + GPIO42 Audio/I2C Rail Power Gating & I2S Pin Parking */
 static const audio_codec_if_t *s_es8311_if = NULL;
@@ -609,10 +614,78 @@ static void request_board_power_off(void)
     }
 }
 
+static void schedule_hd_gray4_settle(int64_t now_ms)
+{
+    if (!note4_companion_is_hd_gray4_enabled() ||
+        note4_companion_is_standby() ||
+        muse_state_asleep()) {
+        s_hd_settle_pending = false;
+        return;
+    }
+    const int64_t delay_ms = note4_companion_is_menu_open() ? 750 : 480;
+    s_hd_settle_due_ms = now_ms + delay_ms;
+    s_hd_settle_pending = true;
+}
+
+static void flush_companion_canvas(bool comp_force_full,
+                                   bool enter_standby_poweroff,
+                                   bool turn_busy,
+                                   bool sys_asleep)
+{
+    s_gray4_on_panel = false;
+    const bool in_standby = note4_companion_is_standby();
+    const bool hd_on = note4_companion_is_hd_gray4_enabled();
+    const bool need_clean = !turn_busy && !in_standby && note4_epd_needs_clean(s_epd);
+    const bool want_full = comp_force_full || need_clean;
+
+    esp_err_t err = ESP_OK;
+    if (hd_on && want_full && !turn_busy) {
+        s_hd_settle_pending = false;
+        const bool pre_white = need_clean || ((++s_hd_settle_count % 16U) == 0U);
+        err = note4_epd_refresh_gray4_ui_2bpp(
+            s_epd,
+            s_epd_pending->phys_2bpp,
+            sizeof(s_epd_pending->phys_2bpp),
+            pre_white);
+    } else {
+        const int part_limit = in_standby ? NOTE4_STANDBY_CLEAN_LIMIT
+                                          : CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT;
+        bool did_refresh = false;
+        err = note4_epd_refresh_smart_1bpp_ex(
+            s_epd,
+            s_epd_pending->phys,
+            sizeof(s_epd_pending->phys),
+            want_full,
+            !turn_busy,
+            part_limit,
+            &did_refresh);
+        if (err == ESP_OK && did_refresh && hd_on && !in_standby &&
+            !enter_standby_poweroff && !sys_asleep) {
+            schedule_hd_gray4_settle(esp_timer_get_time() / 1000LL);
+        } else if (in_standby || sys_asleep || !hd_on) {
+            s_hd_settle_pending = false;
+        }
+    }
+
+    s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SSD2683 companion refresh error: %s", esp_err_to_name(err));
+        muse_display_fault();
+    }
+    if (enter_standby_poweroff || sys_asleep) {
+        s_hd_settle_pending = false;
+        (void)note4_epd_power_off(s_epd);
+        if (sys_asleep) {
+            s_sleep_settled = true;
+        }
+    }
+}
+
 static void on_companion_rotation_changed(note4_rotation_t rot)
 {
     s_gray4_dirty = false;
     s_gray4_on_panel = false;
+    s_hd_settle_pending = false;
     s_pending_lvgl_rot = (int)rot;
     s_force_full_next = true;
     if (s_lvgl_task) {
@@ -645,6 +718,19 @@ static TickType_t compute_epd_worker_wait_ticks(int64_t now_ms)
     }
 #endif
     uint32_t wait_ms = note4_companion_recommended_worker_wait_ms();
+    if (s_hd_settle_pending &&
+        note4_companion_is_hd_gray4_enabled() &&
+        !note4_companion_is_turn_busy() &&
+        !note4_companion_is_image_shown()) {
+        int64_t due = s_hd_settle_due_ms;
+        const int64_t btn_due = s_last_btn_touch_ms + 420;
+        if (btn_due > due) due = btn_due;
+        const int64_t rem_hd = due - now_ms;
+        const uint32_t hd_wait = (rem_hd <= 25) ? 25U : (uint32_t)rem_hd;
+        if (hd_wait < wait_ms) {
+            wait_ms = hd_wait;
+        }
+    }
     if (s_epd && note4_epd_is_powered(s_epd)) {
         const int64_t elapsed = now_ms - s_last_epd_activity_ms;
         const uint32_t rem = (elapsed >= NOTE4_EPD_IDLE_POWEROFF_MS)
@@ -707,31 +793,7 @@ static void epd_worker_task(void *arg)
         bool comp_force_full = false;
         bool enter_standby_poweroff = false;
         if (note4_companion_service_worker_ex(s_epd_pending, &comp_force_full, &enter_standby_poweroff)) {
-            s_gray4_on_panel = false;
-            const bool in_standby = note4_companion_is_standby();
-            const int part_limit = in_standby ? NOTE4_STANDBY_CLEAN_LIMIT
-                                              : CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT;
-            bool did_refresh = false;
-            const bool want_full = comp_force_full || (!turn_busy && !in_standby && note4_epd_needs_clean(s_epd));
-            esp_err_t err = note4_epd_refresh_smart_1bpp_ex(
-                s_epd,
-                s_epd_pending->phys,
-                sizeof(s_epd_pending->phys),
-                want_full,
-                !turn_busy,
-                part_limit,
-                &did_refresh);
-            s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "SSD2683 companion refresh error: %s", esp_err_to_name(err));
-                muse_display_fault();
-            }
-            if (enter_standby_poweroff || sys_asleep) {
-                (void)note4_epd_power_off(s_epd);
-                if (sys_asleep) {
-                    s_sleep_settled = true;
-                }
-            }
+            flush_companion_canvas(comp_force_full, enter_standby_poweroff, turn_busy, sys_asleep);
             continue;
         }
 
@@ -780,15 +842,43 @@ static void epd_worker_task(void *arg)
             s_gray4_on_panel = false;
         }
 
-        /* 3. Flush any deferred anti-ghosting full clean right as a voice turn returns to IDLE */
-        if (!s_display_paused && !turn_busy && !s_frame_dirty &&
-            note4_epd_needs_clean(s_epd) && !note4_companion_is_standby()) {
-            const uint8_t *src_fb = note4_companion_owns_screen()
-                                        ? s_epd_pending->phys
-                                        : s_lvgl_staging->phys;
-            (void)note4_epd_refresh_full_1bpp(s_epd, src_fb, NOTE4_PHYS_BYTES);
-            s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
-            continue;
+        /* 3. Automatic High-Definition 4-Grayscale Settle & Deferred Anti-Ghosting Clean */
+        if (!s_display_paused && !sys_asleep && !turn_busy && !s_frame_dirty && !s_gray4_dirty &&
+            !note4_companion_is_image_shown() && !note4_companion_is_standby() &&
+            !note4_companion_has_pending_render()) {
+            if (!note4_companion_is_hd_gray4_enabled()) {
+                s_hd_settle_pending = false;
+            } else if (s_hd_settle_pending &&
+                       now_ms >= s_hd_settle_due_ms &&
+                       (now_ms - s_last_btn_touch_ms) >= 420 &&
+                       !s_any_btn_held) {
+                s_hd_settle_pending = false;
+                const bool pre_white = note4_epd_needs_clean(s_epd) || ((++s_hd_settle_count % 16U) == 0U);
+                (void)note4_epd_refresh_gray4_ui_2bpp(
+                    s_epd,
+                    s_epd_pending->phys_2bpp,
+                    sizeof(s_epd_pending->phys_2bpp),
+                    pre_white);
+                s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
+                continue;
+            }
+            if (note4_epd_needs_clean(s_epd)) {
+                if (note4_companion_is_hd_gray4_enabled()) {
+                    s_hd_settle_pending = false;
+                    (void)note4_epd_refresh_gray4_ui_2bpp(
+                        s_epd,
+                        s_epd_pending->phys_2bpp,
+                        sizeof(s_epd_pending->phys_2bpp),
+                        true);
+                } else {
+                    const uint8_t *src_fb = note4_companion_owns_screen()
+                                                ? s_epd_pending->phys
+                                                : s_lvgl_staging->phys;
+                    (void)note4_epd_refresh_full_1bpp(s_epd, src_fb, NOTE4_PHYS_BYTES);
+                }
+                s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
+                continue;
+            }
         }
 
         /* 4. Service LVGL screen (FACE layout, Unpaired Sleeping Muse, Volume Bar, Transcripts, Pairing) */
@@ -821,23 +911,8 @@ static void epd_worker_task(void *arg)
 
         /* Re-check companion & 4-gray image in case either became active during coalesce */
         if (note4_companion_service_worker_ex(s_epd_pending, &comp_force_full, &enter_standby_poweroff)) {
-            const bool in_standby = note4_companion_is_standby();
-            bool did_refresh = false;
-            (void)note4_epd_refresh_smart_1bpp_ex(
-                s_epd,
-                s_epd_pending->phys,
-                sizeof(s_epd_pending->phys),
-                comp_force_full,
-                !note4_companion_is_turn_busy(),
-                in_standby ? NOTE4_STANDBY_CLEAN_LIMIT : CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT,
-                &did_refresh);
-            s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
-            if (enter_standby_poweroff || muse_state_asleep()) {
-                (void)note4_epd_power_off(s_epd);
-                if (muse_state_asleep()) {
-                    s_sleep_settled = true;
-                }
-            }
+            flush_companion_canvas(comp_force_full, enter_standby_poweroff,
+                                   note4_companion_is_turn_busy(), muse_state_asleep());
             continue;
         }
         if (note4_companion_is_image_shown()) {
@@ -860,15 +935,32 @@ static void epd_worker_task(void *arg)
         note4_companion_record_muse_canvas(s_epd_pending);
 
         const bool busy_now = note4_companion_is_turn_busy();
-        bool did_refresh = false;
-        esp_err_t err = note4_epd_refresh_smart_1bpp_ex(
-            s_epd,
-            s_epd_pending->phys,
-            sizeof(s_epd_pending->phys),
-            force_full || (!busy_now && note4_epd_needs_clean(s_epd)),
-            !busy_now,
-            CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT,
-            &did_refresh);
+        const bool hd_on = note4_companion_is_hd_gray4_enabled();
+        const bool need_clean = !busy_now && note4_epd_needs_clean(s_epd);
+        const bool want_full = force_full || need_clean;
+        esp_err_t err = ESP_OK;
+        if (hd_on && want_full && !busy_now) {
+            s_hd_settle_pending = false;
+            const bool pre_white = need_clean || ((++s_hd_settle_count % 16U) == 0U);
+            err = note4_epd_refresh_gray4_ui_2bpp(
+                s_epd,
+                s_epd_pending->phys_2bpp,
+                sizeof(s_epd_pending->phys_2bpp),
+                pre_white);
+        } else {
+            bool did_refresh = false;
+            err = note4_epd_refresh_smart_1bpp_ex(
+                s_epd,
+                s_epd_pending->phys,
+                sizeof(s_epd_pending->phys),
+                want_full,
+                !busy_now,
+                CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT,
+                &did_refresh);
+            if (err == ESP_OK && did_refresh && hd_on && !muse_state_asleep() && !s_sleep_panel_armed) {
+                schedule_hd_gray4_settle(esp_timer_get_time() / 1000LL);
+            }
+        }
         s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "SSD2683 LVGL refresh error: %s", esp_err_to_name(err));
@@ -1637,7 +1729,12 @@ static unsigned poll_buttons(void)
     sample_button(&s_btn_gpio39, now_ms, &p39_dn, &p39_up, &p39_held);
     sample_button(&s_btn_gpio18, now_ms, &p18_dn, &p18_up, &p18_held);
 
+    s_any_btn_held = s_btn_ok.stable_pressed || s_btn_gpio39.stable_pressed || s_btn_gpio18.stable_pressed;
+    if (s_any_btn_held) {
+        s_last_btn_touch_ms = now_ms;
+    }
     if (ok_dn || p39_dn || p18_dn) {
+        s_last_btn_touch_ms = now_ms;
         const bool was_standby = note4_companion_is_standby();
         const bool was_asleep = was_standby || sys_asleep;
         s_sleep_settled = false;

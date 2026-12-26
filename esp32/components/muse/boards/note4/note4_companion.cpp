@@ -144,6 +144,7 @@ enum class MenuAction : uint8_t {
     kSaveReplyToBooks,
     kClearChatHistory,
     kRotateScreen,
+    kHdGray4Toggle,
     kDeskStatusMemo,
     kStandbyTimeout,
     kTimezoneOffset,
@@ -202,6 +203,7 @@ bool s_show_agent_tx = true;
 bool s_auto_tx_when_muted = true;
 bool s_muse_transcript_screen = false;
 bool s_voice_boost_on = true;
+bool s_hd_gray4_text = true;
 int16_t s_tz_offset_min = 480; /* Default UTC+8 (Hong Kong) */
 uint8_t s_standby_minutes = 3; /* Default 3m unified FACE-style Sleeping Muse Standby */
 bool s_standby_active = false;
@@ -600,6 +602,7 @@ void SaveCorePrefsToNvsNow()
     nvs_set_u8(h, "mtx", s_auto_tx_when_muted ? 1 : 0);
     nvs_set_u8(h, "mlay", s_muse_transcript_screen ? 1 : 0);
     nvs_set_u8(h, "stby3", s_standby_minutes);
+    nvs_set_u8(h, "hd4g", s_hd_gray4_text ? 1 : 0);
     nvs_set_i16(h, "tz_min", s_tz_offset_min);
     nvs_set_str(h, "book", s_active_book_path.c_str());
     nvs_set_u32(h, "chap", static_cast<uint32_t>(s_chapter_idx));
@@ -1725,6 +1728,8 @@ void BuildMainMenuEntries()
 
         case MenuPage::kDisplay: {
             s_menu_entries.push_back({MenuAction::kBackToRoot, "Back to Main Menu", "<", false});
+            s_menu_entries.push_back({MenuAction::kHdGray4Toggle, "HD 4-Gray Text",
+                                      s_hd_gray4_text ? "ON" : "OFF", s_hd_gray4_text});
             char rot_badge[16];
             std::snprintf(rot_badge, sizeof(rot_badge), "%d°", note4_rotation_degrees(s_rotation));
             s_menu_entries.push_back({MenuAction::kRotateScreen, "Screen Orientation", rot_badge, false});
@@ -2862,6 +2867,8 @@ extern "C" esp_err_t note4_companion_init(note4_epd_handle_t epd,
         s_auto_tx_when_muted = true;
         if (nvs_get_u8(h, "mlay", &mlay) == ESP_OK) s_muse_transcript_screen = (mlay != 0);
         if (nvs_get_u8(h, "stby3", &stby) == ESP_OK && stby <= 60) s_standby_minutes = stby;
+        uint8_t hd4g = 1;
+        if (nvs_get_u8(h, "hd4g", &hd4g) == ESP_OK) s_hd_gray4_text = (hd4g != 0);
         if (nvs_get_i16(h, "tz_min", &tz) == ESP_OK && tz >= -720 && tz <= 840) s_tz_offset_min = tz;
         if (nvs_get_u32(h, "chap", &ch) == ESP_OK) s_chapter_idx = ch;
         if (nvs_get_u32(h, "ofs", &ofs) == ESP_OK) s_char_offset = ofs;
@@ -3192,6 +3199,11 @@ extern "C" bool note4_companion_owns_screen(void)
         return false;
     }
     return s_muse_transcript_screen;
+}
+
+extern "C" bool note4_companion_is_hd_gray4_enabled(void)
+{
+    return s_hd_gray4_text;
 }
 
 extern "C" bool note4_companion_is_native_menu_active(void)
@@ -4510,6 +4522,11 @@ extern "C" bool note4_companion_dispatch_event(note4_ui_event_t ev)
                             RequestRenderLocked(false);
                             break;
                         }
+                        case MenuAction::kHdGray4Toggle:
+                            s_hd_gray4_text = !s_hd_gray4_text;
+                            s_pending_prefs_save = true;
+                            RequestRenderLocked(s_hd_gray4_text);
+                            break;
                         case MenuAction::kCleanEink:
                             s_overlay = OverlayView::kNone;
                             s_menu_page = MenuPage::kRoot;

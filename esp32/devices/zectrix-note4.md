@@ -16,7 +16,7 @@
 
 ## Controls & Modes
 
-- **`1x OK` (single press in Muse mode)**: Switch directly between **`FACE`** (1:1 pixel avatar + volume bar + live transcript card) and **`TEXT`** (bytecode-hinted 1-bit DejaVu Sans rich-Markdown multi-turn conversation history with multilingual scripts, CJK, and monochrome emojis). Also confirms menu items, toggles `- [ ]` tasks in Desk Memo, dismisses full-screen Markdown/image cards, or wakes from Zero-mW Standby.
+- **`1x OK` (single press in Muse mode)**: Switch directly between **`FACE`** (1:1 pixel avatar + volume bar + live transcript card) and **`TEXT`** (4-grayscale anti-aliased Inter & Roboto Mono HD rich-Markdown conversation history with multilingual scripts, CJK, and 4-grayscale emojis). Also confirms menu items, toggles `- [ ]` tasks in Desk Memo, dismisses full-screen Markdown/image cards, or wakes from Zero-mW Standby.
 - **`2x OK` (double press anywhere)**: Switch between **Muse Mode** and **Offline eBook Reader Mode** (EPUB / TXT / Markdown).
 - **`Hold OK` (`>= 240 ms`)**: Push-to-Talk in **Muse Mode**, **Full-Screen Markdown**, and **eBook Reader Mode** (automatically attaches the open book title, chapter, page, and excerpt so you can ask questions without leaving your page).
 - **`UP / DOWN` (orientation-mapped)**: Adjust volume in `FACE` mode (`0%` mutes), scroll pages in `TEXT` history / Markdown / `eBook` mode, or step 1 item per press in menus and interactive checklists.

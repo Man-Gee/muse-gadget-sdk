@@ -369,13 +369,37 @@ static esp_err_t trigger_external_refresh_locked(note4_epd_handle_t h)
     return ESP_OK;
 }
 
-static esp_err_t refresh_gray4_locked(note4_epd_handle_t h, const uint8_t *fb_2bpp)
+static void sync_1bpp_shadow_from_2bpp(uint8_t *shadow_1bpp, const uint8_t *fb_2bpp)
+{
+    for (size_t i = 0; i < NOTE4_EPD_1BPP_BYTES; ++i) {
+        const uint8_t b0 = fb_2bpp[i * 2];
+        const uint8_t b1 = fb_2bpp[i * 2 + 1];
+        uint8_t out = 0;
+        if (((b0 >> 6) & 3U) >= 2U) out |= 0x80U;
+        if (((b0 >> 4) & 3U) >= 2U) out |= 0x40U;
+        if (((b0 >> 2) & 3U) >= 2U) out |= 0x20U;
+        if (( b0       & 3U) >= 2U) out |= 0x10U;
+        if (((b1 >> 6) & 3U) >= 2U) out |= 0x08U;
+        if (((b1 >> 4) & 3U) >= 2U) out |= 0x04U;
+        if (((b1 >> 2) & 3U) >= 2U) out |= 0x02U;
+        if (( b1       & 3U) >= 2U) out |= 0x01U;
+        shadow_1bpp[i] = out;
+    }
+}
+
+static esp_err_t refresh_gray4_ex_locked(note4_epd_handle_t h,
+                                         const uint8_t *fb_2bpp,
+                                         bool pre_clear_white,
+                                         bool keep_shadow_base)
 {
     size_t wf_len = 0;
     const uint8_t *wf = note4_ssd2683_vendor_gray4_waveform(&wf_len);
 
-    /* Calibrated vendor 4-gray LUT expects an OTP-white base first to eliminate ghosting */
-    ESP_RETURN_ON_ERROR(refresh_full_white_otp_locked(h), TAG, "gray4 white base");
+    if (pre_clear_white) {
+        ESP_RETURN_ON_ERROR(refresh_full_white_otp_locked(h), TAG, "gray4 white base");
+    } else {
+        ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "gray4 power on");
+    }
 
     esp_err_t err = init_external_waveform_locked(h, wf, wf_len);
     if (err == ESP_OK) {
@@ -396,12 +420,16 @@ static esp_err_t refresh_gray4_locked(note4_epd_handle_t h, const uint8_t *fb_2b
         h->internal_power_on = false;
     }
 
-    /* Restore OTP controller state immediately and force next 1bpp UI frame to re-base */
     const esp_err_t restore_err = prepare_otp_refresh(h);
     if (err == ESP_OK) {
         err = restore_err;
     }
-    h->has_base_frame = false;
+    if (err == ESP_OK && keep_shadow_base) {
+        sync_1bpp_shadow_from_2bpp(h->shadow, fb_2bpp);
+        h->has_base_frame = true;
+    } else {
+        h->has_base_frame = false;
+    }
     h->partial_since_full = 0;
     h->pending_clean = false;
     if (err == ESP_OK) {
@@ -638,7 +666,20 @@ esp_err_t note4_epd_refresh_gray4_2bpp(note4_epd_handle_t handle,
     ESP_RETURN_ON_FALSE(handle && physical_2bpp && fb_2bpp_size == NOTE4_EPD_2BPP_BYTES,
                         ESP_ERR_INVALID_ARG, TAG, "invalid gray4 refresh args");
     xSemaphoreTake(handle->lock, portMAX_DELAY);
-    esp_err_t err = refresh_gray4_locked(handle, physical_2bpp);
+    esp_err_t err = refresh_gray4_ex_locked(handle, physical_2bpp, true, false);
+    xSemaphoreGive(handle->lock);
+    return err;
+}
+
+esp_err_t note4_epd_refresh_gray4_ui_2bpp(note4_epd_handle_t handle,
+                                          const uint8_t *physical_2bpp,
+                                          size_t fb_2bpp_size,
+                                          bool pre_clear_white)
+{
+    ESP_RETURN_ON_FALSE(handle && physical_2bpp && fb_2bpp_size == NOTE4_EPD_2BPP_BYTES,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid gray4 ui refresh args");
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_err_t err = refresh_gray4_ex_locked(handle, physical_2bpp, pre_clear_white, true);
     xSemaphoreGive(handle->lock);
     return err;
 }

@@ -1,6 +1,6 @@
 /*
- * Logical-Coordinate 1bpp & 2bpp (4-Gray) Canvas with 0/90/180/270 deg Rotation,
- * Proportional LVGL Montserrat Typography + CJK Fallback, and Vector UI Primitives
+ * Logical-Coordinate Dual-Plane 1bpp & 2bpp (4-Grayscale HD) Canvas with 0/90/180/270 deg Rotation,
+ * Anti-Aliased 2-bpp Inter / Roboto Mono / 4-Gray Emoji Typography + CJK Fallback, and Vector UI Primitives
  */
 #ifndef NOTE4_CANVAS_ROT_H_
 #define NOTE4_CANVAS_ROT_H_
@@ -33,16 +33,17 @@ typedef enum {
 } note4_rotation_t;
 
 typedef enum {
-    NOTE4_FONT_UI_SMALL = 0, /* Montserrat 14 (captions, footer hints, pill badges) */
-    NOTE4_FONT_UI_BODY  = 1, /* Montserrat 16 (menus, chat, reader 1x, body prose) */
-    NOTE4_FONT_UI_TITLE = 2, /* Montserrat 20 (H1 headings, section & modal titles) */
-    NOTE4_FONT_UI_HERO  = 3, /* Montserrat 28 (reader 2x, big clock/volume/timer numerals) */
-    NOTE4_FONT_UI_MONO  = 4, /* 8x16 monospace bitmap (inline `code` pills & fenced blocks) */
+    NOTE4_FONT_UI_SMALL = 0, /* Inter 14 2-bpp (captions, footer hints, pill badges) */
+    NOTE4_FONT_UI_BODY  = 1, /* Inter 16 2-bpp (menus, chat, reader 1x, body prose) */
+    NOTE4_FONT_UI_TITLE = 2, /* Inter 20 2-bpp (H1/H2 headings, section & modal titles) */
+    NOTE4_FONT_UI_HERO  = 3, /* Inter 28 2-bpp (reader 2x, big clock/volume numerals) */
+    NOTE4_FONT_UI_MONO  = 4, /* Roboto Mono 15 2-bpp (inline `code` pills & fenced blocks) */
 } note4_font_role_t;
 
 typedef struct {
     note4_rotation_t rotation;
-    uint8_t phys[NOTE4_PHYS_BYTES]; /* 1 = white, 0 = black (SSD2683 1bpp native) */
+    uint8_t phys[NOTE4_PHYS_BYTES];           /* 1 = white, 0 = black (fast 1bpp partial plane) */
+    uint8_t phys_2bpp[NOTE4_PHYS_2BPP_BYTES]; /* 00 = black, 01 = dark gray, 10 = light gray, 11 = white */
 } note4_canvas_t;
 
 typedef struct {
@@ -62,6 +63,8 @@ int note4_canvas_height(const note4_canvas_t *c);
 void note4_canvas_clear(note4_canvas_t *c, bool white);
 void note4_canvas_set_pixel(note4_canvas_t *c, int lx, int ly, bool black);
 bool note4_canvas_get_pixel(const note4_canvas_t *c, int lx, int ly);
+void note4_canvas_set_gray4(note4_canvas_t *c, int lx, int ly, uint8_t level_0_to_3);
+uint8_t note4_canvas_get_gray4(const note4_canvas_t *c, int lx, int ly);
 void note4_canvas_dither_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565);
 void note4_canvas_threshold_rgb565(note4_canvas_t *c, int lx, int ly, uint16_t rgb565);
 
@@ -100,7 +103,7 @@ int note4_canvas_draw_wifi_icon(note4_canvas_t *c, int x, int y,
 int note4_canvas_draw_pill_badge(note4_canvas_t *c, int right_x, int y,
                                  const char *text, bool filled_active, bool row_selected);
 
-/* Role-based Proportional Typography (Montserrat 14/16/20/28 + CJK 16 + Mono 8x16) */
+/* Role-based Proportional Typography (Inter 14/16/20/28 + Roboto Mono + 4-Gray Emoji + CJK) */
 uint32_t note4_utf8_next(const char *s, size_t rem, size_t *out_consumed);
 int note4_font_role_line_height(note4_font_role_t role);
 int note4_font_role_pair_width(note4_font_role_t role, uint32_t cp, uint32_t next_cp, bool bold);
@@ -128,7 +131,7 @@ void note4_canvas_draw_role_text_clipped(note4_canvas_t *c, int x, int y,
 void note4_canvas_draw_role_text_centered(note4_canvas_t *c, int y, const char *text,
                                           note4_font_role_t role, bool bold, bool inverted);
 
-/* Scale-based wrappers (scale 1 = NOTE4_FONT_UI_BODY Montserrat 16, scale 2 = NOTE4_FONT_UI_HERO Montserrat 28) */
+/* Scale-based wrappers (scale 1 = NOTE4_FONT_UI_BODY Inter 16, scale 2 = NOTE4_FONT_UI_HERO Inter 28) */
 int note4_font_codepoint_width(uint32_t cp, int scale);
 int note4_font_codepoint_styled_width(uint32_t cp, int scale, bool bold);
 int note4_font_char_width(char ch, int scale);

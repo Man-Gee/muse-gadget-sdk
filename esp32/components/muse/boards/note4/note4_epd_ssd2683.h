@@ -58,6 +58,17 @@ esp_err_t note4_epd_refresh_gray4_2bpp(note4_epd_handle_t handle,
                                        size_t fb_2bpp_size);
 
 /**
+ * High-Definition 4-grayscale (2bpp) UI & typography refresh.
+ * Uses ZecTrix's self-resetting absolute vendor 4-gray LUT directly in a single
+ * pass when `pre_clear_white` is false, and synchronizes the 1bpp partial shadow
+ * so subsequent button presses can immediately use fast 0.3s partial updates.
+ */
+esp_err_t note4_epd_refresh_gray4_ui_2bpp(note4_epd_handle_t handle,
+                                          const uint8_t *physical_2bpp,
+                                          size_t fb_2bpp_size,
+                                          bool pre_clear_white);
+
+/**
  * Partial 1bpp refresh over a sub-rectangle of a full 400x300 physical buffer.
  */
 esp_err_t note4_epd_refresh_region_from_fb(note4_epd_handle_t handle,

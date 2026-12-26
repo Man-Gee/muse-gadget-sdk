@@ -91,6 +91,7 @@ bool note4_companion_wants_immediate_ok(void);
 bool note4_companion_is_menu_open(void);
 bool note4_companion_is_page_scroll_mode(void);
 bool note4_companion_is_native_menu_active(void);
+bool note4_companion_is_hd_gray4_enabled(void);
 
 /* Transcript visibility & unified FACE caption provider */
 bool note4_companion_should_show_user_transcript(void);

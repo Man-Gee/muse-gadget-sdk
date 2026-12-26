@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate crisp 1-bpp mono-hinted UI & Emoji LVGL fonts for ZecTrix NOTE4.
+"""Generate 2-bpp (4-Grayscale Anti-Aliased) HD UI, Mono & Emoji LVGL fonts for ZecTrix NOTE4.
 
-Uses system FreeType (`FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME`) on DejaVu Sans
-Regular & Bold (which carry hand-authored TrueType 1-bit monochrome bytecode
-hinting instructions) plus NotoSansSymbols2 and 1-bit feature-preserving
-conversion of `muse_font_emoji_16.c` sprites.
+Uses FreeType (`FT_LOAD_TARGET_LIGHT` vertical auto-hinting + perceptual e-paper
+gamma quantization) on Inter (Regular, Medium, Bold), Roboto Mono (Regular, Bold),
+Noto Sans, DejaVu Sans, DroidSansFallbackFull (CJK punctuation), NotoSansSymbols2,
+and 4-grayscale dimensional conversion of `muse_font_emoji_16.c` Twemoji sprites.
 
 Outputs:
   - esp32/components/muse/boards/note4/note4_ui_fonts.h
@@ -22,10 +22,24 @@ OUT_DIR = REPO_ESP32 / "components" / "muse" / "boards" / "note4"
 EMOJI_H = REPO_ESP32 / "components" / "muse" / "fonts" / "muse_emoji.h"
 EMOJI_C = REPO_ESP32 / "components" / "muse" / "fonts" / "muse_font_emoji_16.c"
 
+INTER_REG = "/usr/share/fonts/opentype/inter/Inter-Regular.otf"
+INTER_MED = "/usr/share/fonts/opentype/inter/Inter-Medium.otf"
+INTER_BOLD = "/usr/share/fonts/opentype/inter/Inter-Bold.otf"
+
+MONO_REG = "/usr/share/fonts/truetype/remy-style-packs/RobotoMono-Regular.ttf"
+MONO_BOLD = "/usr/share/fonts/truetype/remy-style-packs/RobotoMono-Bold.ttf"
+DEJAVU_MONO_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+DEJAVU_MONO_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+
+NOTO_REG = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+NOTO_BOLD = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
+NOTO_MATH = "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"
 DEJAVU_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 DEJAVU_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+DROID_CJK = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
 NOTO_SYM2 = "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"
 NOTO_SYM1 = "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"
+NOTO_SYM1_BOLD = "/usr/share/fonts/truetype/noto/NotoSansSymbols-Bold.ttf"
 
 ft = ctypes.CDLL("/usr/lib/x86_64-linux-gnu/libfreetype.so.6")
 
@@ -143,8 +157,7 @@ class FT_FaceRec(ctypes.Structure):
 
 
 FT_LOAD_RENDER = 1 << 2
-FT_LOAD_MONOCHROME = 1 << 12
-FT_LOAD_TARGET_MONO = (2 & 15) << 16
+FT_LOAD_TARGET_LIGHT = (1 & 15) << 16
 
 lib = ctypes.c_void_p()
 assert ft.FT_Init_FreeType(ctypes.byref(lib)) == 0
@@ -159,7 +172,6 @@ def expand_ranges(ranges: list[tuple[int, int] | int]) -> list[int]:
             lo, hi = item
             for cp in range(lo, hi + 1):
                 s.add(cp)
-    # Remove soft-hyphen and zero-width invisibles from visible glyph tables
     for zw in (0x00AD, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0xFEFF):
         s.discard(zw)
     return sorted(s)
@@ -194,6 +206,28 @@ COMMON_RANGES: list[tuple[int, int] | int] = [
     0x25BC, 0x25BD, 0x25C0, 0x25C1, 0x25C6, 0x25C7, 0x25CB, 0x25CF,
     0x2605, 0x2606, 0x2660, 0x2663, 0x2665, 0x2666, 0x266A, 0x266B,
     0x2713, 0x2714, 0x2717, 0x2718,
+    # Common CJK & Fullwidth punctuation in 2-bpp HD anti-aliased quality
+    0x3001, 0x3002, (0x3008, 0x3011), 0x3014, 0x3015, 0x30FB, 0x30FC,
+    0xFF01, 0xFF08, 0xFF09, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1B, 0xFF1F,
+]
+
+TITLE_RANGES: list[tuple[int, int] | int] = [
+    (0x0020, 0x007E),  # ASCII
+    (0x00A0, 0x017F),  # Latin-1 + Latin Extended-A
+    (0x01A0, 0x01B0),  # Horned O/U
+    (0x0370, 0x03FF),  # Greek
+    (0x0400, 0x045F),  # Cyrillic
+    0x0490, 0x0491,
+    (0x1EA0, 0x1EF9),  # Full Vietnamese
+    (0x2010, 0x2026),  # Dashes, quotes, bullets, ellipsis
+    0x2039, 0x203A,
+    (0x20A0, 0x20BF),  # Currencies
+    0x2103, 0x2109, 0x2116, 0x2122,
+    (0x2190, 0x2193),
+    0x2212, 0x2248, (0x2260, 0x2265),
+    0x25B6, 0x25C0, 0x25CF, 0x2605, 0x2665, 0x2713, 0x2714, 0x2717,
+    0x3001, 0x3002, 0x300C, 0x300D, 0x3010, 0x3011, 0x30FB,
+    0xFF01, 0xFF08, 0xFF09, 0xFF0C, 0xFF1A, 0xFF1F,
 ]
 
 HERO_RANGES: list[tuple[int, int] | int] = [
@@ -208,13 +242,16 @@ HERO_RANGES: list[tuple[int, int] | int] = [
     0x25B6, 0x25C0, 0x25CF, 0x2605, 0x2665, 0x2713, 0x2714, 0x2717,
 ]
 
+MONO_RANGES: list[tuple[int, int] | int] = [
+    (0x0020, 0x007E),
+]
+
 EXTRA_SYMBOL_EMOJI_CANDIDATES: list[tuple[int, int] | int] = [
     (0x231A, 0x231B), (0x23E9, 0x23FA),
     (0x2460, 0x2473),  # ①..⑳
     (0x2600, 0x26FF),  # Weather, stars, checkboxes, warning, lightning ⚡, gear ⚙, music, cards
     (0x2702, 0x27BF),  # Dingbats, scissors, checkmarks, crosses, sparkles, arrows
     (0x2B05, 0x2B07), 0x2B1B, 0x2B1C, 0x2B50, 0x2B55,
-    # High-frequency supplemental pictographs if present in NotoSansSymbols2
     0x1F300, 0x1F304, 0x1F305, 0x1F307, 0x1F30C, 0x1F30E, 0x1F30F,
     0x1F310, 0x1F311, 0x1F315, 0x1F320, 0x1F331, 0x1F332, 0x1F333,
     0x1F334, 0x1F335, 0x1F337, 0x1F33C, 0x1F33F, 0x1F341, 0x1F342,
@@ -246,10 +283,11 @@ def rgb565_to_lum(lo: int, hi: int) -> int:
     return (r * 77 + g * 150 + b * 29) >> 8
 
 
-def convert_twemoji_1bpp(cp: int, raw768: list[int]) -> list[list[int]]:
+def convert_twemoji_2bpp(cp: int, raw768: list[int]) -> list[list[int]]:
+    """Convert 16x16 RGB565A8 Twemoji sprite into 4-level (0..3) dimensional shading."""
     lum = [[255] * 16 for _ in range(16)]
     alp = [[0] * 16 for _ in range(16)]
-    opaque_lums: list[int] = []
+    opaque: list[int] = []
     for y in range(16):
         for x in range(16):
             idx = (y * 16 + x) * 2
@@ -257,72 +295,66 @@ def convert_twemoji_1bpp(cp: int, raw768: list[int]) -> list[list[int]]:
             a = raw768[512 + y * 16 + x]
             lum[y][x] = l
             alp[y][x] = a
-            if a >= 105:
-                opaque_lums.append(l)
-    if not opaque_lums:
+            if a >= 96:
+                opaque.append(l)
+    if not opaque:
         return [[0] * 16 for _ in range(16)]
 
-    s_lums = sorted(opaque_lums)
-    n = len(s_lums)
-    min_l = s_lums[0]
-    p10 = s_lums[n // 10]
-    p25 = s_lums[n // 4]
-    med = s_lums[n // 2]
-    p75 = s_lums[(3 * n) // 4]
-    max_l = s_lums[-1]
-    dyn = p75 - p25
-
+    so = sorted(opaque)
+    lo_l = so[len(so) // 12]
+    hi_l = so[(len(so) * 11) // 12]
+    span = max(45, hi_l - lo_l)
     out = [[0] * 16 for _ in range(16)]
-    has_bright_fg = (max_l >= 225) and (sum(1 for v in opaque_lums if v >= 210) >= 10)
-    is_badge_bg = has_bright_fg and (med < 175) and (cp in (0x2705, 0x27A1, 0x26D4, 0x1F6AB, 0x1F6A8))
-    has_dark_details = (min_l < med - 45) and (p10 < med - 25)
-    dark_frac = sum(1 for v in opaque_lums if v < 145) / n
-    is_solid_silhouette = (dark_frac > 0.72) and (dyn < 38) and (not has_dark_details)
 
     for y in range(16):
         for x in range(16):
             a = alp[y][x]
-            if a < 96:
+            if a < 36:
                 continue
             is_edge = False
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 nx, ny = x + dx, y + dy
-                if nx < 0 or nx >= 16 or ny < 0 or ny >= 16 or alp[ny][nx] < 96:
+                if nx < 0 or nx >= 16 or ny < 0 or ny >= 16 or alp[ny][nx] < 55:
                     is_edge = True
                     break
             l = lum[y][x]
-            if is_badge_bg:
-                out[y][x] = 0 if (l >= 195 and not is_edge) else 1
-            elif is_solid_silhouette:
-                if l < 205:
-                    out[y][x] = 1
+            if hi_l < 110:
+                dark = 1.0 - (l / 220.0)
             else:
-                nb_sum, nb_cnt = 0, 0
-                for dy in (-1, 0, 1):
-                    for dx in (-1, 0, 1):
-                        if dx == 0 and dy == 0:
-                            continue
-                        nx, ny = x + dx, y + dy
-                        if 0 <= nx < 16 and 0 <= ny < 16 and alp[ny][nx] >= 96:
-                            nb_sum += lum[ny][nx]
-                            nb_cnt += 1
-                nb_avg = (nb_sum / nb_cnt) if nb_cnt else l
-                dark_thresh = min(110, int(med * 0.68)) if med < 140 else 112
-                is_dark_feature = (l < dark_thresh) or (l + 24 < nb_avg) or (med > 155 and l < med - 40)
-                if is_edge or is_dark_feature:
-                    out[y][x] = 0 if (l > 222 and not is_edge) else 1
+                dark = (hi_l + 28 - l) / (span + 38.0)
+            dark = max(0.0, min(1.0, dark))
+            if is_edge:
+                dark = max(dark, 0.58)
+            eff = dark * (a / 255.0)
+            if eff >= 0.66:
+                out[y][x] = 3
+            elif eff >= 0.34:
+                out[y][x] = 2
+            elif eff >= 0.13:
+                out[y][x] = 1
     return out
 
 
-def pack_1bpp_box(grid: list[list[int]]) -> tuple[bytes, int, int, int, int]:
-    """Crop tight bounding box from a 2D 0/1 grid and pack MSB-first continuous bits."""
+def quantize_a8_to_2bpp(a8: int, gamma: float) -> int:
+    if a8 <= 24:
+        return 0
+    v = (a8 / 255.0) ** gamma
+    if v < 0.40:
+        return 1
+    if v < 0.73:
+        return 2
+    return 3
+
+
+def pack_2bpp_box(grid: list[list[int]]) -> tuple[bytes, int, int, int, int]:
+    """Crop tight bounding box from a 2D 0..3 grid and pack MSB-first continuous 2-bpp bits."""
     h = len(grid)
     w = len(grid[0]) if h else 0
     min_x, min_y = w, h
     max_x, max_y = -1, -1
     for y in range(h):
         for x in range(w):
-            if grid[y][x]:
+            if grid[y][x] > 0:
                 if x < min_x:
                     min_x = x
                 if x > max_x:
@@ -331,68 +363,74 @@ def pack_1bpp_box(grid: list[list[int]]) -> tuple[bytes, int, int, int, int]:
                     min_y = y
                 if y > max_y:
                     max_y = y
-    if max_x < min_x:
+    if max_x < min_x or max_y < min_y:
         return b"", 0, 0, 0, 0
+
     bw = max_x - min_x + 1
     bh = max_y - min_y + 1
-    nbits = bw * bh
-    out = bytearray((nbits + 7) // 8)
-    bit_i = 0
+    total_px = bw * bh
+    out = bytearray((total_px * 2 + 7) // 8)
+    px_i = 0
     for y in range(min_y, max_y + 1):
         for x in range(min_x, max_x + 1):
-            if grid[y][x]:
-                out[bit_i >> 3] |= 0x80 >> (bit_i & 7)
-            bit_i += 1
+            v = grid[y][x] & 0x03
+            if v:
+                byte_idx = px_i >> 2
+                shift = 6 - ((px_i & 3) * 2)
+                out[byte_idx] |= v << shift
+            px_i += 1
     return bytes(out), bw, bh, min_x, min_y
 
 
 def open_face(path: str, px_size: int) -> ctypes.POINTER(FT_FaceRec):
     face = ctypes.POINTER(FT_FaceRec)()
-    assert ft.FT_New_Face(lib, path.encode(), 0, ctypes.byref(face)) == 0
+    assert ft.FT_New_Face(lib, path.encode(), 0, ctypes.byref(face)) == 0, f"Failed to open {path}"
     assert ft.FT_Set_Pixel_Sizes(face, 0, px_size) == 0
     return face
 
 
-def rasterize_ft_mono(faces: list[ctypes.POINTER(FT_FaceRec)], cp: int) -> dict | None:
-    if cp == 0x00A0:  # NBSP uses space advance
+def rasterize_ft_2bpp(faces: list[ctypes.POINTER(FT_FaceRec)], cp: int, gamma: float) -> dict | None:
+    if cp == 0x00A0:
         g0 = ft.FT_Get_Char_Index(faces[0], 0x0020)
-        ft.FT_Load_Glyph(faces[0], g0, FT_LOAD_RENDER | FT_LOAD_MONOCHROME | FT_LOAD_TARGET_MONO)
-        adv = max(3, faces[0].contents.glyph.contents.advance.x >> 6)
-        return {"cp": cp, "adv_px": adv, "box_w": 0, "box_h": 0, "ofs_x": 0, "ofs_y": 0, "bits": b""}
+        ft.FT_Load_Glyph(faces[0], g0, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)
+        adv16 = max(48, (faces[0].contents.glyph.contents.advance.x + 2) >> 2)
+        return {"cp": cp, "adv_w16": adv16, "box_w": 0, "box_h": 0, "ofs_x": 0, "ofs_y": 0, "bits": b""}
 
     for face in faces:
         gidx = ft.FT_Get_Char_Index(face, cp)
         if gidx == 0:
             continue
-        if ft.FT_Load_Glyph(face, gidx, FT_LOAD_RENDER | FT_LOAD_MONOCHROME | FT_LOAD_TARGET_MONO) != 0:
+        if ft.FT_Load_Glyph(face, gidx, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) != 0:
             continue
         slot = face.contents.glyph.contents
         bm = slot.bitmap
-        adv_px = max(1 if cp != 0x0020 else 3, slot.advance.x >> 6)
+        # Keep LVGL 28.4 fixed-point precision for smooth kerning/spacing!
+        adv_w16 = max(16 if cp != 0x0020 else 48, (slot.advance.x + 2) >> 2)
         if bm.rows == 0 or bm.width == 0:
             if cp == 0x0020:
-                return {"cp": cp, "adv_px": adv_px, "box_w": 0, "box_h": 0, "ofs_x": 0, "ofs_y": 0, "bits": b""}
+                return {"cp": cp, "adv_w16": adv_w16, "box_w": 0, "box_h": 0, "ofs_x": 0, "ofs_y": 0, "bits": b""}
             continue
         grid = [[0] * bm.width for _ in range(bm.rows)]
         has_ink = False
+        pitch = abs(bm.pitch)
         for r in range(bm.rows):
-            row_base = r * abs(bm.pitch)
+            row_base = r * pitch
             for c in range(bm.width):
-                if bm.buffer[row_base + (c >> 3)] & (0x80 >> (c & 7)):
-                    grid[r][c] = 1
+                q = quantize_a8_to_2bpp(bm.buffer[row_base + c], gamma)
+                if q > 0:
+                    grid[r][c] = q
                     has_ink = True
         if not has_ink and cp != 0x0020:
             continue
-        bits, bw, bh, crop_x, crop_y = pack_1bpp_box(grid)
-        # FreeType bitmap_top is y of row 0 above baseline.
-        # After cropping top by crop_y and height bh, bottom row is at (bitmap_top - crop_y - bh) above baseline.
+        bits, bw, bh, crop_x, crop_y = pack_2bpp_box(grid)
         ofs_x = max(-128, min(127, slot.bitmap_left + crop_x))
         ofs_y = max(-128, min(127, slot.bitmap_top - crop_y - bh))
-        if ofs_x + bw > adv_px:
-            adv_px = max(adv_px, ofs_x + bw)
+        min_adv_px = ofs_x + bw
+        if min_adv_px * 16 > adv_w16:
+            adv_w16 = min_adv_px * 16
         return {
             "cp": cp,
-            "adv_px": adv_px,
+            "adv_w16": adv_w16,
             "box_w": bw,
             "box_h": bh,
             "ofs_x": ofs_x,
@@ -403,13 +441,11 @@ def rasterize_ft_mono(faces: list[ctypes.POINTER(FT_FaceRec)], cp: int) -> dict 
 
 
 def build_cmaps(cps: list[int]) -> list[dict]:
-    """Partition sorted codepoints into LVGL FORMAT0_TINY or SPARSE_TINY cmaps (range_length <= 65535)."""
     cmaps: list[dict] = []
     i = 0
     n = len(cps)
     while i < n:
         start_cp = cps[i]
-        # Greedily check contiguous run first
         j = i + 1
         while j < n and cps[j] == cps[j - 1] + 1 and (cps[j] - start_cp + 1) <= 65535:
             j += 1
@@ -425,149 +461,151 @@ def build_cmaps(cps: list[int]) -> list[dict]:
             i = j
             continue
 
-        # Otherwise pack sparse chunk up to span <= 65534 (or stop before a long contiguous run >= 32)
         k = i + 1
         while k < n and (cps[k] - start_cp) <= 65534:
-            # Stop if a >=32 contiguous block begins at k
             run = 1
-            while k + run < n and cps[k + run] == cps[k + run - 1] + 1 and run < 32:
+            while k + run < n and cps[k + run] == cps[k + run - 1] + 1:
                 run += 1
             if run >= 32:
                 break
             k += 1
-        chunk = cps[i:k]
-        if len(chunk) == (chunk[-1] - chunk[0] + 1):
-            cmaps.append({
-                "type": "LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY",
-                "range_start": chunk[0],
-                "range_length": len(chunk),
-                "glyph_id_start": i + 1,
-                "unicode_list": None,
-            })
-        else:
-            cmaps.append({
-                "type": "LV_FONT_FMT_TXT_CMAP_SPARSE_TINY",
-                "range_start": chunk[0],
-                "range_length": chunk[-1] - chunk[0] + 1,
-                "glyph_id_start": i + 1,
-                "unicode_list": [cp - chunk[0] for cp in chunk],
-            })
+        ulist = [cps[m] - start_cp for m in range(i, k)]
+        cmaps.append({
+            "type": "LV_FONT_FMT_TXT_CMAP_SPARSE_TINY",
+            "range_start": start_cp,
+            "range_length": (cps[k - 1] - start_cp) + 1,
+            "glyph_id_start": i + 1,
+            "unicode_list": ulist,
+        })
         i = k
     return cmaps
 
 
-def emit_lvgl_font_c(name: str, glyphs: list[dict], line_height: int, base_line: int) -> tuple[str, int]:
+def emit_lvgl_font_c(name: str, glyphs: list[dict], line_height: int, base_line: int, bpp: int = 2) -> tuple[str, int]:
     glyphs = sorted(glyphs, key=lambda g: g["cp"])
     cps = [g["cp"] for g in glyphs]
-    bitmap = bytearray()
-    dsc_lines = [
-        "    {.bitmap_index = 0, .adv_w = 0, .box_w = 0, .box_h = 0, .ofs_x = 0, .ofs_y = 0}, /* id=0 */"
-    ]
-    for g in glyphs:
-        b_idx = len(bitmap)
-        bits = g["bits"]
-        if not bits:
-            # Keep 1 zero byte if bitmap empty so index stays valid
-            if len(bitmap) == 0:
-                bitmap.append(0)
-                b_idx = 0
-        else:
-            bitmap.extend(bits)
-        adv16 = min(4095, max(0, g["adv_px"] * 16))
-        dsc_lines.append(
-            f"    {{.bitmap_index = {b_idx}, .adv_w = {adv16}, .box_w = {g['box_w']}, "
-            f".box_h = {g['box_h']}, .ofs_x = {g['ofs_x']}, .ofs_y = {g['ofs_y']}}}, /* U+{g['cp']:04X} */"
-        )
-    if len(bitmap) == 0:
-        bitmap.append(0)
-    assert len(bitmap) < (1 << 20), f"{name} bitmap exceeds 20-bit index"
-
     cmaps = build_cmaps(cps)
-    assert len(cmaps) < 512
 
-    out: list[str] = []
-    out.append(f"/* ---- {name} ({len(glyphs)} glyphs, {len(bitmap)} bitmap bytes) ---- */")
-    out.append(f"static LV_ATTRIBUTE_LARGE_CONST const uint8_t {name}_bitmap[] = {{")
-    for i in range(0, len(bitmap), 16):
-        row = ", ".join(f"0x{b:02x}" for b in bitmap[i : i + 16])
-        out.append(f"    {row},")
-    out.append("};\n")
-
-    out.append(f"static const lv_font_fmt_txt_glyph_dsc_t {name}_glyph_dsc[] = {{")
-    out.extend(dsc_lines)
-    out.append("};\n")
-
-    for ci, cm in enumerate(cmaps):
-        if cm["unicode_list"] is not None:
-            ulist = cm["unicode_list"]
-            out.append(f"static const uint16_t {name}_ulist_{ci}[] = {{")
-            for j in range(0, len(ulist), 12):
-                row = ", ".join(f"0x{v:04x}" for v in ulist[j : j + 12])
-                out.append(f"    {row},")
-            out.append("};")
-
-    out.append(f"static const lv_font_fmt_txt_cmap_t {name}_cmaps[] = {{")
-    for ci, cm in enumerate(cmaps):
-        ul_ptr = f"{name}_ulist_{ci}" if cm["unicode_list"] is not None else "NULL"
-        ul_len = len(cm["unicode_list"]) if cm["unicode_list"] is not None else 0
-        out.append(
-            f"    {{ .range_start = {cm['range_start']}U, .range_length = {cm['range_length']}U, "
-            f".glyph_id_start = {cm['glyph_id_start']}U, .unicode_list = {ul_ptr}, "
-            f".glyph_id_ofs_list = NULL, .list_length = {ul_len}U, .type = {cm['type']} }},"
+    bm_chunks: list[str] = []
+    dsc_lines: list[str] = [
+        "    {.bitmap_index = 0, .adv_w = 0, .box_w = 0, .box_h = 0, .ofs_x = 0, .ofs_y = 0},"
+    ]
+    bm_offset = 0
+    for g in glyphs:
+        b = g["bits"]
+        if b:
+            hex_str = ", ".join(f"0x{x:02x}" for x in b)
+            bm_chunks.append(f"    /* U+{g['cp']:04X} */ {hex_str},")
+        dsc_lines.append(
+            f"    {{.bitmap_index = {bm_offset}, .adv_w = {g['adv_w16']}, "
+            f".box_w = {g['box_w']}, .box_h = {g['box_h']}, "
+            f".ofs_x = {g['ofs_x']}, .ofs_y = {g['ofs_y']}}},"
         )
-    out.append("};\n")
+        bm_offset += len(b)
 
-    out.append(f"static const lv_font_fmt_txt_dsc_t {name}_dsc = {{")
-    out.append(f"    .glyph_bitmap = {name}_bitmap,")
-    out.append(f"    .glyph_dsc = {name}_glyph_dsc,")
-    out.append(f"    .cmaps = {name}_cmaps,")
-    out.append("    .kern_dsc = NULL,")
-    out.append("    .kern_scale = 0,")
-    out.append(f"    .cmap_num = {len(cmaps)},")
-    out.append("    .bpp = 1,")
-    out.append("    .kern_classes = 0,")
-    out.append("    .bitmap_format = 0,")
-    out.append("};\n")
+    if bm_offset == 0:
+        bm_chunks.append("    0x00")
+        bm_offset = 1
 
-    out.append(f"const lv_font_t {name} = {{")
-    out.append("    .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,")
-    out.append("    .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,")
-    out.append(f"    .line_height = {line_height},")
-    out.append(f"    .base_line = {base_line},")
-    out.append("    .subpx = LV_FONT_SUBPX_NONE,")
-    out.append("    .underline_position = -1,")
-    out.append("    .underline_thickness = 1,")
-    out.append(f"    .dsc = &{name}_dsc,")
-    out.append("    .fallback = NULL,")
-    out.append("    .user_data = NULL,")
-    out.append("};\n")
+    ulist_defs: list[str] = []
+    cmap_lines: list[str] = []
+    ulist_bytes = 0
+    for idx, cm in enumerate(cmaps):
+        if cm["unicode_list"] is not None:
+            uname = f"{name}_ulist_{idx}"
+            vals = ", ".join(str(v) for v in cm["unicode_list"])
+            ulist_defs.append(f"static const uint16_t {uname}[] = {{ {vals} }};")
+            ulist_bytes += len(cm["unicode_list"]) * 2
+            cmap_lines.append(
+                f"    {{ .range_start = {cm['range_start']}, .range_length = {cm['range_length']}, "
+                f".glyph_id_start = {cm['glyph_id_start']}, .unicode_list = {uname}, "
+                f".glyph_id_ofs_list = NULL, .list_length = {len(cm['unicode_list'])}, "
+                f".type = {cm['type']} }},"
+            )
+        else:
+            cmap_lines.append(
+                f"    {{ .range_start = {cm['range_start']}, .range_length = {cm['range_length']}, "
+                f".glyph_id_start = {cm['glyph_id_start']}, .unicode_list = NULL, "
+                f".glyph_id_ofs_list = NULL, .list_length = 0, "
+                f".type = {cm['type']} }},"
+            )
 
-    approx_flash = len(bitmap) + (len(glyphs) + 1) * 8 + len(cmaps) * 24 + sum(
-        (len(cm["unicode_list"]) * 2 if cm["unicode_list"] else 0) for cm in cmaps
-    )
-    return "\n".join(out), approx_flash
+    est_flash = bm_offset + (len(glyphs) + 1) * 8 + ulist_bytes + len(cmaps) * 24 + 64
+    lines = [
+        f"/* ==== {name} ({len(glyphs)} glyphs, {bpp}-bpp, ~{est_flash} B flash) ==== */",
+        f"static LV_ATTRIBUTE_LARGE_CONST const uint8_t {name}_glyph_bitmap[] = {{",
+        *bm_chunks,
+        "};",
+        "",
+        f"static const lv_font_fmt_txt_glyph_dsc_t {name}_glyph_dsc[] = {{",
+        *dsc_lines,
+        "};",
+        "",
+        *ulist_defs,
+        f"static const lv_font_fmt_txt_cmap_t {name}_cmaps[] = {{",
+        *cmap_lines,
+        "};",
+        "",
+        f"static const lv_font_fmt_txt_dsc_t {name}_dsc = {{",
+        f"    .glyph_bitmap = {name}_glyph_bitmap,",
+        f"    .glyph_dsc = {name}_glyph_dsc,",
+        f"    .cmaps = {name}_cmaps,",
+        "    .kern_dsc = NULL,",
+        "    .kern_scale = 0,",
+        f"    .cmap_num = {len(cmaps)},",
+        f"    .bpp = {bpp},",
+        "    .kern_classes = 0,",
+        "    .bitmap_format = 0,",
+        "};",
+        "",
+        f"const lv_font_t {name} = {{",
+        "#ifndef NOTE4_LVGL_FONT_SHIM",
+        "    .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,",
+        "    .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,",
+        "#endif",
+        f"    .line_height = {line_height},",
+        f"    .base_line = {base_line},",
+        "#ifndef NOTE4_LVGL_FONT_SHIM",
+        "    .subpx = LV_FONT_SUBPX_NONE,",
+        "    .underline_position = -1,",
+        "    .underline_thickness = 1,",
+        "#endif",
+        f"    .dsc = &{name}_dsc,",
+        "#ifndef NOTE4_LVGL_FONT_SHIM",
+        "    .fallback = NULL,",
+        "    .user_data = NULL,",
+        "#endif",
+        "};",
+        "",
+    ]
+    return "\n".join(lines), est_flash
 
 
-def build_ui_font(name: str, primary_ttf: str, px_size: int, line_height: int, base_line: int, cps: list[int]) -> tuple[str, int, set[int]]:
-    f_main = open_face(primary_ttf, px_size)
-    f_sym1 = open_face(NOTO_SYM1, px_size)
-    f_sym2 = open_face(NOTO_SYM2, px_size)
-    faces = [f_main, f_sym1, f_sym2]
+def build_ui_font(
+    name: str,
+    face_paths: list[str],
+    px_size: int,
+    line_height: int,
+    base_line: int,
+    cps: list[int],
+    gamma: float,
+) -> tuple[str, int, set[int]]:
+    faces = [open_face(p, px_size) for p in face_paths]
     glyphs: list[dict] = []
     covered: set[int] = set()
     for cp in cps:
-        g = rasterize_ft_mono(faces, cp)
+        g = rasterize_ft_2bpp(faces, cp, gamma)
         if g is not None:
             glyphs.append(g)
             covered.add(cp)
     for fc in faces:
         ft.FT_Done_Face(fc)
-    code, sz = emit_lvgl_font_c(name, glyphs, line_height, base_line)
+    code, sz = emit_lvgl_font_c(name, glyphs, line_height, base_line, bpp=2)
     print(f"Generated {name}: {len(glyphs)} glyphs, ~{sz / 1024:.1f} KB flash")
     return code, sz, covered
 
 
-def build_emoji_mono_font(exclude_cps: set[int]) -> tuple[str, int, set[int]]:
+def build_emoji_2bpp_font(exclude_cps: set[int]) -> tuple[str, int, set[int]]:
     codes = [int(x, 16) for x in re.findall(r"0x[0-9A-Fa-f]+", EMOJI_H.read_text())]
     src = EMOJI_C.read_text()
     m_pix = re.search(r"PIXELS\[MUSE_EMOJI_COUNT\]\[PX \* PX \* 3\] = \{(.*?)\n\};", src, re.S)
@@ -576,17 +614,16 @@ def build_emoji_mono_font(exclude_cps: set[int]) -> tuple[str, int, set[int]]:
     assert len(codes) == len(blocks)
 
     glyph_map: dict[int, dict] = {}
-    # Baseline for 16x16 emoji font: line_height=16, base_line=2 -> asc=14 (rows 0..15 => ofs_y = 14 - (min_y + bh))
     for cp, blk in zip(codes, blocks):
         vals = [int(x, 16) for x in re.findall(r"0x[0-9A-Fa-f]+", blk)]
-        grid = convert_twemoji_1bpp(cp, vals)
-        bits, bw, bh, min_x, min_y = pack_1bpp_box(grid)
+        grid = convert_twemoji_2bpp(cp, vals)
+        bits, bw, bh, min_x, min_y = pack_2bpp_box(grid)
         if bw == 0 or bh == 0:
             continue
         ofs_y = 14 - (min_y + bh)
         glyph_map[cp] = {
             "cp": cp,
-            "adv_px": 17,
+            "adv_w16": 17 * 16,
             "box_w": bw,
             "box_h": bh,
             "ofs_x": min_x,
@@ -594,7 +631,6 @@ def build_emoji_mono_font(exclude_cps: set[int]) -> tuple[str, int, set[int]]:
             "bits": bits,
         }
 
-    # Add extra symbols & pictographs from NotoSansSymbols2 / NotoSansSymbols / DejaVuSans
     f_sym2 = open_face(NOTO_SYM2, 15)
     f_sym1 = open_face(NOTO_SYM1, 15)
     f_djv = open_face(DEJAVU_REG, 15)
@@ -602,12 +638,12 @@ def build_emoji_mono_font(exclude_cps: set[int]) -> tuple[str, int, set[int]]:
     for cp in extra_cps:
         if cp in glyph_map or cp in exclude_cps:
             continue
-        g = rasterize_ft_mono([f_sym2, f_sym1, f_djv], cp)
+        g = rasterize_ft_2bpp([f_sym2, f_sym1, f_djv], cp, 0.76)
         if g is not None and g["box_w"] > 0 and g["box_h"] > 0 and g["box_w"] <= 20 and g["box_h"] <= 18:
-            # Center nicely in a 16..17px cell if wide symbol
-            adv = max(g["adv_px"], g["box_w"] + 2, 14 if cp >= 0x2600 else g["adv_px"])
-            ofs_x = max(0, (adv - g["box_w"]) // 2)
-            g["adv_px"] = min(18, adv)
+            adv_px = max((g["adv_w16"] + 8) >> 4, g["box_w"] + 2, 14 if cp >= 0x2600 else ((g["adv_w16"] + 8) >> 4))
+            adv_px = min(18, adv_px)
+            ofs_x = max(0, (adv_px - g["box_w"]) // 2)
+            g["adv_w16"] = adv_px * 16
             g["ofs_x"] = ofs_x
             glyph_map[cp] = g
 
@@ -616,44 +652,52 @@ def build_emoji_mono_font(exclude_cps: set[int]) -> tuple[str, int, set[int]]:
     ft.FT_Done_Face(f_djv)
 
     glyphs = [glyph_map[k] for k in sorted(glyph_map)]
-    code, sz = emit_lvgl_font_c("note4_font_emoji_mono_16", glyphs, 16, 2)
+    code, sz = emit_lvgl_font_c("note4_font_emoji_mono_16", glyphs, 16, 2, bpp=2)
     print(f"Generated note4_font_emoji_mono_16: {len(glyphs)} glyphs, ~{sz / 1024:.1f} KB flash")
     return code, sz, set(glyph_map.keys())
 
 
 def main() -> None:
     common_cps = expand_ranges(COMMON_RANGES)
+    title_cps = expand_ranges(TITLE_RANGES)
     hero_cps = expand_ranges(HERO_RANGES)
+    mono_cps = expand_ranges(MONO_RANGES)
+
+    reg_stack = [INTER_REG, NOTO_REG, DEJAVU_REG, NOTO_MATH, DROID_CJK, NOTO_SYM1, NOTO_SYM2]
+    med_stack = [INTER_MED, NOTO_REG, DEJAVU_REG, NOTO_MATH, DROID_CJK, NOTO_SYM1, NOTO_SYM2]
+    bold_stack = [INTER_BOLD, NOTO_BOLD, DEJAVU_BOLD, NOTO_MATH, DROID_CJK, NOTO_SYM1_BOLD, NOTO_SYM2]
+    mono_reg_stack = [MONO_REG, DEJAVU_MONO_REG]
+    mono_bold_stack = [MONO_BOLD, DEJAVU_MONO_BOLD]
 
     sections: list[str] = []
     total_bytes = 0
 
-    c14r, s14r, _ = build_ui_font("note4_font_ui_14_reg", DEJAVU_REG, 13, 16, 3, common_cps)
-    c14b, s14b, _ = build_ui_font("note4_font_ui_14_bold", DEJAVU_BOLD, 13, 16, 3, common_cps)
-    c16r, s16r, cov16 = build_ui_font("note4_font_ui_16_reg", DEJAVU_REG, 15, 19, 4, common_cps)
-    c16b, s16b, _ = build_ui_font("note4_font_ui_16_bold", DEJAVU_BOLD, 15, 19, 4, common_cps)
-    c20r, s20r, _ = build_ui_font("note4_font_ui_20_reg", DEJAVU_REG, 19, 23, 5, common_cps)
-    c20b, s20b, _ = build_ui_font("note4_font_ui_20_bold", DEJAVU_BOLD, 19, 23, 5, common_cps)
-    c28r, s28r, _ = build_ui_font("note4_font_ui_28_reg", DEJAVU_REG, 25, 31, 6, hero_cps)
-    c28b, s28b, _ = build_ui_font("note4_font_ui_28_bold", DEJAVU_BOLD, 25, 31, 6, hero_cps)
+    c14r, s14r, _ = build_ui_font("note4_font_ui_14_reg", reg_stack, 14, 17, 3, common_cps, 0.66)
+    c14b, s14b, _ = build_ui_font("note4_font_ui_14_bold", bold_stack, 14, 17, 3, title_cps, 0.78)
+    c16r, s16r, cov16 = build_ui_font("note4_font_ui_16_reg", reg_stack, 16, 20, 4, common_cps, 0.68)
+    c16b, s16b, _ = build_ui_font("note4_font_ui_16_bold", bold_stack, 16, 20, 4, common_cps, 0.78)
+    c20r, s20r, _ = build_ui_font("note4_font_ui_20_reg", med_stack, 20, 24, 5, title_cps, 0.78)
+    c20b, s20b, _ = build_ui_font("note4_font_ui_20_bold", bold_stack, 20, 24, 5, title_cps, 0.80)
+    c28r, s28r, _ = build_ui_font("note4_font_ui_28_reg", reg_stack, 27, 32, 6, hero_cps, 0.74)
+    c28b, s28b, _ = build_ui_font("note4_font_ui_28_bold", bold_stack, 27, 32, 6, hero_cps, 0.80)
+    cmr, smr, _ = build_ui_font("note4_font_mono_16_reg", mono_reg_stack, 15, 18, 3, mono_cps, 0.68)
+    cmb, smb, _ = build_ui_font("note4_font_mono_16_bold", mono_bold_stack, 15, 18, 3, mono_cps, 0.78)
 
-    # Keep Twemoji codepoints in emoji_mono_16 even if DejaVu had a small text dingbat (e.g. U+2665/U+2764/U+26A0),
-    # while skipping non-emoji punctuation/math already in cov16.
     twemoji_set = set(int(x, 16) for x in re.findall(r"0x[0-9A-Fa-f]+", EMOJI_H.read_text()))
-    c_em, s_em, cov_em = build_emoji_mono_font(cov16 - twemoji_set)
+    c_em, s_em, cov_em = build_emoji_2bpp_font(cov16 - twemoji_set)
 
     for c, s in [
         (c14r, s14r), (c14b, s14b),
         (c16r, s16r), (c16b, s16b),
         (c20r, s20r), (c20b, s20b),
         (c28r, s28r), (c28b, s28b),
+        (cmr, smr), (cmb, smb),
         (c_em, s_em),
     ]:
         sections.append(c)
         total_bytes += s
 
     all_non_ascii_16 = sorted(cp for cp in (cov16 | cov_em) if cp >= 0x80)
-    # Coalesce into [lo, hi] intervals for fast O(log N) lookup in muse_text.c!
     intervals: list[tuple[int, int]] = []
     for cp in all_non_ascii_16:
         if intervals and cp == intervals[-1][1] + 1:
@@ -661,20 +705,21 @@ def main() -> None:
         else:
             intervals.append((cp, cp))
 
+    emoji_intervals: list[tuple[int, int]] = []
+    for cp in sorted(cov_em):
+        if emoji_intervals and cp == emoji_intervals[-1][1] + 1:
+            emoji_intervals[-1] = (emoji_intervals[-1][0], cp)
+        else:
+            emoji_intervals.append((cp, cp))
+
     hdr = """/*
- * Auto-generated by tools/muse/gen_note4_ui_fonts.py
+ * Auto-generated by tools/muse/gen_note4_ui_fonts.py — DO NOT EDIT MANUALLY.
  *
- * Crisp 1-bpp (LV_FONT_GLYPH_FORMAT_A1) mono-hinted DejaVu Sans Regular/Bold
- * UI fonts (covering Latin, Vietnamese, Greek, Cyrillic, currency, math,
- * arrows, and typography) + 16x16 1-bpp monochrome emoji & symbol font for the
- * ZecTrix NOTE4 400x300 e-paper display.
- *
- * Font licenses:
- *   - Bitstream Vera / DejaVu Fonts License (freely redistributable)
- *   - SIL Open Font License 1.1 (Noto Sans Symbols)
- *   - CC-BY 4.0 (Twemoji v16.0.1 graphics via muse_font_emoji_16.c)
+ * High-Definition 2-bpp (4-Grayscale Anti-Aliased, LV_FONT_GLYPH_FORMAT_A2)
+ * Inter + Roboto Mono + Multilingual + 4-Grayscale Emoji font family for ZecTrix NOTE4.
  */
-#pragma once
+#ifndef NOTE4_UI_FONTS_H_
+#define NOTE4_UI_FONTS_H_
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -697,78 +742,77 @@ extern const lv_font_t note4_font_ui_20_reg;
 extern const lv_font_t note4_font_ui_20_bold;
 extern const lv_font_t note4_font_ui_28_reg;
 extern const lv_font_t note4_font_ui_28_bold;
+extern const lv_font_t note4_font_mono_16_reg;
+extern const lv_font_t note4_font_mono_16_bold;
 extern const lv_font_t note4_font_emoji_mono_16;
 
-/* True if cp (>= 0x80) has a native 1-bpp glyph in note4_font_ui_16_reg or note4_font_emoji_mono_16. */
 bool note4_ui_has_native_glyph(uint32_t cp);
-
-/* True if cp (>= 0x2300) has a native 1-bpp symbol/emoji glyph in note4_font_emoji_mono_16. */
 bool note4_ui_has_emoji_glyph(uint32_t cp);
 
 #ifdef __cplusplus
 }
 #endif
+
+#endif /* NOTE4_UI_FONTS_H_ */
 """
+    (OUT_DIR / "note4_ui_fonts.h").write_text(hdr)
 
-    emoji_intervals: list[tuple[int, int]] = []
-    for cp in sorted(cov_em):
-        if emoji_intervals and cp == emoji_intervals[-1][1] + 1:
-            emoji_intervals[-1] = (emoji_intervals[-1][0], cp)
-        else:
-            emoji_intervals.append((cp, cp))
+    iv_lines = [f"    {{ 0x{lo:05X}U, 0x{hi:05X}U }}," for lo, hi in intervals]
+    em_lines = [f"    {{ 0x{lo:05X}U, 0x{hi:05X}U }}," for lo, hi in emoji_intervals]
 
-    c_out: list[str] = [
+    c_body = "\n".join([
         "/*",
         " * Auto-generated by tools/muse/gen_note4_ui_fonts.py — DO NOT EDIT MANUALLY.",
+        " * Licenses: Inter (SIL OFL 1.1), Roboto Mono (Apache 2.0), Noto Sans & Symbols (SIL OFL 1.1),",
+        " * DejaVu Sans (Bitstream Vera / Arev license), Twemoji (CC-BY 4.0).",
         " */",
         '#include "note4_ui_fonts.h"',
         "",
-    ]
-    c_out.extend(sections)
-
-    c_out.append("typedef struct { uint32_t lo; uint32_t hi; } note4_cp_range_t;\n")
-    c_out.append("static const note4_cp_range_t kNote4NativeRanges[] = {")
-    for lo, hi in intervals:
-        c_out.append(f"    {{ 0x{lo:05X}U, 0x{hi:05X}U }},")
-    c_out.append("};\n")
-
-    c_out.append("static const note4_cp_range_t kNote4EmojiRanges[] = {")
-    for lo, hi in emoji_intervals:
-        c_out.append(f"    {{ 0x{lo:05X}U, 0x{hi:05X}U }},")
-    c_out.append("};\n")
-
-    c_out.append("""static bool in_ranges(const note4_cp_range_t *arr, size_t n, uint32_t cp)
-{
-    size_t lo = 0, hi = n;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (cp < arr[mid].lo) {
-            hi = mid;
-        } else if (cp > arr[mid].hi) {
-            lo = mid + 1;
-        } else {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool note4_ui_has_native_glyph(uint32_t cp)
-{
-    if (cp >= 0x20U && cp <= 0x7EU) return true;
-    return in_ranges(kNote4NativeRanges, sizeof(kNote4NativeRanges) / sizeof(kNote4NativeRanges[0]), cp);
-}
-
-bool note4_ui_has_emoji_glyph(uint32_t cp)
-{
-    return in_ranges(kNote4EmojiRanges, sizeof(kNote4EmojiRanges) / sizeof(kNote4EmojiRanges[0]), cp);
-}
-""")
-
-    (OUT_DIR / "note4_ui_fonts.h").write_text(hdr)
-    (OUT_DIR / "note4_ui_fonts.c").write_text("\n".join(c_out))
-    print(f"Total estimated flash across all 9 1-bpp fonts: {total_bytes / 1024:.1f} KB "
-          f"({len(intervals)} native intervals, {len(emoji_intervals)} emoji intervals)")
+        "#ifndef LV_ATTRIBUTE_LARGE_CONST",
+        "#define LV_ATTRIBUTE_LARGE_CONST",
+        "#endif",
+        "",
+        *sections,
+        "typedef struct { uint32_t lo; uint32_t hi; } note4_cp_range_t;",
+        "",
+        f"static const note4_cp_range_t kNote4NativeRanges[{len(intervals)}] = {{",
+        *iv_lines,
+        "};",
+        "",
+        f"static const note4_cp_range_t kNote4EmojiRanges[{len(emoji_intervals)}] = {{",
+        *em_lines,
+        "};",
+        "",
+        "static bool range_contains(const note4_cp_range_t *arr, uint32_t count, uint32_t cp)",
+        "{",
+        "    uint32_t lo = 0, hi = count;",
+        "    while (lo < hi) {",
+        "        uint32_t mid = lo + ((hi - lo) >> 1);",
+        "        if (cp < arr[mid].lo) {",
+        "            hi = mid;",
+        "        } else if (cp > arr[mid].hi) {",
+        "            lo = mid + 1;",
+        "        } else {",
+        "            return true;",
+        "        }",
+        "    }",
+        "    return false;",
+        "}",
+        "",
+        "bool note4_ui_has_native_glyph(uint32_t cp)",
+        "{",
+        "    if (cp >= 0x20U && cp <= 0x7EU) return true;",
+        f"    return range_contains(kNote4NativeRanges, {len(intervals)}U, cp);",
+        "}",
+        "",
+        "bool note4_ui_has_emoji_glyph(uint32_t cp)",
+        "{",
+        f"    return range_contains(kNote4EmojiRanges, {len(emoji_intervals)}U, cp);",
+        "}",
+        "",
+    ])
+    (OUT_DIR / "note4_ui_fonts.c").write_text(c_body)
+    print(f"Total estimated flash across all 11 2-bpp HD fonts: {total_bytes / 1024:.1f} KB")
 
 
 if __name__ == "__main__":

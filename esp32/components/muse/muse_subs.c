@@ -17,6 +17,9 @@
 /* Live call subtitles on the screen (muse_subs.h). */
 
 #include "muse_subs.h"
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include "boards/note4/note4_ui_fonts.h"
+#endif
 #include "muse_video.h"
 
 #include <math.h>
@@ -244,9 +247,9 @@ static void geometry(const muse_board_t *b)
 #endif
     int s = w < h ? w : h;
     int ring = muse_mic_ring_width(w, h);
-#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 && CONFIG_LV_FONT_MONTSERRAT_16
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     (void)s;
-    s_font = &lv_font_montserrat_16;
+    s_font = &note4_font_ui_16_reg;
 #else
 #if CONFIG_LV_FONT_MONTSERRAT_28
     s_font = s >= 360 ? &lv_font_montserrat_28 : NULL;
