@@ -105,7 +105,7 @@ class PortalTest(unittest.TestCase):
                         HERE / "portal_join_fixture.c", "-o", folder / "join"], check=True)
         subprocess.run([folder / "join"], check=True, timeout=5)
 
-    def test_phone_join_stays_after_a_keyboard_join_that_failed(self):
+    def run_keeper(self, cases):
         folder = self.exe.parent
         glue = (SRC / "muse_glue.c").read_text()
         (folder / "keeper_under_test.c").write_text("\n".join([
@@ -113,6 +113,7 @@ class PortalTest(unittest.TestCase):
             function_source(glue, "static bool load_creds("),
             function_source(glue, "static bool seen_in_scan_locked("),
             function_source(glue, "static void op_wifi_set("),
+            function_source(glue, "static void op_wifi_join("),
             function_source(glue, "static void set_fail("),
             function_source(glue, "static void reload_creds("),
             function_source(glue, "static bool save_saved("),
@@ -122,10 +123,17 @@ class PortalTest(unittest.TestCase):
                         *sanitizer_flags("-fno-sanitize-recover=all"),
                         "-I", folder, "-I", SRC.parent / "components/muse",
                         HERE / "portal_keeper_fixture.c", "-o", folder / "keeper"], check=True)
-        for case, what in ((0, "joined and saved"), (1, "not joined")):
+        for case, what in cases:
             with self.subTest(what):
                 run = subprocess.run([folder / "keeper", str(case)], capture_output=True, text=True, timeout=5)
                 self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_phone_join_stays_after_a_keyboard_join_that_failed(self):
+        self.run_keeper(((0, "joined and saved"), (1, "not joined")))
+
+    def test_saved_network_that_cant_be_read_keeps_the_connection(self):
+        self.run_keeper(((2, "the network in use tapped"), (3, "reloaded"), (4, "none saved: Wi-Fi leaves"),
+                         (5, "a fallback joined at boot, the first's password unreadable")))
 
     def test_join_arms_once_on_the_panel_for_a_finger_only(self):
         folder = self.exe.parent
@@ -187,6 +195,23 @@ class PortalTest(unittest.TestCase):
                         {"X-Muse-Setup": "stale"}, {"Transfer-Encoding": "chunked"}):
             self.http("/join", 400, b"\x01a", **headers)
         self.http("/", 200)
+
+    def test_refusal_arrives_whole_with_the_body_unread(self):
+        # Refused on its Content-Length, so its body is never read, and too long to arrive with the headers in the
+        # server's one read. The 400 still reaches the phone whole, and the connection ends normally.
+        self.start()
+        body = b"x" * 8192
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=2) as sock:
+            if hasattr(socket, "TCP_QUICKACK"):
+                # Hold back acknowledgements, as a phone on Wi-Fi does, so the reply is not all sent when it closes.
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 0)
+            sock.sendall(f"POST /join HTTP/1.1\r\nHost: {HOST}\r\nX-Muse-Setup: test\r\n"
+                         f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            reply = b""
+            while chunk := sock.recv(4096):
+                reply += chunk
+        self.assertTrue(reply.startswith(b"HTTP/1.1 400 "), reply[:40])
+        self.assertTrue(reply.endswith(b"\r\n\r\nCheck connection and details"), reply[-40:])
 
     def test_valid(self):
         for name, password in [("Coffee", ""), (" Café & <test> ", "p+ass & #123 "), ("x"*32, "a"*64)]:

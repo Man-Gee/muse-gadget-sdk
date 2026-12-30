@@ -76,9 +76,20 @@ void muse_ble_forget_all(void) { abort(); }
 void muse_chat_test(void) { abort(); }
 void muse_input_request_power_off(void) { abort(); }
 void muse_input_request_restart(void) { abort(); }
+bool muse_input_charged_hold(void) { return false; }
 void muse_link_reset_setup(void) { abort(); }
 bool muse_link_sdk_token_set(const char *s) { (void)s; abort(); }
-int muse_link_wifi_proxy_get(const char *s, network_proxy_config_t *p) { (void)s; (void)p; abort(); }
+/* The saved scenario: a network's proxy, read by its Edit page, and what was joined and forgotten. */
+static bool saved_scenario;
+static char forgotten[MUSE_SSID_MAX + 1], joined[MUSE_SSID_MAX + 1];
+void muse_link_wifi_join(const char *ssid) { if (!saved_scenario) abort(); strlcpy(joined, ssid, sizeof(joined)); }
+int muse_link_wifi_proxy_get(const char *s, network_proxy_config_t *p)
+{
+    (void)s;
+    if (!saved_scenario) abort();
+    memset(p, 0, sizeof(*p));
+    return 0;
+}
 bool muse_link_wifi_proxy_set(const char *s, const network_proxy_config_t *p) { (void)s; (void)p; abort(); }
 bool network_proxy_valid(const network_proxy_config_t *p) { (void)p; abort(); }
 void network_proxy_wipe(void *data, unsigned len) { memset(data, 0, len); }
@@ -102,7 +113,8 @@ int muse_settings_text_size(void) { return MUSE_TEXT_SMALL; }
 void muse_settings_set_text_size(int v) { (void)v; abort(); }
 bool muse_settings_speaker_on(void) { return true; }
 int muse_settings_volume(void) { return volume_setting; }
-bool muse_settings_wifi_on(void) { return false; }
+static bool wifi_on;
+bool muse_settings_wifi_on(void) { return wifi_on; }
 void muse_wifi_status(muse_wifi_status_t *out) { *out = (muse_wifi_status_t){.state=MUSE_WIFI_OFF}; }
 void muse_ble_status(muse_ble_status_t *out) { *out = (muse_ble_status_t){.state=MUSE_BLE_OFF}; }
 void muse_chat_status(muse_chat_status_t *out) { *out = (muse_chat_status_t){0}; }
@@ -117,7 +129,7 @@ muse_power_t muse_state_power(void) { return (muse_power_t){.battery_pct=-1}; }
 void muse_battery_read(muse_battery_t *out) { *out = (muse_battery_t){0}; }
 bool muse_battery_drain(const muse_battery_t *b, int *rate, int *hours) { (void)b; (void)rate; (void)hours; return false; }
 void muse_wifi_apply(void) { abort(); }
-void muse_wifi_forget(const char *ssid) { (void)ssid; abort(); }
+void muse_wifi_forget(const char *ssid) { if (!saved_scenario) abort(); strlcpy(forgotten, ssid, sizeof(forgotten)); }
 int muse_wifi_saved(muse_wifi_saved_t *out, int max)
 {
     SWEEP_ONLY();
@@ -138,6 +150,7 @@ int muse_wifi_scan_results(muse_wifi_ap_t *out, int max, uint32_t *gen)
 }
 bool muse_wifi_scanning(void) { SWEEP_ONLY(); return false; }
 void muse_state_set_asleep(bool v) { (void)v; abort(); }
+bool muse_state_sleep_unless_usb(void) { abort(); }
 void muse_ui_preview_brightness(int v) { if (!sliding && v >= 0) abort(); previewed = v; }   /* < 0: ends one */
 void muse_ui_show_face(void) { abort(); }
 bool muse_ui_text_size_applies(void) { return true; }
@@ -165,6 +178,11 @@ bool muse_settings_haptics(void) { return true; }
 void muse_settings_set_haptics(bool v) { (void)v; abort(); }
 muse_talk_mode_t muse_settings_talk_mode(void) { return MUSE_TALK_BOTH; }
 void muse_settings_set_talk_mode(muse_talk_mode_t mode) { (void)mode; abort(); }
+/* Settings > Chat: the home shows Main; opening the page fails this focused test. */
+void muse_settings_chat_session(char *out, size_t n) { if (n) out[0] = '\0'; }
+void muse_settings_side_chat(char *out, size_t n) { if (n) out[0] = '\0'; }
+bool muse_settings_set_chat_session(const char *id) { (void)id; abort(); }
+bool muse_chat_new_side_chat(char *out, size_t n) { (void)out; (void)n; abort(); }
 bool muse_settings_sleep_when_charged(void) { SWEEP_ONLY(); return true; }
 void muse_settings_set_sleep_when_charged(bool v) { (void)v; abort(); }
 /* Display > Rotation, in RAM; rotation_save: what the store answers the next save. */
@@ -752,13 +770,59 @@ int main(int argc, char **argv)
         key(14);
         assert(saves == 1 && !strcmp(saved_ssid, "2") && !strcmp(saved_pass, "2"));
         assert(s_current == s_wifi);
-    } else if (!strcmp(scenario, "secure") || !strcmp(scenario, "saved")) {
+    } else if (!strcmp(scenario, "saved")) {
+        /* A saved network joins as it's saved, from the scan or the saved list: nothing is asked or saved again. */
+        saved_scenario = true;
+        const char *name = "A network with a long name";
+        strlcpy(s_aps[0].ssid, name, sizeof(s_aps[0].ssid));
+        s_aps[0].secure = true;
+        s_saved_n = 1;
+        strlcpy(s_saved[0].ssid, name, sizeof(s_saved[0].ssid));
+        lv_event_cb_t taps[] = { on_wifi_ap, on_wifi_saved };
+        lv_obj_t *edit = lv_button_create(s_wifi);
+        lv_obj_add_event_cb(edit, on_wifi_proxy, LV_EVENT_CLICKED, (void *)(intptr_t)0);
+        for (int i = 0; i < 2; i++) {
+            lv_obj_t *tap = lv_button_create(s_wifi);
+            lv_obj_add_event_cb(tap, taps[i], LV_EVENT_CLICKED, (void *)(intptr_t)0);
+            /* With Wi-Fi off it does nothing. */
+            joined[0] = '\0';
+            wifi_on = false;
+            lv_obj_send_event(tap, LV_EVENT_CLICKED, NULL);
+            assert(!joined[0]);
+            wifi_on = true;
+            lv_obj_send_event(tap, LV_EVENT_CLICKED, NULL);
+            assert(s_current == s_wifi && !s_text && !saves && !strcmp(joined, name));
+        }
+        /* Edit: a new password, which an empty entry leaves alone. */
+        lv_obj_send_event(edit, LV_EVENT_CLICKED, NULL);
+        assert(s_current == s_proxy && !strcmp(page_title(s_proxy), "Network"));
+        tick_proxy();
+        lv_obj_update_layout(s_tile);
+        no_cut(s_proxy, "network");
+        lv_obj_t *list = page_list(s_proxy), *change = card_of(list, find_label(list, "Change password"));
+        saves = 0;
+        lv_obj_send_event(change, LV_EVENT_CLICKED, NULL);
+        check_entry();
+        assert(lv_textarea_get_password_mode(s_text_ta));
+        on_text_ready(NULL);
+        assert(s_current == s_proxy && saves == 0);
+        lv_obj_send_event(change, LV_EVENT_CLICKED, NULL);
+        lv_textarea_set_text(s_text_ta, "a new one");
+        on_text_ready(NULL);
+        assert(s_current == s_wifi && !s_proxy);
+        assert(saves == 1 && !strcmp(saved_ssid, name) && !strcmp(saved_pass, "a new one"));
+        lv_obj_send_event(edit, LV_EVENT_CLICKED, NULL);
+        list = page_list(s_proxy);
+        /* Forget takes two taps, then goes back to Wi-Fi. */
+        lv_obj_t *forget = card_of(list, find_label(list, "Forget network"));
+        lv_obj_send_event(forget, LV_EVENT_CLICKED, NULL);
+        tick_proxy();
+        assert(!forgotten[0] && !strcmp(lv_label_get_text(s_forget_lbl), "Tap again to forget"));
+        lv_obj_send_event(forget, LV_EVENT_CLICKED, NULL);
+        assert(!strcmp(forgotten, name) && s_current == s_wifi && !s_proxy);
+    } else if (!strcmp(scenario, "secure")) {
         strlcpy(s_aps[0].ssid, "A network with a long name", sizeof(s_aps[0].ssid));
         s_aps[0].secure = true;
-        if (!strcmp(scenario, "saved")) {
-            s_saved_n = 1;
-            strlcpy(s_saved[0].ssid, s_aps[0].ssid, sizeof(s_saved[0].ssid));
-        }
         lv_obj_t *ap = lv_button_create(s_wifi);
         lv_obj_add_event_cb(ap, on_wifi_ap, LV_EVENT_CLICKED, (void *)(intptr_t)0);
         lv_obj_send_event(ap, LV_EVENT_CLICKED, NULL);

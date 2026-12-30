@@ -259,6 +259,25 @@ int main(void) {{
         ])[0])["params"]
         self.assertEqual((params["device_family"], params["model_id"]), ("acme", "acme-lamp"))
 
+    def test_voice_configure_only_where_there_is_a_speaker(self) -> None:
+        # voice.configure sets the speaker volume: a voice board with a speaker offers it, a microphone-only one
+        # (the ESP32-S3 N16R8 + INMP441) doesn't, so Muse never sets a volume that nothing plays at.
+        model = ['-DCONFIG_MUSE_DEVICE_MODEL_ID="acme-lamp"', '-DCONFIG_MUSE_DEVICE_MODEL_NAME="Acme Lamp"']
+        for speaker in (True, False):
+            with self.subTest(speaker=speaker):
+                defines = ["-DCONFIG_HOMEHUB_VOICE=1", *model]
+                if speaker:
+                    defines.append("-DCONFIG_HOMEHUB_VOICE_SPEAKER=1")
+                for line in self.registrations(defines):
+                    self.assertEqual("voice.configure" in json.loads(line)["params"]["commands_v2"], speaker)
+        # Every voice board but the microphone-only one has a speaker, and only then does Link answer it.
+        option = KCONFIG[KCONFIG.index("config HOMEHUB_VOICE_SPEAKER\n"):]
+        option = option[:option.index("help")]
+        self.assertIn("default y if HOMEHUB_VOICE && !HOMEHUB_VOICE_BOARD_ESP32_S3_N16R8_INMP441", option)
+        app = (ROOT / "main" / "app.c").read_text()
+        self.assertRegex(app, r'#if CONFIG_HOMEHUB_VOICE_SPEAKER\n\s+if \(strcmp\(command, "voice\.configure"\) == 0\)')
+        self.assertNotRegex(app, r'#if CONFIG_HOMEHUB_VOICE\n\s+if \(strcmp\(command, "voice\.configure"\) == 0\)')
+
     def test_register_fits_its_buffer_in_the_largest_builds(self) -> None:
         # The richest option sets a board can build with, plus the opt-in BLE
         # commands and the tunnel, at the largest values the build
@@ -270,7 +289,8 @@ int main(void) {{
             "e-paper status screen": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS", "CONFIG_HOMEHUB_RETERMINAL_SHT4X"],
             "SenseCAP Indicator": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS", "CONFIG_HOMEHUB_SENSECAP_SENSORS"],
             "four-colour e-paper": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS", "CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_EPD154G",
-                                    "CONFIG_HOMEHUB_WAVESHARE_154G_SHTC3", "CONFIG_HOMEHUB_VOICE"],
+                                    "CONFIG_HOMEHUB_WAVESHARE_154G_SHTC3", "CONFIG_HOMEHUB_VOICE",
+                                    "CONFIG_HOMEHUB_VOICE_SPEAKER"],
             "OLIGHKER four-ink e-paper": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                         "CONFIG_HOMEHUB_LED_BACKEND_OLIGHKER_AIO_01_EPD420_4C"],
             "full UI": ["CONFIG_HOMEHUB_LED_BACKEND_MUSE", "CONFIG_HOMEHUB_DISPLAY_COMMANDS",
@@ -279,7 +299,7 @@ int main(void) {{
                                    "CONFIG_MUSE_P4_CSI_CAMERA"],
             "full UI, WG1200": ["CONFIG_HOMEHUB_LED_BACKEND_MUSE", "CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                 "CONFIG_MUSE_BOARD_WXM_WG1200"],
-            "voice": ["CONFIG_HOMEHUB_VOICE"],
+            "voice": ["CONFIG_HOMEHUB_VOICE", "CONFIG_HOMEHUB_VOICE_SPEAKER"],
             "reTerminal E1001": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                  "CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179"],
             "reTerminal E1003": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS",
@@ -323,6 +343,42 @@ int main(void) {{
                 print(f"link.register, {profile}: {size} of {REGISTER_LIMIT} bytes")
                 # cJSON_PrintPreallocated asks for 5 bytes beyond the output.
                 self.assertLessEqual(size + 5, REGISTER_LIMIT)
+
+    def test_register_fits_on_the_stack_chan_with_its_commands(self) -> None:
+        # The Stack-Chan's profile with stackchan.look, stackchan.gesture and stackchan.lights, at the largest
+        # values the build accepts, and with every other command a Stack-Chan can build with: sound.play (on by
+        # default), the avatar face's face.set and the wake word's wakeword.disable (both opt-in). Kconfig keeps
+        # them apart from the apps, which with them wouldn't fit.
+        kconfig = (ROOT / "components/muse/Kconfig").read_text()
+        option = kconfig[kconfig.index("config MUSE_STACKCHAN_COMMANDS"):]
+        self.assertIn("depends on MUSE_BOARD_M5STACK_STACKCHAN && !MUSE_WASM_APPS", option.split("help")[0])
+        model_id, model_name = "z" * 64, "~" * 128
+        common = ["-DCONFIG_HOMEHUB_TUNNEL=1", "-DCONFIG_HOMEHUB_NET_FORWARD=1", "-DCONFIG_HOMEHUB_LED_BACKEND_MUSE=1",
+                  "-DCONFIG_HOMEHUB_DISPLAY_COMMANDS=1", "-DCONFIG_MUSE_STACKCHAN_COMMANDS=1",
+                  "-DCONFIG_MUSE_SOUND_PLAY=1", "-DCONFIG_MUSE_AVATAR_FACE=1", "-DCONFIG_MUSE_WAKEWORD_ENABLE=1",
+                  f'-DCONFIG_MUSE_DEVICE_MODEL_ID="{model_id}"', f'-DCONFIG_MUSE_DEVICE_MODEL_NAME="{model_name}"']
+        lines = self.registrations(common, "n" * 31, "d" * 31, ssid='\\"' * 32)
+        for line in lines:
+            commands = json.loads(line)["params"]["commands_v2"]
+            self.assertLessEqual({"sound.play", "face.set", "wakeword.disable"}, set(commands))
+            look, gesture, lights = (commands[name] for name in
+                                     ("stackchan.look", "stackchan.gesture", "stackchan.lights"))
+
+            def types(command):
+                return {name: param["type"]
+                        for name, param in (*command["required"].items(), *command["optional"].items())}
+            self.assertEqual(types(look), dict.fromkeys(("yaw", "pitch", "hold_s", "move_ms"), "integer"))
+            self.assertEqual(set(look["required"]), set())
+            self.assertEqual(types(gesture), {"name": "string", "count": "integer"})
+            self.assertEqual(set(gesture["required"]), {"name"})
+            self.assertEqual(types(lights), dict.fromkeys(("r", "g", "b", "hold_s"), "integer"))
+            self.assertEqual(set(lights["required"]), {"r", "g", "b"})
+        size = max(len(line) for line in lines)
+        print(f"link.register, Stack-Chan: {size} of {REGISTER_LIMIT} bytes")
+        self.assertLessEqual(size + 5, REGISTER_LIMIT)
+        # Without the option, none of them.
+        for line in self.registrations([d for d in common if "STACKCHAN" not in d]):
+            self.assertFalse(any(name.startswith("stackchan.") for name in json.loads(line)["params"]["commands_v2"]))
 
     def test_register_fits_with_webassembly_apps(self) -> None:
         # Apps add their app.* commands, and sound.play its own; Kconfig keeps

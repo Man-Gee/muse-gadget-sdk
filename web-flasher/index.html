@@ -155,12 +155,14 @@ limitations under the License.
       <div class="lang" role="group" aria-label="Language" data-i18n-label="lang.label">
         <button type="button" data-lang="en" lang="en" aria-pressed="true">EN</button>
         <button type="button" data-lang="ja" lang="ja" aria-pressed="false">日本語</button>
+        <button type="button" data-lang="pt-BR" lang="pt-BR" aria-pressed="false">PT</button>
       </div>
     </header>
     <p class="lede" data-i18n="page.lede">Flash the open source Muse Gadget firmware onto your ESP32 board, straight from Chrome or Edge on a desktop computer.</p>
     <noscript>
       <p class="warning" lang="en">The web flasher needs JavaScript. Turn it on and use Chrome or Edge on a desktop computer.</p>
       <p class="warning" lang="ja">このWebフラッシャーにはJavaScriptが必要です。JavaScriptを有効にし、PCのChromeまたはEdgeをご利用ください。</p>
+      <p class="warning" lang="pt-BR">O gravador web precisa de JavaScript. Ative-o e use o Chrome ou o Edge no computador.</p>
     </noscript>
 
     <section class="card step" id="step-token">
@@ -202,6 +204,16 @@ limitations under the License.
           <input type="checkbox" id="all-ports"> <span data-i18n="install.allPorts">Show all serial ports, not just this board's USB device</span>
         </label>
         <p id="token-warning" class="warning" hidden data-i18n="install.noToken">You haven't entered your SDK token yet. You can install without it, but the gadget can't pair until it has one.</p>
+        <div id="backup-panel" hidden>
+          <label class="checkbox"><input type="checkbox" id="backup-opt">
+            <span data-i18n="backup.label">Back up flash before installing</span>
+          </label>
+          <div id="backup-choice" hidden>
+            <p class="note" data-i18n="backup.note">Choose a private folder outside synced folders. The backup goes into a new file there; no file already in it is replaced. It may contain passwords, pairing keys and recordings. Two full reads can take several minutes. Restore requires separate tools.</p>
+            <button class="button" id="backup-pick" type="button" data-i18n="backup.pick">Choose folder</button>
+            <p id="backup-status" class="status" role="status"></p>
+          </div>
+        </div>
         <div class="install-row">
           <esp-web-install-button id="install">
             <button slot="activate" class="button" id="install-activate" data-i18n="install.button" disabled>Connect &amp; install</button>

@@ -25,7 +25,8 @@ command.
 
 > **Note:** Built by hackers, for hackers, just for fun. Proceed at your own
 > risk! Muse gets the same access to the machine as the account you install it
-> for.
+> for. By default, it can run commands and read, write or delete files
+> without asking you each time.
 
 ## What you need
 
@@ -64,6 +65,11 @@ The installer checks your system, installs what it needs into
 your account, it asks, and tells you if that account can use sudo. Then it
 opens Bluetooth pairing, turning Bluetooth on first if it's soft-blocked
 (`rfkill`).
+
+Use `--no-bluez-config` on each install or update to leave BlueZ's GATT
+ExchangeMTU and battery plugin settings alone. This can affect pairing with
+Android or iOS. The installer still enables Bluetooth. Add `--no-pair` to
+skip pairing as well. Neither flag undoes changes from a previous install.
 
 ### Behind a proxy
 
@@ -125,7 +131,7 @@ an active man-in-the-middle attack. Set it up on a network you trust.
 |---|---|
 | `system.run` | Runs a shell command and returns its output and exit code |
 | `file.read` | Reads a file, 64 KB at a time |
-| `file.write` | Writes a file, 64 KB at a time, replacing it only when complete |
+| `file.write` | Writes a file, 64 KB at a time, replacing it only when complete. A write in progress doesn't survive a service restart, or being one of more than 64 at once: it starts again at offset 0 |
 | `device.health` | Reports uptime, load, memory, disk and temperature |
 
 Commands run as the account you installed for, with exactly that account's
@@ -192,6 +198,23 @@ python -m pip install 'musegadget[voice]'
 musegadget voice-call --vm-id YOUR_VM_ID --live
 ```
 
+On a slow board whose sound server takes audio in uneven bursts (PipeWire
+resampling on a small ARM board, for example), two environment variables tune
+live audio. `MUSEGADGET_PA_LATENCY` sets PortAudio's stream latency in seconds,
+0.001 to 1 (try 0.2); unset keeps PortAudio's default.
+`MUSEGADGET_PLAYBACK_QUEUE_FRAMES` sets how many 40 ms frames of reply audio
+wait for the speaker, 8 (the default) to 125 (5 seconds). A value outside its
+range, or not a number, keeps the default. The half-duplex mic gate and the
+end-of-call drain wait out the output latency PortAudio reports, so a larger
+latency doesn't cut off the end of a reply or reopen the mic while it plays,
+and the mic gate also waits out the input latency, so the microphone's late
+capture of the reply doesn't go to Muse as your speech.
+
+When live audio closes, a warning reports any input overflow or output
+underflow flagged by PortAudio. These are counts of affected callbacks.
+If they accompany missing microphone audio or speaker crackle, compare
+another run with a higher `MUSEGADGET_PA_LATENCY`.
+
 Half duplex is the default: microphone input is gated during audible playback
 and a short settling tail. Silent media does not mute the mic or extend idle
 life. `--full-duplex` disables this echo protection; use headphones or your own
@@ -226,10 +249,16 @@ and still pass through. The muted time includes already silent frames that
 the threshold replaced. It cannot tell you how much speech was lost.
 Both durations exclude discarded input and the silence generated after EOF.
 
+The separate input gate duration counts source samples the client discarded
+before sending, for example during a hold or half-duplex playback, including
+frames invalidated while waiting to send. A paused WAV does not count as
+discarded audio. This is not a measure of speech, device capture overruns
+or suppression on the server.
+
 In Python, `VoiceCall(..., collect_mic_stats=True)` makes the same counters
 available as `call.mic_stats` (otherwise `None`). Read `sent_seconds`,
-`muted_seconds`, `muted_fraction` (0 to 1, zero before any input is sent)
-and `below_threshold_frames`. The counters stay local and retain no audio.
+`muted_seconds`, `muted_fraction` (0 to 1, zero before any input is sent),
+`below_threshold_frames` and `gated_seconds`. The counters stay local and retain no audio.
 
 With `VoiceCall(..., on_event=callback)`, the callback receives
 `InputSuppressed()` once when the server explicitly suppresses the current
@@ -266,7 +295,7 @@ on the admitted call's realtime response stream. The item's `call_id` is a
 **control ID**, not the voice call ID; the dedicated stream provides the call
 boundary. Stops are terminal and processed once, and cleanup ignores subsequent
 records. On a stop or remote EOF the client drains queued speech for at most 5.2
-seconds, then explicitly ends the call. Without that server support, use
+seconds, plus the sound device's own output latency, then explicitly ends the call. Without that server support, use
 explicit hang-up or the client idle timer. The SDK adds no server events or
 permissions itself.
 

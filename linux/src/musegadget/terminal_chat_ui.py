@@ -23,12 +23,14 @@ import unicodedata
 
 
 def _width(char):
-    if unicodedata.combining(char):
+    # Nonspacing and enclosing marks (including variation selectors) can
+    # have combining class zero while occupying no terminal cell.
+    if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me"):
         return 0
     return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
 
 
-def _wrap_positions(text, width):
+def _wrap_positions(text, width, *, editing=False):
     """Yield (source offset, line) with word breaks measured in terminal cells."""
     width = max(1, width)
     start = 0
@@ -53,6 +55,10 @@ def _wrap_positions(text, width):
                 following = split
                 while following < len(text) and text[following] == " ":
                     following += 1
+                    if editing:
+                        # Only the first space becomes the line break. Each
+                        # additional space needs its own cursor position.
+                        break
             elif end == start:
                 # A wide glyph cannot fit in a one-cell terminal. Consume it
                 # without asking curses to draw outside the available cells.
@@ -63,9 +69,26 @@ def _wrap_positions(text, width):
         yield len(text), ""
 
 
+def _expand_tabs(text):
+    """Use four-cell tab stops relative to the start of each logical line."""
+    if "\t" not in text:
+        return text
+    parts = []
+    column = 0
+    for char in text:
+        if char == "\t":
+            spaces = 4 - column % 4
+            parts.append(" " * spaces)
+            column += spaces
+        else:
+            parts.append(char)
+            column = 0 if char in "\r\n" else column + _width(char)
+    return "".join(parts)
+
+
 def _wrap(text, width):
     """Wrap whole words by terminal cells, preserving explicit newlines."""
-    for _, line in _wrap_positions(text.expandtabs(4), width):
+    for _, line in _wrap_positions(_expand_tabs(text), width):
         yield line
 
 
@@ -77,7 +100,7 @@ class PlainDisplay:
         self.at_start = True
         self.interrupted = False
 
-    def write(self, text):
+    def write(self, text, *, persist=True):
         self._write(text)
         # A later reply chunk must not continue unlabeled after this line.
         self.interrupted = True
@@ -156,13 +179,14 @@ class TerminalDisplay:
             self.close()
             raise
 
-    def write(self, text):
+    def write(self, text, *, persist=True):
         text = text.strip()
         if text:
             self.entries.append((None, text))
-            # Preserve exceptional exit notices after the full-screen view closes.
-            self.notice.append(text)
-            self.notice = self.notice[-8:]
+            if persist:
+                # Preserve exceptional exit notices when the terminal closes.
+                self.notice.append(text)
+                self.notice = self.notice[-8:]
         self.dirty = True
         self.draw()
 
@@ -203,19 +227,21 @@ class TerminalDisplay:
         width = max(1, columns - 1)
         indent = 6 if width > 6 else 0
         input_width = width - indent
-        draft_lines = list(_wrap_positions(self.draft, input_width))
+        draft_lines = list(_wrap_positions(self.draft, input_width, editing=True))
         cursor_line = 0
         for i, (offset, _) in enumerate(draft_lines):
             if offset <= self.cursor:
                 cursor_line = i
         offset, line = draft_lines[cursor_line]
         cursor_cells = sum(_width(c) for c in line[:self.cursor - offset])
-        # Reserve a cell for the insertion cursor after a completely full row.
+        # At the end of a full draft, start a new row. Before a wrapping
+        # space, use the spare column so Right moves to the next row.
         if cursor_cells >= input_width:
             if cursor_line == len(draft_lines) - 1:
-                draft_lines.append((self.cursor, ""))
-            cursor_line += 1
-            cursor_cells = 0
+                draft_lines.append((len(self.draft), ""))
+            if self.cursor == len(self.draft):
+                cursor_line += 1
+                cursor_cells = 0
         input_height = min(len(draft_lines), max(1, rows - 2))
         input_start = min(max(0, cursor_line - input_height + 1),
                           len(draft_lines) - input_height)
@@ -261,10 +287,23 @@ class TerminalDisplay:
                 put(row, line)
         try:
             self.screen.move(input_row + cursor_line - input_start,
-                             min(width - 1, indent + cursor_cells))
+                             min(columns - 1, indent + cursor_cells))
             self.screen.refresh()
         except curses.error:
             pass
+
+    # Editing must not leave a zero-width mark attached to a different base.
+    def _previous_cell(self):
+        pos = max(0, self.cursor - 1)
+        while pos > 0 and not _width(self.draft[pos]):
+            pos -= 1
+        return pos
+
+    def _next_cell(self):
+        pos = min(len(self.draft), self.cursor + 1)
+        while pos < len(self.draft) and not _width(self.draft[pos]):
+            pos += 1
+        return pos
 
     async def readline(self, limit):
         while True:
@@ -285,14 +324,15 @@ class TerminalDisplay:
                 return b"/quit\n"
             if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 if self.cursor:
-                    self.draft = self.draft[:self.cursor - 1] + self.draft[self.cursor:]
-                    self.cursor -= 1
+                    start = self._previous_cell()
+                    self.draft = self.draft[:start] + self.draft[self.cursor:]
+                    self.cursor = start
             elif key == curses.KEY_DC:
-                self.draft = self.draft[:self.cursor] + self.draft[self.cursor + 1:]
+                self.draft = self.draft[:self.cursor] + self.draft[self._next_cell():]
             elif key == curses.KEY_LEFT:
-                self.cursor = max(0, self.cursor - 1)
+                self.cursor = self._previous_cell()
             elif key == curses.KEY_RIGHT:
-                self.cursor = min(len(self.draft), self.cursor + 1)
+                self.cursor = self._next_cell()
             elif key in (curses.KEY_HOME, "\x01"):
                 self.cursor = 0
             elif key in (curses.KEY_END, "\x05"):
@@ -317,7 +357,7 @@ class TerminalDisplay:
                     self.status("Message exceeds 64 KiB; shorten it before sending")
                     continue
                 self.draft = self.draft[:self.cursor] + key + self.draft[self.cursor:]
-                self.cursor += 1
+                self.cursor = self._next_cell()
 
     def close(self):
         if self.screen is not None:

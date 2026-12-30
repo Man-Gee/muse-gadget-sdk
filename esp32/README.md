@@ -220,18 +220,30 @@ outages, which Muse reads with `device.health`. After a silent drop, the device
 checks the internet by opening a TCP connection to 1.1.1.1 (then 8.8.8.8) on
 port 443; it sends no data.
 
+## Automatic display orientation
+
+On the Waveshare S3-175C and S3-18 (upright and upside down only), enable
+`CONFIG_MUSE_MOTION_GESTURES` and `CONFIG_MUSE_SCREEN_ROTATION` in a build
+without video for **Display → Orientation**. Auto waits for half a second of stable tilt. Hold the screen
+upright and tap **Set upright** to calibrate. A fixed angle stops automatic
+rotation. The button hints follow the physical buttons. Lift to wake and
+face-down quiet remain separate settings. On the 1.75C, **Upright** is the
+board held with both keys on the right, PWR above BOOT, and Auto reads that
+way up before any calibration.
+
 ## Wi-Fi setup from a phone
 
-On the Waveshare S3-18, builds with `CONFIG_MUSE_WIFI_PORTAL=y` can
+On the Waveshare S3-18, S3-175 and S3-175C, builds with `CONFIG_MUSE_WIFI_PORTAL=y` can
 [add Wi-Fi from a phone](docs/wifi-portal.md) using a temporary hotspot.
 Confirm the network name on the gadget before joining. The on-screen
 keyboard remains available.
 
 ## Per-network proxy
 
-For Wi-Fi networks that require a proxy, open **Settings → Wi-Fi → Configure
-Proxy** beneath the saved network. Select **Off**, **Manual: HTTP CONNECT** or
-**Manual: SOCKS5**, enter the server and port, optionally enter a username and
+For Wi-Fi networks that require a proxy, open **Settings → Wi-Fi → Edit** beneath
+the saved network (**Configure Proxy** on the e-paper UI) and tap **Configure
+Proxy** to select **Off**, **Manual: HTTP CONNECT** or
+**Manual: SOCKS5**. Enter the server and port, optionally enter a username and
 password, then tap **Save**. The device confirms the NVS write and reconnects
 when editing the active network. Other remembered networks keep their own
 settings. Proxy servers are host names or unbracketed IP literals (127 bytes
@@ -316,6 +328,7 @@ board's 12-LED ring, which the XVF3800 drives over I2C.
 | ESP32-C5 DevKitC-1 | Status light and button | `idf.py build` |
 | ESP32-C6 devkit without PSRAM | Status light and button | `tools/board.sh c6-nopsram build` |
 | Espressif ESP32-S3-DevKitC-1 | Status light and button | `tools/board.sh espressif-s3-devkitc-1 build` |
+| ESP32-S3 N16R8 dev board + INMP441 | Status light, push-to-talk voice notes (no speaker), opt-in "Hey Muse" wake word | `tools/board.sh esp32-s3-n16r8-inmp441 build` |
 | ideaspark ESP32 with 1.9" display | Status on screen, images | `tools/board.sh ideaspark build` |
 | [OLIGHKER-ESP32-AIO-01-EPD420-4C-MUSE](devices/olighker-esp32-aio-01-epd420-4c-muse.md) | Four-color e-paper status and images | `tools/board.sh olighker-esp32-aio-01-epd420-4c-muse build` |
 | Waveshare ESP32-C6-LCD-1.47 | Status on screen, images | `tools/board.sh waveshare-c6-lcd-147 build` |
@@ -358,6 +371,7 @@ board's 12-LED ring, which the XVF3800 drives over I2C.
 | M5Stack Cardputer ADV (experimental) | UI, GO/Space push-to-talk with text replies, Esc/Enter/arrow menu controls | `tools/muse/board.sh build cardputer-adv` |
 | M5Stack Cardputer v1.1 (experimental) | UI, GO/Space push-to-talk with text replies, Esc/Enter/arrow menu controls | `tools/muse/board.sh build cardputer-v11` |
 | M5Stack AtomS3 + Atomic Voice Base (experimental) | UI, front-button push-to-talk, voice notes with text replies | `tools/muse/board.sh build atoms3` |
+| M5Stack Atom VoiceS3R | Headless UI, front-button live calls and voice notes | `tools/muse/board.sh build voices3r` |
 | M5Stack StickS3 | UI, push-to-talk, two-button menu, images | see [`AGENTS.md`](AGENTS.md#boards-with-the-full-ui-by-hand) |
 | M5Stack StopWatch | UI, push-to-talk, settings, images | see [`AGENTS.md`](AGENTS.md#boards-with-the-full-ui-by-hand) |
 | M5Stack TriviaPOD (experimental) | UI, touch, push-to-talk, settings; sleep, wake and battery unverified | `tools/muse/board.sh build triviapod` |
@@ -379,11 +393,13 @@ board's 12-LED ring, which the XVF3800 drives over I2C.
 | LilyGO T-Embed CC1101 | UI, rotary encoder menu, knob push-to-talk, side button, PDM mic and MAX98357A speaker | `tools/muse/board.sh build tembed-cc1101` |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 | 3.5 inch touch UI, push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/waveshare-p4-lcd35.md) |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3 (experimental) | 4.3 inch touch UI, push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/waveshare-p4-lcd43.md) |
+| M5Stack Tab5 (experimental) | 5 inch touch UI in landscape, screen push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/m5stack-tab5.md) |
 | SpotPear ESP32-AI-1.28 v1.0 (experimental) | Round UI, BOOT push-to-talk, MAX98357A speaker and NP0557 mic | `tools/muse/board.sh build spotpear` |
 | VIEWE SmartRing-Plus | UI, round touch, on-screen mic, settings, images | `tools/muse/board.sh build smartring-plus` |
 | M5Stack StickC Plus2 | UI, push-to-talk, two-button menu, images | see [`AGENTS.md`](AGENTS.md#boards-with-the-full-ui-by-hand) |
 | Elecrow CrowPanel Advance 4.3 V1.3 | UI, touch, BOOT push-to-talk, settings, speaker and mic, images | `tools/muse/board.sh build crowpanel-43` |
 | M5Stack Core2 (v1.0) | UI, push-to-talk on the touch strip, touch menu, images | `tools/muse/board.sh build core2` |
+| M5Stack Core2 (v1.1) | UI, push-to-talk on the touch strip, touch menu, images | `tools/muse/board.sh build core2-v11` |
 | Freenove FNK0104B | UI, touch, BOOT push-to-talk, settings, images | `tools/muse/board.sh build fnk0104b` |
 | VN ESP32-S3 1.83-inch NV3023 | UI, BOOT push-to-talk, Vol+/Vol- menu, images | `tools/muse/board.sh build vn183` |
 | FoloToy AI Passport (experimental) | UI, push-to-talk with text replies, three-button menu | `tools/muse/board.sh build ai-passport` |
@@ -397,6 +413,12 @@ board's 12-LED ring, which the XVF3800 drives over I2C.
 
 See [`devices/`](devices) for each board's hardware, features, and product
 page.
+
+On the Waveshare ESP32-S3-Touch-AMOLED-1.8, you can enable
+`CONFIG_MUSE_MOTION_GESTURES` in `idf.py menuconfig` and rebuild. The sensor
+orientation was checked on V2. Under **Settings > Auto-sleep**, turn on
+lift to wake or face-down quiet as needed. Both start off. Polling the
+accelerometer uses extra power. Lift wakes a sleeping display only.
 
 `tools/board.sh BOARD [build|flash|monitor|flash-monitor] [PORT]` builds each
 board in its own `build-<board>` directory with the right chip and settings.
@@ -478,7 +500,7 @@ To let Muse run a small app of its own on a board's screen,
 build it with `MUSE_APPS=1 tools/muse/board.sh build <board>`: Muse writes a
 WebAssembly app on its VM, and the board's `app.run` command loads it and runs
 it in place of the face, with LVGL widgets, the buttons and touch, the chat
-and the board's sensors (apps API 1.3, [`components/muse_apps/sdk/api/`](components/muse_apps/sdk/api/README.md),
+and the board's sensors (apps API 1.5, [`components/muse_apps/sdk/api/`](components/muse_apps/sdk/api/README.md),
 or LVGL 9.6's own API, [`LVGL.md`](components/muse_apps/sdk/LVGL.md)).
 `app.install` keeps an app on the board, for its launcher (Apps, in Settings).
 [`components/muse_apps/sdk/README.md`](components/muse_apps/sdk/README.md) shows how to write one and how to ask Muse
@@ -492,8 +514,9 @@ keyboard input, and can render scripted screenshots without a display server.
 On full-size LVGL displays at least 400 pixels wide, turning the speaker off
 shows replies in the original pixel caption font at twice its normal size
 (always on such boards without a speaker; not on boards with rim controls,
-such as the StopWatch). The text is centred beneath the smaller avatar;
-turning the speaker back on restores the compact captions. Live-call captions keep the latest whole words
+such as the StopWatch). The text is centred beneath the smaller avatar (a
+call's captions start just under it and fill downward); turning the speaker
+back on restores the compact captions. Live-call captions keep the latest whole words
 visible when the larger text fills the reading area.
 
 On PSRAM boards with the LVGL touchscreen UI, Muse's text-option questions
@@ -514,6 +537,16 @@ include it. While listening, the microphone stays powered when the screen
 sleeps, so battery life is much shorter.
 [`components/muse_wakeword/README.md`](components/muse_wakeword/README.md)
 has the details and costs.
+
+Muse answers a voice note in text, so a wake-word note gets captions in
+silence. To have Muse answer aloud, add `MUSE_CALLS=1`
+(`MUSE_WAKEWORD=1 MUSE_CALLS=1 tools/muse/board.sh build|flash <board>`): the
+build adds live voice calls and "Hey Muse" starts a hands-free call, in which
+Muse speaks, in place of a note. The call starts at the wake rather than once
+speech follows it, so a false wake streams the microphone to Muse until the
+call ends: after the idle limit in a quiet room, up to the length limit while
+speech keeps it going. Turning listening off hangs the call up. It's off in
+every board overlay.
 
 On the screenless reSpeaker XVF3800 the profile compiles the wake word in,
 and listening is turned on over USB: the web flasher's Device settings, or
@@ -561,6 +594,10 @@ offered on boards with the full UI and PSRAM and on the Voice PE, reSpeaker
 Lite and reSpeaker XVF3800. The DevKitC-1 and other boards without a mic and
 speaker don't have it, and builds without it don't change. With it on:
 
+- **Classic Muse face on touchscreens** — enable `CONFIG_MUSE_TAP_TO_INTERRUPT`
+  with live calls to tap Muse during a hands-free reply. Playback stops and
+  the call stays open. A volume swipe or a long press won't interrupt.
+  The option starts off and leaves push-to-talk calls unchanged.
 - **StopWatch:** hold yellow to talk or interrupt playback; release to let Muse
   answer without ending the call. A capture tail of up to 120 ms preserves the
   last syllable. Tap blue to hang up. Yellow is the talk button and blue the
@@ -643,8 +680,9 @@ overlay can be loaded after the Muse and board overlays.
 Press the talk button once to record, release it and speak, then press again
 to send. Releasing the first press does not send the note. A press that wakes
 the display only wakes it. A note shorter than 500 ms isn't sent ("Record a
-longer note"), and the normal 15-second limit still applies. While a note
-records, the other buttons don't open the menu or sleep the screen. Replies
+longer note"), and the normal 15-second limit still applies. A power-off
+ends the note as it starts, as a press would. While a note records, the
+other buttons don't open the menu or sleep the screen. Replies
 use the existing text-caption path. This option does not add TTS or
 enable live voice calls, and is off by default for every board. It isn't
 available on the SenseCAP Watcher (a short wheel click sleeps) or on
@@ -713,7 +751,6 @@ their upstream licenses:
 
 - [`components/minimp3/include/minimp3.h`](components/minimp3), the MP3
   decoder, is CC0-1.0. See [`components/minimp3/LICENSE`](components/minimp3/LICENSE).
-  One table row is ours: [`components/minimp3/README.md`](components/minimp3/README.md) says which.
 - [`components/muse/muse_icons_gen.h`](components/muse/muse_icons_gen.h), the
   Muse Gadgets standard icons (Call, Speaker, mic and the rest), are Google's
   Material Icons glyphs, Apache-2.0, generated from the Material Icons set.
@@ -805,7 +842,7 @@ their upstream licenses:
   button-menu fonts, are subsets of GNU Unifont (SIL OFL 1.1, or GPL-2.0+ with
   the font embedding exception; see
   [`LICENSE-unifont.txt`](components/muse/fonts/LICENSE-unifont.txt)), Noto
-  Sans SC (SIL OFL 1.1; see
+  Sans SC, Noto Sans TC and Noto Sans KR (SIL OFL 1.1; see
   [`LICENSE-noto-cjk.txt`](components/muse/fonts/LICENSE-noto-cjk.txt)) and
   Montserrat Medium (SIL OFL 1.1), and its `fonts/type/` subsets of Montserrat
   Medium and SemiBold (SIL OFL 1.1; see

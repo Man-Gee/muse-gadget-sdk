@@ -434,7 +434,11 @@ static const muse_lang_entry_t MENU[] = {
     { "Other network", "Outra rede" },
     { "Network name", "Nome da rede" },
     { "Saved networks", "Redes salvas" },
-    { "Tap to forget", "Toque para esquecer" },
+    { "Tap again to forget", "Toque de novo para esquecer" },
+    { "Forget network", "Esquecer rede" },
+    { "Change password", "Mudar senha" },
+    { "New password", "Nova senha" },
+    { "Edit", "Editar" },
     { "Hidden", "Oculta" },
     { "saved", "salva" },
     { "secured", "protegida" },
@@ -446,7 +450,7 @@ static const muse_lang_entry_t MENU[] = {
     { LV_SYMBOL_REFRESH "  Scan for networks", LV_SYMBOL_REFRESH "  Procurar redes" },
     { "Other network...", "Outra rede..." },
     { "MAC address", "Endereço MAC" },
-    { "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one twice to forget it.", "O Muse lembra até 8 redes e entra na de sinal mais forte. Toque duas vezes numa rede salva para esquecê-la." },
+    { "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one to join it now; Edit changes its password or forgets it.", "O Muse lembra até 8 redes e entra na de sinal mais forte. Toque numa rede salva para entrar nela agora; Editar muda a senha ou a esquece." },
     { "Wi-Fi is off", "Wi-Fi desligado" },
     { "No saved networks. Scan and pick one.", "Nenhuma rede salva. Procure e escolha uma." },
     { "Joining %s\n%s", "Entrando em %s\n%s" },
@@ -455,7 +459,7 @@ static const muse_lang_entry_t MENU[] = {
     { "No saved network nearby\nLooking again within a minute", "Nenhuma rede salva por perto\nProcurando de novo em até 1 minuto" },
     { "Couldn't join %s\n%s", "Não deu para entrar em %s\n%s" },
     { "Scanning...", "Procurando..." },
-    { "PROXY", "PROXY" },
+    { "Network", "Rede" },
     { "Configure Proxy", "Configurar proxy" },
     { "Port", "Porta" },
     { "Username", "Usuário" },
@@ -503,6 +507,8 @@ static const muse_lang_entry_t MENU[] = {
     { "Mic level", "Nível do mic" },
     { "Talk at arm's length: the bar should reach green (-30 to -15 dBFS) without going orange.", "Fale a um braço de distância: a barra deve chegar ao verde (-30 a -15 dBFS) sem passar para o laranja." },
     { LV_SYMBOL_EYE_CLOSE "  Sleep now", LV_SYMBOL_EYE_CLOSE "  Apagar agora" },
+    { "Screen timeout on battery", "Tempo limite da tela na bateria" },
+    { "On USB the screen stays on, charging or charged. Tap the screen, press a button or plug in USB to wake.", "No USB a tela fica acesa, carregando ou já carregada. Toque na tela, aperte um botão ou conecte o USB para acordar." },
     { "Used", "Usado" },
     { "A full charge", "Carga completa" },
     { "Chip asleep", "Chip dormindo" },
@@ -630,6 +636,12 @@ LV_FONT_DECLARE(muse_font_latin_16)
 #if CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define LABEL_CJK_FONT muse_font_cjk_noto_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO_TC
+LV_FONT_DECLARE(muse_font_cjk_noto_tc_16)
+#define LABEL_CJK_FONT muse_font_cjk_noto_tc_16
+#elif CONFIG_MUSE_CJK_FONT_24
+LV_FONT_DECLARE(muse_font_cjk_24)
+#define LABEL_CJK_FONT muse_font_cjk_24
 #elif CONFIG_MUSE_CJK_FONT
 LV_FONT_DECLARE(muse_font_cjk_16)
 #define LABEL_CJK_FONT muse_font_cjk_16
@@ -647,9 +659,10 @@ const lv_font_t *muse_lang_label_font(const char *text, const lv_font_t *plain)
         }
         return &note4_cjk_fb;
 #else
-        /* The CJK font has no ASCII: a copy that falls back to unscii-16,
-         * or with CONFIG_MUSE_LATIN_FONT to the accented font (ASCII
-         * included), draws a mixed label's other letters too. */
+        /* The 16 px CJK fonts have no ASCII: a copy that falls back to
+         * unscii-16, or with CONFIG_MUSE_LATIN_FONT to the accented font
+         * (ASCII included), draws a mixed label's other letters too. The
+         * 24 px font has ASCII; the fallback adds accented letters. */
         static lv_font_t cjk_fb;
         if (!cjk_fb.get_glyph_dsc) {
             cjk_fb = LABEL_CJK_FONT;

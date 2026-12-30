@@ -79,6 +79,27 @@ gadget, and a reload fills it in; unticking, **Forget saved token** and
 The token never reaches the session log or Save log, only its length and
 SHA-256 prefix.
 
+## Optional local flash backup
+
+In desktop browsers with a folder picker, select **Back up flash before
+installing** and choose a private, unsynced folder. Then connect and confirm
+the install as usual. The backup goes into a new file there,
+`gadget-private-<date>-<time>.bin`; no file already in the folder is
+replaced. (A save-file picker would empty an existing file it was given
+before the page could refuse it.) The file can contain tokens, Wi-Fi
+passwords, recordings and pairing keys. Never share it or restore it onto
+another gadget.
+
+Before either erase or write, the installer reads the detected flash in
+256 KiB blocks, reopens the saved file and compares it byte for byte with
+a second device read; the dialog shows its progress and the board's usual
+warnings. Keep USB connected. This may take several minutes. An unknown
+capacity, a failed read or a mismatch stops the install. A retry from the
+same dialog after a failed erase or write keeps that backup and takes no
+other. Keep your original backup if a later write fails. The file contains
+raw bytes, with no browser restore or portability guarantee. No backup data
+is uploaded.
+
 ## Updates say what happened
 
 - **Done only after reading the version back.** Once ESP Web Tools has
@@ -113,7 +134,7 @@ SHA-256 prefix.
 The pure logic (version compare, masking, stop messages, the log) is in
 `flasher-core.js`, which `esp32/tests/test_web_flasher.py` runs in Node,
 against `tools/redact.py` for the masking. What these steps say is in
-`i18n.js` in English and Japanese like the rest of the page (`install.*`,
+`i18n.js` in every language, like the rest of the page (`install.*`,
 `stop.*`, `transfer.*`, `version.*`, `log.*`); the lines the page adds to the
 installer's dialog follow the page's language, while the dialog's own text
 stays English. The session log's own lines are English; status lines go in
@@ -160,6 +181,14 @@ and says to unplug the gadget and use Check version and Send token. These limits
 cover stopping the read and closing the port, not the read back and token send
 that follow.
 
+## Checking the write
+
+After writing, the installer asks the ESP loader to checksum each region
+before reporting completion. The manifest includes the length and MD5
+checksum supported by the loader. This detects accidental transfer and flash
+errors. It does not authenticate the publisher. A missing response or a
+mismatch stops the install without repeating the write.
+
 ## Device settings
 
 The Device settings card reads a gadget's settings over its USB console and
@@ -191,23 +220,28 @@ go one at a time, and a failed one shows what the gadget has instead.
 
 ## Languages
 
-The page is in English, with a Japanese switch in the header. The visitor's
-choice is kept in this browser (`localStorage`); until they choose, a browser
-whose first language is Japanese gets Japanese. Every piece of text is in
-`i18n.js`, by key, in both languages: index.html marks elements with
+The page is in English, with a switch for Japanese and Brazilian Portuguese in
+the header. The visitor's choice is kept in this browser (`localStorage`);
+until they choose, a browser whose first language is Japanese gets Japanese,
+and one whose first language is Portuguese, of any country, gets Brazilian
+Portuguese. Every piece of text is in `i18n.js`, by key, in every language:
+index.html marks elements with
 `data-i18n="key"` (or `data-i18n-label` for an `aria-label`), and the scripts
 call `t(key, params)`. Switching redraws all of it, status lines included.
 Text is only ever set as text, never as HTML.
 
-- Add new text to both tables. `tests/i18n.test.mjs` fails on a key missing
-  from either, on placeholders (`{name}`) or code that differ, and on visible
+- Add new text to every table. `tests/i18n.test.mjs` fails on a key missing
+  from any, on placeholders (`{name}`) or code that differ, and on visible
   text in index.html that isn't in the table.
 - Keep names, domains, URLs, console commands and token formats as they are.
 - ESP Web Tools' install dialog has no language setting (10.4.0), so it stays
-  in English; the page says so in Japanese.
+  in English; the page says so in the other languages.
 - The Japanese was machine-translated and reviewed, reusing the contributor's
   own Japanese for the Device settings terms. Corrections from native
   speakers are welcome.
+- The Brazilian Portuguese was machine-translated and reviewed by a native
+  speaker, reusing the terms of the firmware's own
+  (`esp32/components/muse/muse_lang.c`).
 
 ## Adding a board
 

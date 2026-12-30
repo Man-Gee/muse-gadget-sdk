@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import math
+import queue
 import struct
 import sys
 from types import SimpleNamespace
@@ -21,6 +23,13 @@ import pytest
 
 from musegadget.voice_audio import LiveAudio, Pcm48To24
 from musegadget.voice_call import FRAME_BYTES
+
+
+@pytest.fixture(autouse=True)
+def default_audio_settings(monkeypatch):
+    # The tuning variables a caller's shell may export never reach these tests unless one sets them.
+    monkeypatch.delenv("MUSEGADGET_PA_LATENCY", raising=False)
+    monkeypatch.delenv("MUSEGADGET_PLAYBACK_QUEUE_FRAMES", raising=False)
 
 
 class FakeStream:
@@ -48,7 +57,7 @@ class PortAudioError(Exception):
     pass
 
 
-def open_audio(monkeypatch, input_rates, output_rates):
+def open_audio(monkeypatch, input_rates, output_rates, stream=FakeStream):
     def checker(rates):
         def check(device, channels, dtype, samplerate):
             if samplerate not in rates:
@@ -57,10 +66,10 @@ def open_audio(monkeypatch, input_rates, output_rates):
 
     def output_stream(**options):
         checker(output_rates)(None, options["channels"], options["dtype"], options["samplerate"])
-        return FakeStream(**options)
+        return stream(**options)
 
     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(
-        RawStream=output_stream, RawInputStream=FakeStream, RawOutputStream=output_stream,
+        RawStream=output_stream, RawInputStream=stream, RawOutputStream=output_stream,
         PortAudioError=PortAudioError, check_input_settings=checker(input_rates),
         check_output_settings=checker(output_rates),
         query_devices=lambda kind: {"name": "USB Mic" if kind == "input" else "USB Speaker",
@@ -97,6 +106,39 @@ def playback(audio):
     return bytes(output)
 
 
+@pytest.mark.parametrize("input_rate", [24000, 48000])
+def test_reports_device_audio_loss_on_close(monkeypatch, caplog, input_rate):
+    audio = open_audio(monkeypatch, (input_rate,), (24000,))
+    input_callback = audio._input_stream.options["callback"]
+    output_callback = audio._output_stream.options["callback"]
+    input_frames = input_rate // 25
+    pcm = bytes(input_frames * 2)
+    output = bytearray(FRAME_BYTES)
+    try:
+        for input_overflow, output_underflow in ((True, True), (True, False), (False, False)):
+            status = SimpleNamespace(input_overflow=input_overflow,
+                                     output_underflow=output_underflow)
+            if audio._input_stream is audio._output_stream:
+                input_callback(pcm, output, input_frames, None, status)
+            else:
+                input_callback(pcm, input_frames, None, status)
+                output_callback(output, 960, None, status)
+        assert not caplog.records
+    finally:
+        audio.close()
+    assert len(caplog.records) == 1
+    assert "2 input overflows, 1 output underflow" in caplog.messages[0]
+
+
+def test_clean_device_audio_close_is_quiet(monkeypatch, caplog):
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+    try:
+        playback(audio)
+    finally:
+        audio.close()
+    assert not caplog.records
+
+
 def test_capture_prefers_native_24k(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(
         RawStream=FakeStream, PortAudioError=PortAudioError,
@@ -111,11 +153,92 @@ def test_capture_prefers_native_24k(monkeypatch):
         pcm = struct.pack("<hhhh", 32767, -32768, 1000, -1000) * 240
         output = bytearray(FRAME_BYTES)
         audio._input_stream.options["callback"](pcm, output, 960, None, None)
-        assert audio._capture.get_nowait() == pcm
+        assert audio._capture.popleft() == pcm
         assert output == b"\0" * FRAME_BYTES
     finally:
         audio.close()
     assert audio._input_stream.calls == ["start", "abort", "close"]
+
+
+@pytest.mark.parametrize("read_first", [True, False])
+def test_live_capture_retains_the_newest_eight_frames(monkeypatch, read_first):
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+
+    def capture(index):
+        audio._capture_callback(struct.pack("<h", index) * 960, 960, None, None)
+
+    async def scenario():
+        frames = audio.frames()
+        capture(-1)  # Pre-call capture must be cleared on admission.
+        asyncio.get_running_loop().call_soon(capture, 0)
+        assert await frames.__anext__() == bytes(FRAME_BYTES)
+        for index in range(1, 9):
+            capture(index)
+        if read_first:
+            assert await frames.__anext__() == struct.pack("<h", 1) * 960
+        capture(9)
+        for index in range(2, 10):
+            assert await frames.__anext__() == struct.pack("<h", index) * 960
+        await frames.aclose()
+
+    try:
+        asyncio.run(asyncio.wait_for(scenario(), 5))
+    finally:
+        audio.close()
+
+
+def test_live_capture_does_not_evict_twice_when_reader_makes_room(monkeypatch):
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+    original_put = queue.Queue.put_nowait
+    read_during_write = []
+
+    def pcm(index):
+        return struct.pack("<h", index) * 960
+
+    def capture(index):
+        audio._capture_callback(pcm(index), 960, None, None)
+
+    async def scenario():
+        frames = audio.frames()
+
+        async def read():
+            return await frames.__anext__()
+
+        loop = asyncio.get_running_loop()
+
+        def put_with_reader(q, data):
+            try:
+                return original_put(q, data)
+            except queue.Full:
+                if q is audio._capture:
+                    # Force the consumer to make room after a non-atomic
+                    # full check, before the capture callback can recover.
+                    read_during_write.append(
+                        asyncio.run_coroutine_threadsafe(read(), loop).result(timeout=2)
+                    )
+                raise
+
+        monkeypatch.setattr(queue.Queue, "put_nowait", put_with_reader)
+        try:
+            loop.call_soon(capture, 0)
+            assert await read() == pcm(0)
+            for index in range(1, 9):
+                capture(index)
+            await asyncio.to_thread(capture, 9)
+            first = read_during_write[0] if read_during_write else await read()
+            # Either the read happens first (no eviction needed), or the
+            # write happens first (only frame 1 may be evicted).
+            assert first in (pcm(1), pcm(2))
+            start = 2 if first == pcm(1) else 3
+            for index in range(start, 10):
+                assert await read() == pcm(index)
+        finally:
+            await frames.aclose()
+
+    try:
+        asyncio.run(asyncio.wait_for(scenario(), 5))
+    finally:
+        audio.close()
 
 
 def test_capture_falls_back_to_48k_independently_of_playback(resampled_audio):
@@ -134,8 +257,8 @@ def test_resampled_capture_yields_24k_frames(resampled_audio):
     tone = struct.pack("<h", 1000) * 1920
     for _ in range(2):
         resampled_audio._input_stream.options["callback"](tone, 1920, None, None)
-    resampled_audio._capture.get_nowait()
-    frame = resampled_audio._capture.get_nowait()
+    resampled_audio._capture.popleft()
+    frame = resampled_audio._capture.popleft()
     assert frame == struct.pack("<h", 1000) * 960  # unity DC gain once settled
 
 
@@ -340,5 +463,95 @@ def test_flush_clears_48k_interpolation_history(monkeypatch):
         audio.write(struct.pack("<h", 2000))
         # The next frame starts from silence, not from the discarded audio.
         assert struct.unpack("<4h", playback(audio)[:8]) == (1000, 2000, 1000, 0)
+    finally:
+        audio.close()
+
+
+def test_stream_latency_and_playback_queue_are_configurable(monkeypatch):
+    monkeypatch.setenv("MUSEGADGET_PA_LATENCY", "0.2")
+    monkeypatch.setenv("MUSEGADGET_PLAYBACK_QUEUE_FRAMES", "40")
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+    try:
+        assert audio._input_stream.options["latency"] == 0.2
+        assert audio.queue_bytes == 40 * FRAME_BYTES   # the room VoiceCall fills
+        for _ in range(40):
+            audio.write(b"\0" * FRAME_BYTES)
+        with pytest.raises(OSError, match="playback queue full"):
+            audio.write(b"\0" * FRAME_BYTES)
+    finally:
+        audio.close()
+
+
+@pytest.mark.parametrize("latency, frames", [
+    ("", ""), ("fast", "x"), ("-1", "-3"), ("nan", "0"), ("inf", "7"), ("1e400", "126"),
+    ("0.0009", "1" + "0" * 400), ("1.5", "8.5"),
+])
+def test_bad_audio_env_values_keep_defaults(monkeypatch, latency, frames):
+    monkeypatch.setenv("MUSEGADGET_PA_LATENCY", latency)
+    monkeypatch.setenv("MUSEGADGET_PLAYBACK_QUEUE_FRAMES", frames)
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+    try:
+        assert "latency" not in audio._input_stream.options
+        assert audio.queue_bytes == 8 * FRAME_BYTES
+    finally:
+        audio.close()
+
+
+@pytest.mark.parametrize("latency, frames", [("0.001", "8"), ("1", "125")])
+def test_audio_env_values_at_the_ends_of_their_ranges_apply(monkeypatch, latency, frames):
+    monkeypatch.setenv("MUSEGADGET_PA_LATENCY", latency)
+    monkeypatch.setenv("MUSEGADGET_PLAYBACK_QUEUE_FRAMES", frames)
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+    try:
+        assert audio._input_stream.options["latency"] == float(latency)
+        assert audio.queue_bytes == int(frames) * FRAME_BYTES
+    finally:
+        audio.close()
+
+
+def test_playback_queue_never_holds_more_than_the_calls_playback_bound(monkeypatch):
+    from musegadget.voice_call import MAX_PLAYBACK_BYTES
+
+    monkeypatch.setenv("MUSEGADGET_PLAYBACK_QUEUE_FRAMES", "125")
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+    try:
+        assert audio.queue_bytes == MAX_PLAYBACK_BYTES   # 5 s, README's playback limit
+    finally:
+        audio.close()
+
+
+class LatencyStream(FakeStream):
+    """A stream that reports PortAudio's latency, as sounddevice does: (input, output) for a duplex one,
+    here 0.4 s for the microphone and 0.5 s for the speaker."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.latency = {"_callback": (0.4, 0.5), "_capture_callback": 0.4,
+                        "_playback_callback": 0.5}[options["callback"].__name__]
+
+
+@pytest.mark.parametrize("input_rates", [(24000,), (48000,)], ids=["duplex", "split"])
+def test_live_audio_reports_its_output_and_input_latency(monkeypatch, input_rates):
+    audio = open_audio(monkeypatch, input_rates, (24000,), LatencyStream)
+    try:
+        assert (audio._input_stream is audio._output_stream) == (input_rates == (24000,))
+        assert audio.output_latency == 0.5   # the speaker's half
+        assert audio.input_latency == 0.4    # the microphone's: how late its capture reaches the call
+    finally:
+        audio.close()
+
+
+@pytest.mark.parametrize("reported", [None, float("nan"), float("inf"), -0.1, "0.2", True, (0.1,), 10 ** 400])
+def test_live_audio_reports_no_latency_it_cant_read(monkeypatch, reported):
+    class Stream(FakeStream):
+        def __init__(self, **options):
+            super().__init__(**options)
+            if reported is not None:
+                self.latency = reported
+
+    audio = open_audio(monkeypatch, (24000,), (24000,), Stream)
+    try:
+        assert audio.output_latency == 0.0
+        assert audio.input_latency == 0.0
     finally:
         audio.close()
