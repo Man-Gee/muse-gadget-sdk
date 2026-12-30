@@ -68,7 +68,7 @@ extern void muse_subs_note4_on_resize(int new_w, int new_h);
 #endif
 
 #define NOTE4_HUD_FAST_COALESCE_MS      75
-#define NOTE4_EPD_IDLE_POWEROFF_MS      1500
+#define NOTE4_EPD_IDLE_POWEROFF_MS      450
 #define NOTE4_STANDBY_CLEAN_LIMIT       180
 
 #ifndef CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT
@@ -118,6 +118,58 @@ static volatile int s_pending_lvgl_rot = -1;
 static note4_canvas_t *s_lvgl_staging = NULL;
 static note4_canvas_t *s_epd_pending = NULL;
 static note4_gray4_canvas_t *s_epd_gray4_pending = NULL;
+EXT_RAM_BSS_ATTR static uint8_t s_committed_2bpp[NOTE4_EPD_2BPP_BYTES];
+static volatile bool s_has_committed_2bpp = false;
+
+static volatile int s_diag_raw_adc = -1;
+static volatile int s_diag_raw_mv = 0;
+static volatile int s_diag_filt_mv = 0;
+static volatile int s_diag_pct = -1;
+static volatile bool s_diag_efuse_cal = false;
+static volatile int64_t s_diag_sample_ms = 0;
+
+void note4_board_get_power_diag(int *out_raw_adc,
+                                int *out_raw_mv,
+                                int *out_filt_mv,
+                                int *out_pct,
+                                bool *out_efuse_cal,
+                                int64_t *out_sample_age_ms)
+{
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+    if (out_raw_adc) *out_raw_adc = s_diag_raw_adc;
+    if (out_raw_mv) *out_raw_mv = s_diag_raw_mv;
+    if (out_filt_mv) *out_filt_mv = s_diag_filt_mv;
+    if (out_pct) *out_pct = s_diag_pct;
+    if (out_efuse_cal) *out_efuse_cal = s_diag_efuse_cal;
+    if (out_sample_age_ms) {
+        *out_sample_age_ms = (s_diag_sample_ms > 0 && now_ms >= s_diag_sample_ms)
+                                 ? (now_ms - s_diag_sample_ms)
+                                 : -1;
+    }
+}
+
+bool note4_board_copy_committed_2bpp(uint8_t *out_2bpp, size_t cap)
+{
+    if (!out_2bpp || cap < NOTE4_EPD_2BPP_BYTES || !s_has_committed_2bpp) {
+        return false;
+    }
+    if (s_fb_lock) xSemaphoreTake(s_fb_lock, portMAX_DELAY);
+    memcpy(out_2bpp, s_committed_2bpp, NOTE4_EPD_2BPP_BYTES);
+    if (s_fb_lock) xSemaphoreGive(s_fb_lock);
+    return true;
+}
+
+static void record_committed_2bpp(const uint8_t *src_2bpp_or_null)
+{
+    if (s_fb_lock) xSemaphoreTake(s_fb_lock, portMAX_DELAY);
+    if (src_2bpp_or_null) {
+        memcpy(s_committed_2bpp, src_2bpp_or_null, NOTE4_EPD_2BPP_BYTES);
+    } else if (s_epd) {
+        note4_epd_copy_shadow_as_2bpp(s_epd, s_committed_2bpp, sizeof(s_committed_2bpp));
+    }
+    s_has_committed_2bpp = true;
+    if (s_fb_lock) xSemaphoreGive(s_fb_lock);
+}
 
 static volatile bool s_frame_dirty = false;
 static volatile bool s_gray4_dirty = false;
@@ -641,10 +693,16 @@ static void flush_companion_canvas(bool comp_force_full,
     const bool need_clean = !turn_busy && !in_standby && note4_epd_needs_clean(s_epd);
     const bool want_full = comp_force_full || need_clean;
 
+    const char *rtype = "partial_1bpp";
+    bool used_gray4 = false;
+    note4_companion_on_epd_refresh_begin(want_full ? (hd_on ? "gray4_ui_full" : "otp_full_1bpp") : "partial_1bpp");
+
     esp_err_t err = ESP_OK;
     if (hd_on && want_full && !turn_busy && !in_standby &&
         !enter_standby_poweroff && !sys_asleep) {
         s_hd_settle_pending = false;
+        used_gray4 = true;
+        rtype = "gray4_ui_full";
         err = note4_epd_refresh_gray4_ui_2bpp(
             s_epd,
             s_epd_pending->phys_2bpp,
@@ -662,14 +720,19 @@ static void flush_companion_canvas(bool comp_force_full,
             !turn_busy,
             part_limit,
             &did_refresh);
+        rtype = want_full ? "otp_full_1bpp" : (did_refresh ? "partial_1bpp" : "no_change");
         if (in_standby || sys_asleep || !hd_on) {
             s_hd_settle_pending = false;
         }
     }
 
     s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
-    if (err != ESP_OK) {
+    if (err == ESP_OK) {
+        record_committed_2bpp(used_gray4 ? s_epd_pending->phys_2bpp : NULL);
+        note4_companion_on_epd_refresh_committed(true, rtype, s_committed_2bpp, sizeof(s_committed_2bpp), NULL);
+    } else {
         ESP_LOGW(TAG, "SSD2683 companion refresh error: %s", esp_err_to_name(err));
+        note4_companion_on_epd_refresh_committed(false, rtype, NULL, 0, esp_err_to_name(err));
         muse_display_fault();
     }
     if (enter_standby_poweroff || sys_asleep) {
@@ -820,12 +883,16 @@ static void epd_worker_task(void *arg)
                 note4_companion_record_muse_canvas(s_lvgl_staging);
                 xSemaphoreGive(s_fb_lock);
 
+                note4_companion_on_epd_refresh_begin("gray4_image_full");
                 esp_err_t err = note4_epd_refresh_gray4_2bpp(s_epd, s_gray4_copy, sizeof(s_gray4_copy));
                 s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
                 if (err == ESP_OK) {
                     s_gray4_on_panel = true;
+                    record_committed_2bpp(s_gray4_copy);
+                    note4_companion_on_epd_refresh_committed(true, "gray4_image_full", s_committed_2bpp, sizeof(s_committed_2bpp), NULL);
                 } else {
                     ESP_LOGW(TAG, "SSD2683 4-gray LUT refresh error: %s", esp_err_to_name(err));
+                    note4_companion_on_epd_refresh_committed(false, "gray4_image_full", NULL, 0, esp_err_to_name(err));
                 }
                 continue;
             }
@@ -945,8 +1012,12 @@ static void epd_worker_task(void *arg)
         const bool need_clean = !busy_now && note4_epd_needs_clean(s_epd);
         const bool want_full = force_full || need_clean;
         esp_err_t err = ESP_OK;
+        bool lv_gray4 = false;
+        const char *lv_rtype = "partial_1bpp";
         if (hd_on && want_full && !busy_now && !muse_state_asleep() && !s_sleep_panel_armed) {
             s_hd_settle_pending = false;
+            lv_gray4 = true;
+            lv_rtype = "gray4_ui_full";
             err = note4_epd_refresh_gray4_ui_2bpp(
                 s_epd,
                 s_epd_pending->phys_2bpp,
@@ -962,8 +1033,13 @@ static void epd_worker_task(void *arg)
                 !busy_now,
                 CONFIG_NOTE4_PARTIAL_REFRESH_LIMIT,
                 &did_refresh);
+            lv_rtype = want_full ? "otp_full_1bpp" : (did_refresh ? "partial_1bpp" : "no_change");
         }
         s_last_epd_activity_ms = esp_timer_get_time() / 1000LL;
+        if (err == ESP_OK) {
+            record_committed_2bpp(lv_gray4 ? s_epd_pending->phys_2bpp : NULL);
+            note4_companion_on_epd_refresh_committed(true, lv_rtype, s_committed_2bpp, sizeof(s_committed_2bpp), NULL);
+        }
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "SSD2683 LVGL refresh error: %s", esp_err_to_name(err));
             muse_display_fault();
@@ -1165,7 +1241,7 @@ static void lvgl_loop_task(void *arg)
             lst != MUSE_LINK_PAIRING &&
             lst != MUSE_LINK_CONFIRM;
         if (quiet_idle) {
-            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1500));
         } else {
             ms = ms < 20 ? 20 : (ms > 100 ? 100 : ms);
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));
@@ -1295,6 +1371,36 @@ static void init_battery_adc(void)
 #endif
 }
 
+static int lipo_mv_to_calibrated_pct(int cell_mv, bool charging, bool chg_full)
+{
+    if (chg_full) return 100;
+    /* Compensate ~65 mV TP4056/linear-charger CC terminal rise while actively charging */
+    const int ocv_mv = (charging && cell_mv > 3550) ? (cell_mv - 65) : cell_mv;
+    static const struct { int mv; int pct; } kCurve[11] = {
+        { 4200, 100 },
+        { 4120,  92 },
+        { 4040,  82 },
+        { 3960,  71 },
+        { 3890,  60 },
+        { 3830,  48 },
+        { 3780,  36 },
+        { 3730,  24 },
+        { 3680,  13 },
+        { 3580,   5 },
+        { 3400,   0 },
+    };
+    if (ocv_mv >= kCurve[0].mv) return charging ? 99 : 100;
+    if (ocv_mv <= kCurve[10].mv) return 0;
+    for (int i = 0; i < 10; ++i) {
+        if (ocv_mv >= kCurve[i + 1].mv) {
+            const int span_mv = kCurve[i].mv - kCurve[i + 1].mv;
+            const int span_pct = kCurve[i].pct - kCurve[i + 1].pct;
+            return kCurve[i + 1].pct + ((ocv_mv - kCurve[i + 1].mv) * span_pct + span_mv / 2) / span_mv;
+        }
+    }
+    return 0;
+}
+
 static esp_err_t read_power(muse_power_t *out)
 {
     ESP_RETURN_ON_FALSE(out != NULL, ESP_ERR_INVALID_ARG, TAG, "null power out");
@@ -1302,15 +1408,45 @@ static esp_err_t read_power(muse_power_t *out)
         return ESP_ERR_INVALID_STATE;
     }
 
+    const bool charging = (gpio_get_level(NOTE4_PIN_CHG_DETECT) == 0);
+    const bool chg_full = (gpio_get_level(NOTE4_PIN_CHG_FULL) == 1);
+    const bool usb_present = charging || chg_full || usb_serial_jtag_is_connected();
+    const int64_t now_ms = esp_timer_get_time() / 1000LL;
+
+    static bool s_bat_filt_init = false;
+    static bool s_prev_charging = false;
+    static bool s_prev_chg_full = false;
+    static int s_filt_mv = 0;
+    static int s_anchor_mv = 0;
+    static int s_stable_pct = -1;
+
+    /* Sleep battery optimization: while display is paused in light sleep and charger
+     * status pins haven't changed, reuse ADC reading for 60 s to avoid SAR ADC wake spikes. */
+    if (s_display_paused && s_bat_filt_init &&
+        charging == s_prev_charging && chg_full == s_prev_chg_full &&
+        s_diag_sample_ms > 0 && (now_ms - s_diag_sample_ms) < 60000LL) {
+        memset(out, 0, sizeof(*out));
+        out->battery_pct = s_stable_pct;
+        out->battery_mv  = s_filt_mv;
+        out->charging    = charging;
+        out->usb         = usb_present;
+        out->charge_done = chg_full;
+        return ESP_OK;
+    }
+
     int32_t mv_sum = 0;
+    int32_t raw_sum = 0;
     int valid_samples = 0;
-    const int n_samples = s_display_paused ? 4 : 8;
+    bool used_efuse = false;
+    const int n_samples = s_display_paused ? 2 : 6;
     for (int i = 0; i < n_samples; ++i) {
         int raw = 0;
         if (adc_oneshot_read(s_adc, NOTE4_BAT_ADC_CHANNEL, &raw) == ESP_OK) {
             int pin_mv = 0;
+            raw_sum += raw;
             if (s_adc_cali && adc_cali_raw_to_voltage(s_adc_cali, raw, &pin_mv) == ESP_OK) {
                 mv_sum += pin_mv * 2;
+                used_efuse = true;
                 valid_samples++;
             } else {
                 mv_sum += ((raw * 3300) / 4095) * 2;
@@ -1322,17 +1458,8 @@ static esp_err_t read_power(muse_power_t *out)
         return ESP_FAIL;
     }
 
+    const int raw_adc_avg = (int)(raw_sum / valid_samples);
     const int raw_mv = (int)(mv_sum / valid_samples);
-    const bool charging = (gpio_get_level(NOTE4_PIN_CHG_DETECT) == 0);
-    const bool chg_full = (gpio_get_level(NOTE4_PIN_CHG_FULL) == 1);
-    const bool usb_present = charging || chg_full || usb_serial_jtag_is_connected();
-
-    static bool s_bat_filt_init = false;
-    static bool s_prev_charging = false;
-    static bool s_prev_chg_full = false;
-    static int s_filt_mv = 0;
-    static int s_anchor_mv = 0;
-    static int s_stable_pct = -1;
 
     if (!s_bat_filt_init ||
         charging != s_prev_charging ||
@@ -1344,10 +1471,7 @@ static esp_err_t read_power(muse_power_t *out)
     }
 
     const int64_t avg_mv = s_filt_mv;
-    int64_t calc_pct = (-avg_mv * avg_mv + 9016LL * avg_mv - 19189000LL) / 10000LL;
-    if (calc_pct < 0) calc_pct = 0;
-    if (calc_pct > 100) calc_pct = 100;
-    const int raw_pct = chg_full ? 100 : (int)calc_pct;
+    const int raw_pct = lipo_mv_to_calibrated_pct((int)avg_mv, charging, chg_full);
 
     if (!s_bat_filt_init || charging != s_prev_charging || chg_full != s_prev_chg_full) {
         s_stable_pct = raw_pct;
@@ -1378,6 +1502,12 @@ static esp_err_t read_power(muse_power_t *out)
     s_prev_chg_full = chg_full;
     const int final_pct = s_stable_pct;
 
+    s_diag_raw_adc = raw_adc_avg;
+    s_diag_raw_mv = raw_mv;
+    s_diag_filt_mv = (int)avg_mv;
+    s_diag_pct = final_pct;
+    s_diag_efuse_cal = used_efuse;
+    s_diag_sample_ms = now_ms;
     note4_companion_update_power_cache(final_pct, (int)avg_mv, charging, chg_full);
 
     memset(out, 0, sizeof(*out));
@@ -1972,7 +2102,8 @@ static unsigned poll_buttons(void)
             s_ok_waiting_second = false;
             if (s_face_sleep_ok_woke &&
                 !note4_companion_is_image_shown() &&
-                !note4_companion_is_agent_card_shown()) {
+                !note4_companion_is_agent_card_shown() &&
+                !note4_companion_is_prompt_shown()) {
                 /* 1x OK woke sleeping screen back to active view without flipping FACE <-> TEXT */
                 s_face_sleep_ok_woke = false;
             } else {
@@ -1991,7 +2122,7 @@ static unsigned poll_buttons(void)
 
     /* 3. Side UP / DOWN Buttons */
     if (!s_btn_ok.stable_pressed && !s_btn_ok.raw_last) {
-        const bool menu_mode = note4_companion_is_menu_open() || native_menu;
+        const bool menu_mode = note4_companion_is_menu_open() || note4_companion_is_prompt_shown() || native_menu;
         const int64_t repeat_iv =
             (note4_companion_is_page_scroll_mode() && !immediate_ok)
                 ? BTN_REPEAT_PAGE_MS

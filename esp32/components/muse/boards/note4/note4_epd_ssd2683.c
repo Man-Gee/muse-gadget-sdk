@@ -14,6 +14,7 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_rom_gpio.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -52,7 +53,35 @@ struct note4_epd_s {
     bool pending_clean;
     int partial_since_full;
     volatile uint32_t refresh_count;
+    gpio_io_config_t spi_saved[2];
+    bool spi_parked;
 };
+
+static void epd_spi_park(note4_epd_handle_t h, bool park)
+{
+    static const gpio_num_t kSpiPins[2] = { NOTE4_EPD_PIN_SCLK, NOTE4_EPD_PIN_MOSI };
+    if (!h || park == h->spi_parked) {
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        const gpio_num_t pin = kSpiPins[i];
+        if (park) {
+            gpio_get_io_config(pin, &h->spi_saved[i]);
+            gpio_set_level(pin, 0);
+            gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+            gpio_set_pull_mode(pin, GPIO_FLOATING);
+        } else {
+            const gpio_io_config_t *io = &h->spi_saved[i];
+            gpio_set_pull_mode(pin, io->pu && io->pd ? GPIO_PULLUP_PULLDOWN
+                                    : io->pu         ? GPIO_PULLUP_ONLY
+                                    : io->pd         ? GPIO_PULLDOWN_ONLY
+                                                     : GPIO_FLOATING);
+            gpio_set_direction(pin, io->ie ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_OUTPUT);
+            esp_rom_gpio_connect_out_signal(pin, io->sig_out, false, false);
+        }
+    }
+    h->spi_parked = park;
+}
 
 static void pin_hold_level(gpio_num_t pin, int level)
 {
@@ -218,6 +247,7 @@ static esp_err_t power_on_locked(note4_epd_handle_t h)
         return ESP_OK;
     }
     epd_pm_hold(h, true);
+    epd_spi_park(h, false);
     gpio_pullup_en(NOTE4_EPD_PIN_BUSY);
     pin_hold_level(NOTE4_EPD_PIN_POWER, 1);
     gpio_set_level(NOTE4_EPD_PIN_CS, 1);
@@ -244,7 +274,11 @@ static esp_err_t power_off_locked(note4_epd_handle_t h)
     gpio_set_level(NOTE4_EPD_PIN_DC, 0);
     /* Disable GPIO8 internal pull-up while GPIO6 is cut so zero current
      * back-feeds through SSD2683's BUSY ESD diode into unpowered VDD. */
+    /* Park SCLK (GPIO12) & MOSI (GPIO13) strictly LOW and disable BUSY (GPIO8) pull-up
+     * while GPIO6 VDD rail is cut so zero microamps back-feed through SSD2683 ESD diodes. */
+    epd_spi_park(h, true);
     gpio_pullup_dis(NOTE4_EPD_PIN_BUSY);
+    gpio_pulldown_dis(NOTE4_EPD_PIN_BUSY);
     pin_hold_level(NOTE4_EPD_PIN_POWER, 0);
     h->powered = false;
     epd_pm_hold(h, false);
@@ -626,8 +660,8 @@ esp_err_t note4_epd_init(note4_epd_handle_t *out_handle)
 
     ESP_RETURN_ON_ERROR(power_on_locked(h), TAG, "initial power on");
     err = prepare_otp_refresh(h);
+    (void)power_off_locked(h);
     if (err != ESP_OK) {
-        (void)power_off_locked(h);
         return err;
     }
     *out_handle = h;
@@ -865,4 +899,25 @@ esp_err_t note4_epd_clear_and_power_off(note4_epd_handle_t handle)
 uint32_t note4_epd_get_refresh_count(note4_epd_handle_t handle)
 {
     return handle ? handle->refresh_count : 0;
+}
+
+void note4_epd_copy_shadow_as_2bpp(note4_epd_handle_t handle, uint8_t *out_2bpp, size_t cap)
+{
+    if (!handle || !out_2bpp || cap < NOTE4_EPD_2BPP_BYTES) {
+        return;
+    }
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    for (size_t i = 0; i < NOTE4_EPD_1BPP_BYTES; ++i) {
+        const uint8_t b = handle->shadow[i];
+        uint8_t o0 = 0, o1 = 0;
+        for (int bit = 0; bit < 4; ++bit) {
+            const uint8_t v0 = ((b >> (7 - bit)) & 1U) ? 0x03U : 0x00U;
+            const uint8_t v1 = ((b >> (3 - bit)) & 1U) ? 0x03U : 0x00U;
+            o0 |= (uint8_t)(v0 << (6 - bit * 2));
+            o1 |= (uint8_t)(v1 << (6 - bit * 2));
+        }
+        out_2bpp[i * 2]     = o0;
+        out_2bpp[i * 2 + 1] = o1;
+    }
+    xSemaphoreGive(handle->lock);
 }

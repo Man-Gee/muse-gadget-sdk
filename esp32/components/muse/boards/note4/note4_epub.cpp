@@ -1,5 +1,5 @@
 /*
- * Streaming ZIP / EPUB (+ Plain TXT/MD) Parser with PSRAM Chapter Cache
+ * Streaming ZIP / EPUB (+ Plain TXT/MD) Parser & On-the-Fly Streaming EPUB Compactor
  */
 #include "note4_epub.h"
 
@@ -43,8 +43,9 @@ static void note4_psram_free(void *p) { heap_caps_free(p); }
 namespace note4 {
 namespace {
 
-constexpr size_t kMaxSingleEntryBytes = 2 * 1024 * 1024; /* 2 MB safety cap in PSRAM */
-constexpr size_t kMaxCentralDirEntries = 2048;
+constexpr size_t kMaxSingleEntryBytes = 6 * 1024 * 1024; /* 6 MB chapter safety cap in 8 MB PSRAM */
+constexpr size_t kMaxCentralDirEntries = 8192;
+constexpr size_t kMaxCentralDirBytes = 4 * 1024 * 1024;
 
 uint16_t ReadLe16(const uint8_t *p)
 {
@@ -57,6 +58,20 @@ uint32_t ReadLe32(const uint8_t *p)
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void WriteLe16(uint8_t *p, uint16_t v)
+{
+    p[0] = static_cast<uint8_t>(v & 0xFFU);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+}
+
+void WriteLe32(uint8_t *p, uint32_t v)
+{
+    p[0] = static_cast<uint8_t>(v & 0xFFU);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFU);
 }
 
 uint32_t Fnv1aHashUpdate(uint32_t h, const void *data, size_t len)
@@ -262,20 +277,17 @@ void DecodeHtmlEntity(const char *ent, size_t len, std::string *out_utf8)
             return;
         }
     }
-    /* Unknown entity: preserve literally */
     out_utf8->push_back('&');
     out_utf8->append(ent, len);
     out_utf8->push_back(';');
 }
 
-/* Extract XML attribute value `attr_name="..."` or `attr_name='...'` inside a tag slice. */
 bool ExtractXmlAttr(const char *tag, size_t tag_len,
                     const char *attr_name, std::string *out_val)
 {
     const size_t alen = std::strlen(attr_name);
     size_t i = 0;
     while (i + alen + 2 < tag_len) {
-        /* Match attribute boundary preceded by whitespace */
         const bool boundary = (i == 0) || std::isspace(static_cast<unsigned char>(tag[i - 1])) ||
                               tag[i - 1] == ':';
         if (boundary && strncasecmp(tag + i, attr_name, alen) == 0) {
@@ -300,7 +312,7 @@ bool ExtractXmlAttr(const char *tag, size_t tag_len,
     return false;
 }
 
-/* Extract inner text of `<dc:title>...</dc:title>` or `<title>...</title>` */
+/* Extract inner text of `<dc:title>...</dc:title>` preserving full UTF-8 CJK */
 std::string ExtractXmlTagText(const char *xml, size_t xml_len, const char *local_name)
 {
     const std::string needle_lc = ToLowerAscii(local_name);
@@ -313,7 +325,6 @@ std::string ExtractXmlTagText(const char *xml, size_t xml_len, const char *local
         if (!gt_ptr) break;
         const size_t gt = static_cast<size_t>(static_cast<const char *>(gt_ptr) - xml);
 
-        /* Parse tag name ignoring namespace prefix like dc:title */
         size_t name_start = lt + 1;
         if (name_start < gt && (xml[name_start] == '/' || xml[name_start] == '!' || xml[name_start] == '?')) {
             pos = gt + 1;
@@ -329,7 +340,6 @@ std::string ExtractXmlTagText(const char *xml, size_t xml_len, const char *local
         }
         std::string tname = ToLowerAscii(std::string(xml + name_start, name_end - name_start));
         if (tname == needle_lc && (gt == 0 || xml[gt - 1] != '/')) {
-            /* Find closing tag */
             size_t close_pos = gt + 1;
             while (close_pos < xml_len) {
                 const void *clt_ptr = std::memchr(xml + close_pos, '<', xml_len - close_pos);
@@ -337,7 +347,7 @@ std::string ExtractXmlTagText(const char *xml, size_t xml_len, const char *local
                 const size_t clt = static_cast<size_t>(static_cast<const char *>(clt_ptr) - xml);
                 if (clt + 2 < xml_len && xml[clt + 1] == '/') {
                     std::string raw(xml + gt + 1, clt - (gt + 1));
-                    return HtmlToDisplayText(raw.data(), raw.size(), true, nullptr);
+                    return HtmlToDisplayText(raw.data(), raw.size(), false, nullptr);
                 }
                 close_pos = clt + 1;
             }
@@ -356,7 +366,6 @@ bool InflateRawDeflateStream(std::FILE *fp,
 #ifdef NOTE4_HOST_TEST
     z_stream strm;
     std::memset(&strm, 0, sizeof(strm));
-    /* -MAX_WBITS = raw RFC 1951 DEFLATE stream (no zlib/gzip header). */
     if (inflateInit2(&strm, -MAX_WBITS) != Z_OK) {
         return false;
     }
@@ -413,11 +422,6 @@ bool InflateRawDeflateStream(std::FILE *fp,
 
         size_t in_bytes = avail_in;
         size_t out_bytes = uncomp_size - out_pos;
-        /*
-         * Critical: ZIP method 8 is raw DEFLATE, so DO NOT set
-         * TINFL_FLAG_PARSE_ZLIB_HEADER. Use NON_WRAPPING_OUTPUT_BUF directly
-         * into our contiguous PSRAM allocation.
-         */
         uint32_t flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
         if (comp_rem > 0) {
             flags |= TINFL_FLAG_HAS_MORE_INPUT;
@@ -444,7 +448,6 @@ bool InflateRawDeflateStream(std::FILE *fp,
             break;
         }
         if (status == TINFL_STATUS_NEEDS_MORE_INPUT && comp_rem == 0 && avail_in == 0) {
-            /* Tolerate trailing bit padding if full uncompressed size arrived */
             ok = (out_pos == uncomp_size);
             break;
         }
@@ -456,6 +459,399 @@ bool InflateRawDeflateStream(std::FILE *fp,
 }
 
 }  // namespace
+
+bool ShouldKeepEpubZipEntry(const std::string &entry_path, uint32_t comp_size)
+{
+    if (entry_path.empty() || entry_path.back() == '/') return false;
+    if (entry_path == "mimetype") return true;
+
+    static const char *const kStripExts[] = {
+        ".ttf", ".otf", ".ttc", ".woff", ".woff2", ".eot",
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+        ".tif", ".tiff", ".ico", ".svg", ".avif", ".heic",
+        ".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac",
+        ".mp4", ".m4v", ".webm", ".mov", ".avi", ".pdf",
+        ".swf", ".DS_Store"
+    };
+    for (const char *ext : kStripExts) {
+        if (EndsWithIgnoreCase(entry_path, ext)) {
+            return false;
+        }
+    }
+    if (EndsWithIgnoreCase(entry_path, ".css") || EndsWithIgnoreCase(entry_path, ".js")) {
+        /* Strip bulky CSS/JS frameworks; Note4 renders text directly with its own typography */
+        return comp_size > 0 && comp_size <= 8192;
+    }
+    static const char *const kKeepExts[] = {
+        ".xml", ".opf", ".ncx", ".xhtml", ".html", ".htm", ".txt", ".md"
+    };
+    for (const char *ext : kKeepExts) {
+        if (EndsWithIgnoreCase(entry_path, ext)) {
+            return true;
+        }
+    }
+    /* Unknown ancillary binary files larger than 32 KB are dropped safely */
+    return comp_size <= 32768;
+}
+
+EpubStreamCompactor::EpubStreamCompactor(std::FILE *out_fp, size_t max_output_bytes)
+    : out_fp_(out_fp), max_output_bytes_(max_output_bytes)
+{
+}
+
+bool EpubStreamCompactor::Fail(const char *msg)
+{
+    state_ = State::kFailed;
+    error_ = msg ? msg : "EPUB upload stream error";
+    return false;
+}
+
+bool EpubStreamCompactor::WriteOut(const void *p, size_t n)
+{
+    if (n == 0) return true;
+    if (!out_fp_) return Fail("Output file closed");
+    if (max_output_bytes_ > 0 && bytes_written_ + n > max_output_bytes_) {
+        return Fail("Book text exceeds available LittleFS storage");
+    }
+    if (std::fwrite(p, 1, n, out_fp_) != n) {
+        return Fail("LittleFS write failed (storage full)");
+    }
+    bytes_written_ += n;
+    return true;
+}
+
+bool EpubStreamCompactor::Feed(const uint8_t *data, size_t len)
+{
+    if (state_ == State::kFailed) return false;
+    if (!data || len == 0) return true;
+    bytes_received_ += len;
+
+    if (state_ == State::kRawPassthrough) {
+        return WriteOut(data, len);
+    }
+    if (state_ == State::kZipDrainCentralDir) {
+        return true;
+    }
+
+    size_t in_pos = 0;
+    while (in_pos < len || !stash_.empty()) {
+        if (state_ == State::kZipCopyKnownData) {
+            if (!stash_.empty()) {
+                const size_t n = static_cast<size_t>(
+                    std::min<uint64_t>(stash_.size(), cur_data_remaining_));
+                if (!WriteOut(stash_.data(), n)) return false;
+                stash_.erase(stash_.begin(), stash_.begin() + static_cast<std::ptrdiff_t>(n));
+                cur_data_remaining_ -= n;
+            }
+            if (cur_data_remaining_ > 0 && in_pos < len) {
+                const size_t n = static_cast<size_t>(
+                    std::min<uint64_t>(len - in_pos, cur_data_remaining_));
+                if (!WriteOut(data + in_pos, n)) return false;
+                in_pos += n;
+                cur_data_remaining_ -= n;
+            }
+            if (cur_data_remaining_ == 0) {
+                state_ = State::kZipReadHeader;
+                continue;
+            }
+            break;
+        }
+
+        if (state_ == State::kZipSkipKnownData) {
+            if (!stash_.empty()) {
+                const size_t n = static_cast<size_t>(
+                    std::min<uint64_t>(stash_.size(), cur_data_remaining_));
+                stash_.erase(stash_.begin(), stash_.begin() + static_cast<std::ptrdiff_t>(n));
+                cur_data_remaining_ -= n;
+            }
+            if (cur_data_remaining_ > 0 && in_pos < len) {
+                const size_t n = static_cast<size_t>(
+                    std::min<uint64_t>(len - in_pos, cur_data_remaining_));
+                in_pos += n;
+                cur_data_remaining_ -= n;
+            }
+            if (cur_data_remaining_ == 0) {
+                state_ = State::kZipReadHeader;
+                continue;
+            }
+            break;
+        }
+
+        /* Top up stash from incoming chunk for header / descriptor parsing */
+        if (in_pos < len) {
+            const size_t want = (state_ == State::kZipScanDataDescriptor)
+                                    ? std::min<size_t>(len - in_pos, 4096)
+                                    : std::min<size_t>(len - in_pos, 2048);
+            stash_.insert(stash_.end(), data + in_pos, data + in_pos + want);
+            in_pos += want;
+        }
+
+        if (state_ == State::kProbeMagic) {
+            if (stash_.size() < 4) {
+                if (in_pos < len) continue;
+                break;
+            }
+            if (ReadLe32(stash_.data()) == 0x04034B50U) {
+                is_zip_ = true;
+                state_ = State::kZipReadHeader;
+                continue;
+            } else {
+                is_zip_ = false;
+                state_ = State::kRawPassthrough;
+                if (!WriteOut(stash_.data(), stash_.size())) return false;
+                stash_.clear();
+                if (in_pos < len) {
+                    if (!WriteOut(data + in_pos, len - in_pos)) return false;
+                    in_pos = len;
+                }
+                break;
+            }
+        }
+
+        if (state_ == State::kZipReadHeader) {
+            if (stash_.size() < 4) {
+                if (in_pos < len) continue;
+                break;
+            }
+            const uint32_t sig = ReadLe32(stash_.data());
+            if (sig == 0x08074B50U) {
+                /* Optional 16-byte Data Descriptor after a known-size bit-3 entry */
+                if (stash_.size() < 16) {
+                    if (in_pos < len) continue;
+                    break;
+                }
+                stash_.erase(stash_.begin(), stash_.begin() + 16);
+                continue;
+            }
+            if (sig == 0x02014B50U || sig == 0x06054B50U || sig == 0x06064B50U) {
+                /* Reached original Central Directory / EOCD: drain remainder and rebuild clean CD in Finish() */
+                stash_.clear();
+                state_ = State::kZipDrainCentralDir;
+                in_pos = len;
+                break;
+            }
+            if (sig != 0x04034B50U) {
+                /* Check if a 12-byte signatureless Data Descriptor preceded next PK\x03\x04 or PK\x01\x02 */
+                if ((cur_flags_ & 0x0008U) != 0) {
+                    if (stash_.size() < 16) {
+                        if (in_pos < len) continue;
+                        break;
+                    }
+                    const uint32_t after12 = ReadLe32(stash_.data() + 12);
+                    if (after12 == 0x04034B50U || after12 == 0x02014B50U) {
+                        stash_.erase(stash_.begin(), stash_.begin() + 12);
+                        cur_flags_ = 0;
+                        continue;
+                    }
+                }
+                return Fail("Malformed ZIP local header in EPUB stream");
+            }
+            if (stash_.size() < 30) {
+                if (in_pos < len) continue;
+                break;
+            }
+            std::memcpy(cur_lhdr_, stash_.data(), 30);
+            stash_.erase(stash_.begin(), stash_.begin() + 30);
+
+            cur_flags_ = ReadLe16(cur_lhdr_ + 6);
+            cur_method_ = ReadLe16(cur_lhdr_ + 8);
+            cur_crc32_ = ReadLe32(cur_lhdr_ + 14);
+            cur_comp_size_ = ReadLe32(cur_lhdr_ + 18);
+            cur_uncomp_size_ = ReadLe32(cur_lhdr_ + 22);
+            cur_name_len_ = ReadLe16(cur_lhdr_ + 26);
+            cur_extra_len_ = ReadLe16(cur_lhdr_ + 28);
+            if (cur_name_len_ == 0 || cur_name_len_ > 1024 || cur_extra_len_ > 4096) {
+                return Fail("Invalid ZIP entry filename/extra length");
+            }
+            state_ = State::kZipReadNameExtra;
+            continue;
+        }
+
+        if (state_ == State::kZipReadNameExtra) {
+            const size_t need = static_cast<size_t>(cur_name_len_) + cur_extra_len_;
+            if (stash_.size() < need) {
+                if (in_pos < len) continue;
+                break;
+            }
+            std::string ename(reinterpret_cast<const char *>(stash_.data()), cur_name_len_);
+            cur_keep_ = ShouldKeepEpubZipEntry(ename, cur_comp_size_);
+            const bool unknown_dd_len = ((cur_flags_ & 0x0008U) != 0 && cur_comp_size_ == 0 &&
+                                         !ename.empty() && ename.back() != '/');
+
+            if (cur_keep_) {
+                if (kept_.size() >= kMaxCentralDirEntries) {
+                    return Fail("EPUB exceeds 8192 text entries");
+                }
+                cur_out_hdr_offset_ = static_cast<uint32_t>(bytes_written_);
+                /* Clear bit 3 in output Local Header; if unknown_dd_len, we patch sizes once descriptor arrives */
+                uint8_t out_hdr[30];
+                std::memcpy(out_hdr, cur_lhdr_, 30);
+                WriteLe16(out_hdr + 6, static_cast<uint16_t>(cur_flags_ & ~0x0008U));
+                if (!WriteOut(out_hdr, 30) || !WriteOut(stash_.data(), need)) {
+                    return false;
+                }
+                KeptCdRecord rec{};
+                rec.name = ename;
+                rec.version_needed = ReadLe16(cur_lhdr_ + 4);
+                rec.flags = static_cast<uint16_t>(cur_flags_ & ~0x0008U);
+                rec.method = cur_method_;
+                rec.mod_time = ReadLe16(cur_lhdr_ + 10);
+                rec.mod_date = ReadLe16(cur_lhdr_ + 12);
+                rec.crc32 = cur_crc32_;
+                rec.comp_size = cur_comp_size_;
+                rec.uncomp_size = cur_uncomp_size_;
+                rec.local_hdr_offset = cur_out_hdr_offset_;
+                kept_.push_back(std::move(rec));
+            } else if (!ename.empty() && ename.back() != '/') {
+                ++stripped_count_;
+            }
+            stash_.erase(stash_.begin(), stash_.begin() + static_cast<std::ptrdiff_t>(need));
+
+            if (unknown_dd_len) {
+                cur_dd_streamed_ = 0;
+                state_ = State::kZipScanDataDescriptor;
+            } else {
+                cur_data_remaining_ = cur_comp_size_;
+                state_ = cur_keep_ ? State::kZipCopyKnownData : State::kZipSkipKnownData;
+            }
+            continue;
+        }
+
+        if (state_ == State::kZipScanDataDescriptor) {
+            /* Match [PK\x07\x08(4) + crc(4) + comp(4) + uncomp(4)] + [PK\x03\x04 | PK\x01\x02]
+             * OR [crc(4) + comp(4) + uncomp(4)] + [PK\x03\x04 | PK\x01\x02] where comp == total streamed */
+            bool matched = false;
+            size_t match_pos = 0;
+            size_t desc_len = 0;
+            uint32_t dd_crc = 0, dd_comp = 0, dd_uncomp = 0;
+
+            for (size_t i = 0; i + 16 <= stash_.size(); ++i) {
+                const uint64_t cand_len = cur_dd_streamed_ + i;
+                if (i + 20 <= stash_.size() && ReadLe32(&stash_[i]) == 0x08074B50U) {
+                    const uint32_t next_sig = ReadLe32(&stash_[i + 16]);
+                    const uint32_t csz = ReadLe32(&stash_[i + 8]);
+                    if ((next_sig == 0x04034B50U || next_sig == 0x02014B50U) &&
+                        static_cast<uint64_t>(csz) == cand_len) {
+                        matched = true;
+                        match_pos = i;
+                        desc_len = 16;
+                        dd_crc = ReadLe32(&stash_[i + 4]);
+                        dd_comp = csz;
+                        dd_uncomp = ReadLe32(&stash_[i + 12]);
+                        break;
+                    }
+                }
+                const uint32_t next_sig12 = ReadLe32(&stash_[i + 12]);
+                const uint32_t csz12 = ReadLe32(&stash_[i + 4]);
+                if ((next_sig12 == 0x04034B50U || next_sig12 == 0x02014B50U) &&
+                    static_cast<uint64_t>(csz12) == cand_len) {
+                    matched = true;
+                    match_pos = i;
+                    desc_len = 12;
+                    dd_crc = ReadLe32(&stash_[i]);
+                    dd_comp = csz12;
+                    dd_uncomp = ReadLe32(&stash_[i + 8]);
+                    break;
+                }
+            }
+
+            if (matched) {
+                if (cur_keep_ && match_pos > 0) {
+                    if (!WriteOut(stash_.data(), match_pos)) return false;
+                }
+                stash_.erase(stash_.begin(),
+                             stash_.begin() + static_cast<std::ptrdiff_t>(match_pos + desc_len));
+                if (cur_keep_ && !kept_.empty()) {
+                    auto &rec = kept_.back();
+                    rec.crc32 = dd_crc;
+                    rec.comp_size = dd_comp;
+                    rec.uncomp_size = dd_uncomp;
+                    /* Patch 12-byte CRC/comp/uncomp block at local_hdr_offset + 14 */
+                    const long end_pos = std::ftell(out_fp_);
+                    if (end_pos >= 0 &&
+                        std::fseek(out_fp_, static_cast<long>(rec.local_hdr_offset + 14), SEEK_SET) == 0) {
+                        uint8_t patch[12];
+                        WriteLe32(patch, dd_crc);
+                        WriteLe32(patch + 4, dd_comp);
+                        WriteLe32(patch + 8, dd_uncomp);
+                        (void)std::fwrite(patch, 1, sizeof(patch), out_fp_);
+                        (void)std::fseek(out_fp_, end_pos, SEEK_SET);
+                    }
+                }
+                cur_flags_ = 0;
+                state_ = State::kZipReadHeader;
+                continue;
+            }
+
+            /* Flush safe prefix leaving 24-byte lookahead overlap for boundary descriptors */
+            if (stash_.size() > 24) {
+                const size_t safe_n = stash_.size() - 24;
+                if (cur_keep_) {
+                    if (!WriteOut(stash_.data(), safe_n)) return false;
+                }
+                cur_dd_streamed_ += safe_n;
+                stash_.erase(stash_.begin(), stash_.begin() + static_cast<std::ptrdiff_t>(safe_n));
+            }
+            if (in_pos < len) continue;
+            break;
+        }
+    }
+    return true;
+}
+
+bool EpubStreamCompactor::Finish()
+{
+    if (state_ == State::kFailed) return false;
+    if (state_ == State::kProbeMagic) {
+        if (stash_.empty()) return Fail("Empty book upload");
+        return WriteOut(stash_.data(), stash_.size());
+    }
+    if (!is_zip_) {
+        return true;
+    }
+    if (state_ != State::kZipDrainCentralDir && state_ != State::kZipReadHeader) {
+        return Fail("Truncated EPUB archive upload");
+    }
+    if (kept_.empty()) {
+        return Fail("EPUB contains no readable XHTML/XML text chapters");
+    }
+
+    const uint32_t cd_offset = static_cast<uint32_t>(bytes_written_);
+    for (const auto &r : kept_) {
+        uint8_t cdh[46];
+        std::memset(cdh, 0, sizeof(cdh));
+        WriteLe32(cdh + 0, 0x02014B50U);
+        WriteLe16(cdh + 4, 20);
+        WriteLe16(cdh + 6, r.version_needed ? r.version_needed : 20);
+        WriteLe16(cdh + 8, r.flags);
+        WriteLe16(cdh + 10, r.method);
+        WriteLe16(cdh + 12, r.mod_time);
+        WriteLe16(cdh + 14, r.mod_date);
+        WriteLe32(cdh + 16, r.crc32);
+        WriteLe32(cdh + 20, r.comp_size);
+        WriteLe32(cdh + 24, r.uncomp_size);
+        WriteLe16(cdh + 28, static_cast<uint16_t>(r.name.size()));
+        WriteLe16(cdh + 30, 0);
+        WriteLe16(cdh + 32, 0);
+        WriteLe16(cdh + 34, 0);
+        WriteLe16(cdh + 36, 0);
+        WriteLe32(cdh + 38, 0);
+        WriteLe32(cdh + 42, r.local_hdr_offset);
+        if (!WriteOut(cdh, sizeof(cdh)) || !WriteOut(r.name.data(), r.name.size())) {
+            return false;
+        }
+    }
+    const uint32_t cd_size = static_cast<uint32_t>(bytes_written_) - cd_offset;
+    uint8_t eocd[22];
+    std::memset(eocd, 0, sizeof(eocd));
+    WriteLe32(eocd + 0, 0x06054B50U);
+    WriteLe16(eocd + 8, static_cast<uint16_t>(kept_.size()));
+    WriteLe16(eocd + 10, static_cast<uint16_t>(kept_.size()));
+    WriteLe32(eocd + 12, cd_size);
+    WriteLe32(eocd + 16, cd_offset);
+    WriteLe16(eocd + 20, 0);
+    return WriteOut(eocd, sizeof(eocd));
+}
 
 std::string HtmlToDisplayText(const char *html,
                               size_t html_len,
@@ -496,7 +892,6 @@ std::string HtmlToDisplayText(const char *html,
     size_t i = 0;
     while (i < html_len) {
         if (html[i] == '<') {
-            /* HTML Comment <!-- ... --> */
             if (i + 3 < html_len && html[i + 1] == '!' &&
                 html[i + 2] == '-' && html[i + 3] == '-') {
                 size_t end_c = i + 4;
@@ -507,7 +902,6 @@ std::string HtmlToDisplayText(const char *html,
                 i = (end_c + 2 < html_len) ? (end_c + 3) : html_len;
                 continue;
             }
-            /* CDATA <![CDATA[ ... ]]> */
             if (i + 8 < html_len && std::memcmp(html + i, "<![CDATA[", 9) == 0) {
                 size_t end_cd = i + 9;
                 while (end_cd + 2 < html_len && std::memcmp(html + end_cd, "]]>", 3) != 0) {
@@ -636,7 +1030,6 @@ std::string HtmlToDisplayText(const char *html,
         ++i;
     }
 
-    /* Trim leading/trailing whitespace */
     std::string clean = NormalizeUtf8ToDisplayAscii(
         utf8_accum.data(), utf8_accum.size(), transliterate_utf8);
     while (!clean.empty() && (clean.front() == '\n' || clean.front() == ' ')) {
@@ -668,6 +1061,16 @@ void EpubBook::Close()
     cached_chapter_text_.shrink_to_fit();
 }
 
+const char *EpubBook::FormatName() const
+{
+    if (!is_open_) return "unknown";
+    if (!is_plain_text_) return "epub";
+    if (EndsWithIgnoreCase(file_path_, ".md") || EndsWithIgnoreCase(file_path_, ".markdown")) {
+        return "markdown";
+    }
+    return "text";
+}
+
 const EpubBook::ZipEntry *EpubBook::FindEntryCaseInsensitive(const std::string &path) const
 {
     for (const auto &e : zip_entries_) {
@@ -688,7 +1091,7 @@ bool EpubBook::ExtractZipEntry(const ZipEntry &entry,
     *out_buf = nullptr;
     *out_len = 0;
     if (entry.uncomp_size > kMaxSingleEntryBytes) {
-        if (out_error) *out_error = "Chapter exceeds 2 MB PSRAM limit";
+        if (out_error) *out_error = "Chapter exceeds 6 MB PSRAM limit";
         return false;
     }
 
@@ -730,9 +1133,9 @@ bool EpubBook::ExtractZipEntry(const ZipEntry &entry,
     bool ok = false;
     if (entry.uncomp_size == 0) {
         ok = true;
-    } else if (entry.method == 0) { /* STORE */
+    } else if (entry.method == 0) {
         ok = (std::fread(buf, 1, entry.uncomp_size, fp) == entry.uncomp_size);
-    } else if (entry.method == 8) { /* Raw DEFLATE */
+    } else if (entry.method == 8) {
         ok = InflateRawDeflateStream(fp, entry.comp_size, buf, entry.uncomp_size);
     } else {
         if (out_error) *out_error = "Unsupported ZIP compression method";
@@ -807,13 +1210,9 @@ bool EpubBook::Open(const char *file_path, std::string *out_error)
 
 bool EpubBook::OpenPlainText(std::string *out_error)
 {
-    if (file_size_ > 4 * 1024 * 1024) {
-        if (out_error) *out_error = "Plain text file exceeds 4 MB";
-        return false;
-    }
     is_plain_text_ = true;
 
-    /* Split plain TXT/MD into ~24 KB sections on paragraph boundaries for snappy paging. */
+    /* Split plain TXT/MD of any size into ~24 KB streamed sections on line/UTF-8 boundaries. */
     constexpr size_t kChunkTarget = 24 * 1024;
     std::FILE *fp = std::fopen(file_path_.c_str(), "rb");
     if (!fp) {
@@ -821,18 +1220,49 @@ bool EpubBook::OpenPlainText(std::string *out_error)
         return false;
     }
 
+    /* Extract first Markdown `# Heading` as book title if present */
+    {
+        char head_buf[256] = {0};
+        const size_t hgot = std::fread(head_buf, 1, sizeof(head_buf) - 1, fp);
+        size_t p = 0;
+        while (p < hgot && (head_buf[p] == ' ' || head_buf[p] == '\n' || head_buf[p] == '\r' ||
+                            static_cast<unsigned char>(head_buf[p]) == 0xEF ||
+                            static_cast<unsigned char>(head_buf[p]) == 0xBB ||
+                            static_cast<unsigned char>(head_buf[p]) == 0xBF)) {
+            ++p;
+        }
+        if (p + 2 < hgot && head_buf[p] == '#' && head_buf[p + 1] == ' ') {
+            p += 2;
+            size_t e = p;
+            while (e < hgot && head_buf[e] != '\n' && head_buf[e] != '\r') ++e;
+            if (e > p) {
+                title_.assign(head_buf + p, std::min<size_t>(e - p, 80));
+            }
+        }
+    }
+
     size_t offset = 0;
     int sec_num = 1;
     while (offset < file_size_) {
         size_t len = std::min(kChunkTarget, file_size_ - offset);
         if (offset + len < file_size_) {
-            /* Extend up to 1 KB looking for a newline so words aren't cut across sections */
             uint8_t tail[1024];
             std::fseek(fp, static_cast<long>(offset + len), SEEK_SET);
             const size_t got = std::fread(tail, 1, sizeof(tail), fp);
+            bool found_nl = false;
             for (size_t k = 0; k < got; ++k) {
                 ++len;
-                if (tail[k] == '\n') break;
+                if (tail[k] == '\n') {
+                    found_nl = true;
+                    break;
+                }
+            }
+            if (!found_nl && got > 0) {
+                /* Avoid splitting a multi-byte UTF-8 CJK codepoint across section boundaries */
+                while (len > kChunkTarget &&
+                       (tail[len - kChunkTarget - 1] & 0xC0U) == 0x80U) {
+                    --len;
+                }
             }
         }
         EpubChapterInfo info;
@@ -857,12 +1287,17 @@ bool EpubBook::OpenZipEpub(std::string *out_error)
         return false;
     }
 
-    /* Locate End of Central Directory (0x06054b50) near end of file. */
     const size_t search_len = std::min<size_t>(file_size_, 65557);
     const size_t search_ofs = file_size_ - search_len;
-    std::vector<uint8_t> tail(search_len);
+    uint8_t *tail = static_cast<uint8_t *>(note4_psram_alloc(search_len));
+    if (!tail) {
+        std::fclose(fp);
+        if (out_error) *out_error = "Out of memory reading EOCD";
+        return false;
+    }
     if (std::fseek(fp, static_cast<long>(search_ofs), SEEK_SET) != 0 ||
-        std::fread(tail.data(), 1, search_len, fp) != search_len) {
+        std::fread(tail, 1, search_len, fp) != search_len) {
+        note4_psram_free(tail);
         std::fclose(fp);
         if (out_error) *out_error = "Cannot read ZIP directory";
         return false;
@@ -876,6 +1311,7 @@ bool EpubBook::OpenZipEpub(std::string *out_error)
         }
     }
     if (eocd_idx < 0) {
+        note4_psram_free(tail);
         std::fclose(fp);
         if (out_error) *out_error = "Not a valid ZIP/EPUB (missing EOCD)";
         return false;
@@ -885,50 +1321,60 @@ bool EpubBook::OpenZipEpub(std::string *out_error)
     const uint16_t total_entries = ReadLe16(eocd + 10);
     const uint32_t cd_size = ReadLe32(eocd + 12);
     const uint32_t cd_offset = ReadLe32(eocd + 16);
+    note4_psram_free(tail);
 
-    if (cd_offset >= file_size_ || cd_size > 1024 * 1024) {
+    if (cd_offset >= file_size_ || cd_size == 0 || cd_size > kMaxCentralDirBytes) {
         std::fclose(fp);
         if (out_error) *out_error = "Corrupt ZIP central directory";
         return false;
     }
 
-    std::vector<uint8_t> cd(cd_size);
-    if (std::fseek(fp, static_cast<long>(cd_offset), SEEK_SET) != 0 ||
-        std::fread(cd.data(), 1, cd_size, fp) != cd_size) {
+    /* Stream Central Directory entries directly from FILE* without allocating huge internal buffers */
+    if (std::fseek(fp, static_cast<long>(cd_offset), SEEK_SET) != 0) {
         std::fclose(fp);
-        if (out_error) *out_error = "Failed reading central directory";
+        if (out_error) *out_error = "Failed seeking central directory";
         return false;
     }
-    std::fclose(fp);
 
-    size_t pos = 0;
     const size_t cap = std::min<size_t>(total_entries, kMaxCentralDirEntries);
-    zip_entries_.reserve(cap);
-
-    for (size_t idx = 0; idx < cap && pos + 46 <= cd_size; ++idx) {
-        if (ReadLe32(&cd[pos]) != 0x02014B50U) {
+    size_t consumed_cd = 0;
+    for (size_t idx = 0; idx < cap && consumed_cd + 46 <= cd_size; ++idx) {
+        uint8_t cdh[46];
+        if (std::fread(cdh, 1, sizeof(cdh), fp) != sizeof(cdh) ||
+            ReadLe32(cdh) != 0x02014B50U) {
             break;
         }
-        const uint16_t method = ReadLe16(&cd[pos + 10]);
-        const uint32_t comp_sz = ReadLe32(&cd[pos + 20]);
-        const uint32_t uncomp_sz = ReadLe32(&cd[pos + 24]);
-        const uint16_t name_len = ReadLe16(&cd[pos + 28]);
-        const uint16_t extra_len = ReadLe16(&cd[pos + 30]);
-        const uint16_t comment_len = ReadLe16(&cd[pos + 32]);
-        const uint32_t local_ofs = ReadLe32(&cd[pos + 42]);
+        const uint16_t method = ReadLe16(cdh + 10);
+        const uint32_t comp_sz = ReadLe32(cdh + 20);
+        const uint32_t uncomp_sz = ReadLe32(cdh + 24);
+        const uint16_t name_len = ReadLe16(cdh + 28);
+        const uint16_t extra_len = ReadLe16(cdh + 30);
+        const uint16_t comment_len = ReadLe16(cdh + 32);
+        const uint32_t local_ofs = ReadLe32(cdh + 42);
 
-        if (pos + 46 + name_len > cd_size) break;
-        ZipEntry ze;
-        ze.name.assign(reinterpret_cast<const char *>(&cd[pos + 46]), name_len);
-        ze.method = method;
-        ze.comp_size = comp_sz;
-        ze.uncomp_size = uncomp_sz;
-        ze.local_hdr_offset = local_ofs;
-        if (!ze.name.empty() && ze.name.back() != '/') {
-            zip_entries_.push_back(ze);
+        if (name_len == 0 || name_len > 1024 ||
+            consumed_cd + 46 + name_len + extra_len + comment_len > cd_size) {
+            break;
         }
-        pos += 46 + static_cast<size_t>(name_len) + extra_len + comment_len;
+        std::string ename(name_len, '\0');
+        if (std::fread(&ename[0], 1, name_len, fp) != name_len) break;
+        if (extra_len + comment_len > 0) {
+            if (std::fseek(fp, static_cast<long>(extra_len + comment_len), SEEK_CUR) != 0) break;
+        }
+        consumed_cd += 46 + static_cast<size_t>(name_len) + extra_len + comment_len;
+
+        /* Only index text/metadata entries in RAM so books with thousands of images stay tiny */
+        if (ShouldKeepEpubZipEntry(ename, comp_sz)) {
+            ZipEntry ze;
+            ze.name = std::move(ename);
+            ze.method = method;
+            ze.comp_size = comp_sz;
+            ze.uncomp_size = uncomp_sz;
+            ze.local_hdr_offset = local_ofs;
+            zip_entries_.push_back(std::move(ze));
+        }
     }
+    std::fclose(fp);
 
     /* Step 1: Parse META-INF/container.xml to locate the root OPF file. */
     std::string opf_path;
@@ -956,7 +1402,6 @@ bool EpubBook::OpenZipEpub(std::string *out_error)
         }
     }
 
-    /* Fallback scan for any *.opf if container.xml was missing. */
     if (opf_path.empty()) {
         for (const auto &e : zip_entries_) {
             if (EndsWithIgnoreCase(e.name, ".opf")) {
@@ -1154,7 +1599,7 @@ bool EpubBook::LoadChapterText(size_t chapter_index,
         &detected_heading);
     note4_psram_free(raw_html);
 
-    if (!detected_heading.empty() && detected_heading.size() <= 48) {
+    if (!detected_heading.empty() && detected_heading.size() <= 64) {
         ch.display_title = detected_heading;
     }
     if (cached_chapter_text_.empty()) {

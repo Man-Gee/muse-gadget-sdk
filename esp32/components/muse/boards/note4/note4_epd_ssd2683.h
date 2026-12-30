@@ -105,6 +105,7 @@ bool note4_epd_needs_clean(note4_epd_handle_t handle);
 
 esp_err_t note4_epd_clear_and_power_off(note4_epd_handle_t handle);
 uint32_t note4_epd_get_refresh_count(note4_epd_handle_t handle);
+void note4_epd_copy_shadow_as_2bpp(note4_epd_handle_t handle, uint8_t *out_2bpp, size_t cap);
 
 #ifdef __cplusplus
 }

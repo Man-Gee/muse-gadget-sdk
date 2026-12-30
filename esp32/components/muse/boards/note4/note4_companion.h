@@ -1,6 +1,7 @@
 /*
  * ZecTrix NOTE4 Unified Mode, Proportional Companion UI, Rich Markdown Chat,
- * Context-Aware eBook Reader, Interactive Checklist, Two-Way NFC & Standby Clock
+ * Persistent Card Stack, Interactive Prompts, Context-Aware eBook Reader,
+ * Interactive Checklist, Two-Way NFC & Zero-Wake Battery-Saver Standby
  */
 #ifndef NOTE4_COMPANION_H_
 #define NOTE4_COMPANION_H_
@@ -16,6 +17,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+struct cJSON;
 
 typedef enum {
     NOTE4_MODE_MUSE = 0,
@@ -60,6 +63,7 @@ esp_err_t note4_companion_init(note4_epd_handle_t epd,
                                note4_rotation_apply_cb_t rot_cb,
                                note4_power_off_cb_t power_off_cb);
 esp_err_t note4_companion_ensure_storage(void);
+bool note4_companion_has_ext_book_storage(void);
 
 void note4_companion_update_power_cache(int pct, int mv, bool charging, bool full);
 
@@ -78,6 +82,7 @@ bool note4_companion_has_pending_render(void);
 bool note4_companion_has_pending_work(void);
 uint32_t note4_companion_recommended_worker_wait_ms(void);
 bool note4_companion_is_agent_card_shown(void);
+bool note4_companion_is_prompt_shown(void);
 bool note4_companion_should_mute_pa(void);
 bool note4_companion_owns_screen(void);
 bool note4_companion_is_standby(void);
@@ -92,6 +97,14 @@ bool note4_companion_is_menu_open(void);
 bool note4_companion_is_page_scroll_mode(void);
 bool note4_companion_is_native_menu_active(void);
 bool note4_companion_is_hd_gray4_enabled(void);
+
+/* Hardware SSD2683 refresh stage & committed framebuffer hooks */
+void note4_companion_on_epd_refresh_begin(const char *refresh_type);
+void note4_companion_on_epd_refresh_committed(bool ok,
+                                              const char *refresh_type,
+                                              const uint8_t *committed_2bpp,
+                                              size_t len,
+                                              const char *err_name);
 
 /* Transcript visibility & unified FACE caption provider */
 bool note4_companion_should_show_user_transcript(void);
@@ -136,7 +149,22 @@ void note4_companion_on_ble_subs_words(uint16_t reply_id,
                                        const char *chunk_utf8);
 void note4_companion_notify_muse_image(bool active, int duration_ms);
 
-/* Muse Agent gadget command handlers */
+/* Muse Agent v5 structured command & telemetry interface */
+bool note4_agent_handles_command(const char *command);
+struct cJSON *note4_agent_handle_command(const char *command,
+                                         struct cJSON *params,
+                                         const char *request_id,
+                                         uint64_t session_generation);
+void note4_agent_augment_health_json(struct cJSON *health);
+void note4_agent_on_result_ack(const char *request_id, bool sent_ok);
+void note4_agent_notify_external_display(const char *source_cmd, const char *content_ref);
+bool note4_agent_check_side_effect_envelope(const char *command,
+                                            struct cJSON *params,
+                                            const char *request_id,
+                                            uint64_t session_generation,
+                                            struct cJSON **out_early_reply);
+
+/* Legacy direct C helpers preserved for HTTP portal & compatibility */
 bool note4_agent_show_markdown(const char *title, const char *markdown_utf8, bool save_memo);
 bool note4_agent_show_text(const char *title, const char *text, bool save_memo);
 void note4_agent_clear_overlay(void);

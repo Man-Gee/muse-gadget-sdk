@@ -1,5 +1,6 @@
 /*
- * LAN HTTP Book Upload, Rich Markdown, Chat Export, Clock Sync & Wi-Fi OTA Portal
+ * LAN HTTP Book Upload (Unlimited Size via Streaming EPUB Media/Font Compactor
+ * + Dual LittleFS /files & /books_ext), Rich Markdown, Chat Export, Clock Sync & Wi-Fi OTA Portal
  */
 #include "note4_http_server.h"
 
@@ -29,6 +30,7 @@
 #include "sdkconfig.h"
 
 #include "note4_companion.h"
+#include "note4_epub.h"
 #include "note4_nfc_nt3h.h"
 #include "note4_pins.h"
 #include "note4_rtc_pcf8563.h"
@@ -191,11 +193,11 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
         <h2>Upload EPUB / TXT / Markdown Books</h2>
         <label class="drop" id="dropZone">
           <input type="file" id="fileIn" accept=".epub,.txt,.md">
-          <strong>Click or drop an .epub, .txt, or .md file</strong><br>
-          <span class="muted">Streams directly into 4 MB LittleFS library</span>
+          <strong>Click or drop an .epub, .txt, or .md file (no size limit)</strong><br>
+          <span class="muted">Auto-strips embedded fonts/media &amp; streams into 6 MB dual-LittleFS library</span>
         </label>
         <div class="row" style="margin-top:8px">
-          <label class="muted"><input type="checkbox" id="keepLib" checked> Keep in multi-book library (<code>/files/books/</code>)</label>
+          <label class="muted"><input type="checkbox" id="keepLib" checked> Keep in multi-book library</label>
         </div>
         <div class="bar" id="pBar"><div id="pFill"></div></div>
         <div class="muted" id="upMsg" style="margin-top:6px"></div>
@@ -211,7 +213,7 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
 
       <div class="card">
         <h2>Desk Sticky Memo &amp; Interactive Checklist</h2>
-        <textarea id="memoTxt" rows="4" maxlength="2000" placeholder="- [ ] Review chapter 3&#10;- [x] Flash NOTE4 v3.6"></textarea>
+        <textarea id="memoTxt" rows="4" maxlength="2000" placeholder="- [ ] Review chapter 3&#10;- [x] Flash NOTE4 v5"></textarea>
         <div class="row">
           <button onclick="pushMemo(true)">Push &amp; Open Checklist</button>
           <button class="sec" onclick="pushMemo(false)">Save Quietly</button>
@@ -250,7 +252,7 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
       </div>
 
       <div class="card">
-        <h2>Clock, Timezone &amp; Zero-mW Standby</h2>
+        <h2>Clock, Timezone &amp; Zero-mW Sleep</h2>
         <div class="row" style="margin-bottom:8px">
           <select id="tzSel" style="flex:1;margin:0">
             <option value="-480">UTC-8 (PST)</option>
@@ -293,7 +295,7 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
         <h2>Wi-Fi Firmware OTA Update</h2>
         <label class="drop" id="otaDrop">
           <input type="file" id="otaIn" accept=".bin">
-          <strong>Drop signed <code>homehub.bin</code> here</strong><br>
+          <strong>Drop signed <code>muse-gadget.bin</code> here</strong><br>
           <span class="muted">Verifies RSA signature &amp; reboots automatically</span>
         </label>
         <div class="bar" id="otaBar"><div id="otaFill"></div></div>
@@ -364,22 +366,124 @@ async function syncClock(withEpoch){
   $('cfgMsg').textContent=r.ok?'Synced to RTC!':'Failed';
   await refreshStatus();setTimeout(reloadBmp,600);
 }
-function uploadFile(file){
+function keepZipAsset(nm,csz){
+  if(!nm||nm.endsWith('/'))return false;
+  if(nm==='mimetype')return true;
+  const lc=nm.toLowerCase();
+  const drop=['.ttf','.otf','.ttc','.woff','.woff2','.eot','.jpg','.jpeg','.png','.gif','.webp','.bmp','.tif','.tiff','.ico','.svg','.avif','.heic','.mp3','.m4a','.aac','.ogg','.wav','.flac','.mp4','.m4v','.webm','.mov','.avi','.pdf','.swf'];
+  for(const e of drop)if(lc.endsWith(e))return false;
+  if(lc.endsWith('.css')||lc.endsWith('.js'))return csz>0&&csz<=8192;
+  const keep=['.xml','.opf','.ncx','.xhtml','.html','.htm','.txt','.md'];
+  for(const e of keep)if(lc.endsWith(e))return true;
+  return csz<=32768;
+}
+async function compactEpubBlob(file){
+  if(!file.name.toLowerCase().endsWith('.epub')||file.size<524288)return {blob:file,stripped:0};
+  try{
+    const tailLen=Math.min(file.size,65557);
+    const tailBuf=new Uint8Array(await file.slice(file.size-tailLen,file.size).arrayBuffer());
+    const dv=new DataView(tailBuf.buffer);
+    let eocd=-1;
+    for(let k=tailLen-22;k>=0;k--){if(dv.getUint32(k,true)===0x06054b50){eocd=k;break;}}
+    if(eocd<0)return {blob:file,stripped:0};
+    const totalEnt=dv.getUint16(eocd+10,true);
+    const cdSize=dv.getUint32(eocd+12,true);
+    const cdOfs=dv.getUint32(eocd+16,true);
+    if(cdOfs>=file.size||cdSize===0||cdSize>8388608)return {blob:file,stripped:0};
+    const cdBuf=new Uint8Array(await file.slice(cdOfs,cdOfs+cdSize).arrayBuffer());
+    const cdv=new DataView(cdBuf.buffer);
+    const dec=new TextDecoder();
+    const enc=new TextEncoder();
+    const parts=[];
+    const cdParts=[];
+    let outOfs=0,pos=0,kept=0,stripped=0;
+    for(let i=0;i<totalEnt&&pos+46<=cdSize;i++){
+      if(cdv.getUint32(pos,true)!==0x02014b50)break;
+      const verNeed=cdv.getUint16(pos+6,true);
+      const flg=cdv.getUint16(pos+8,true)&~0x0008;
+      const mth=cdv.getUint16(pos+10,true);
+      const mtime=cdv.getUint16(pos+12,true);
+      const mdate=cdv.getUint16(pos+14,true);
+      const crc=cdv.getUint32(pos+16,true);
+      const csz=cdv.getUint32(pos+20,true);
+      const usz=cdv.getUint32(pos+24,true);
+      const nlen=cdv.getUint16(pos+28,true);
+      const elen=cdv.getUint16(pos+30,true);
+      const clen=cdv.getUint16(pos+32,true);
+      const lofs=cdv.getUint32(pos+42,true);
+      if(pos+46+nlen>cdSize)break;
+      const nameBytes=cdBuf.subarray(pos+46,pos+46+nlen);
+      const nm=dec.decode(nameBytes);
+      pos+=46+nlen+elen+clen;
+      if(!keepZipAsset(nm,csz)){if(!nm.endsWith('/'))stripped++;continue;}
+      const lhBuf=new Uint8Array(await file.slice(lofs,lofs+30).arrayBuffer());
+      const ldv=new DataView(lhBuf.buffer);
+      if(ldv.getUint32(0,true)!==0x04034b50)return {blob:file,stripped:0};
+      const lnlen=ldv.getUint16(26,true),lelen=ldv.getUint16(28,true);
+      const dataStart=lofs+30+lnlen+lelen;
+      const newLh=new Uint8Array(30+ nameBytes.length);
+      const nldv=new DataView(newLh.buffer);
+      nldv.setUint32(0,0x04034b50,true);nldv.setUint16(4,verNeed||20,true);
+      nldv.setUint16(6,flg,true);nldv.setUint16(8,mth,true);
+      nldv.setUint16(10,mtime,true);nldv.setUint16(12,mdate,true);
+      nldv.setUint32(14,crc,true);nldv.setUint32(18,csz,true);
+      nldv.setUint32(22,usz,true);nldv.setUint16(26,nameBytes.length,true);nldv.setUint16(28,0,true);
+      newLh.set(nameBytes,30);
+      const thisLocalOfs=outOfs;
+      parts.push(newLh);
+      parts.push(file.slice(dataStart,dataStart+csz));
+      outOfs+=newLh.length+csz;
+      const newCd=new Uint8Array(46+nameBytes.length);
+      const ncdv=new DataView(newCd.buffer);
+      ncdv.setUint32(0,0x02014b50,true);ncdv.setUint16(4,20,true);ncdv.setUint16(6,verNeed||20,true);
+      ncdv.setUint16(8,flg,true);ncdv.setUint16(10,mth,true);
+      ncdv.setUint16(12,mtime,true);ncdv.setUint16(14,mdate,true);
+      ncdv.setUint32(16,crc,true);ncdv.setUint32(20,csz,true);ncdv.setUint32(24,usz,true);
+      ncdv.setUint16(28,nameBytes.length,true);ncdv.setUint32(42,thisLocalOfs,true);
+      newCd.set(nameBytes,46);
+      cdParts.push(newCd);
+      kept++;
+    }
+    if(kept===0||stripped===0)return {blob:file,stripped:0};
+    let newCdSz=0;for(const c of cdParts){parts.push(c);newCdSz+=c.length;}
+    const eocdOut=new Uint8Array(22);const edv=new DataView(eocdOut.buffer);
+    edv.setUint32(0,0x06054b50,true);edv.setUint16(8,kept,true);edv.setUint16(10,kept,true);
+    edv.setUint32(12,newCdSz,true);edv.setUint32(16,outOfs,true);
+    parts.push(eocdOut);
+    return {blob:new Blob(parts,{type:'application/epub+zip'}),stripped};
+  }catch(e){return {blob:file,stripped:0};}
+}
+async function uploadFile(file){
   if(!file)return;
   const lib=$('keepLib').checked;
   const url=lib?('/api/books?name='+encodeURIComponent(file.name)):'/book';
   $('pBar').style.display='block';$('pFill').style.width='0%';
-  $('upMsg').textContent='Uploading '+file.name+'...';
+  $('upMsg').textContent='Preparing '+file.name+' ('+(file.size/1048576).toFixed(2)+' MB)...';
+  const prep=await compactEpubBlob(file);
+  const sendBlob=prep.blob;
+  $('upMsg').textContent=prep.stripped>0
+    ?`Uploading ${file.name} (compacted ${(file.size/1048576).toFixed(1)} MB → ${(sendBlob.size/1024).toFixed(0)} KB, stripped ${prep.stripped} fonts/images)...`
+    :`Uploading ${file.name}...`;
   const xhr=new XMLHttpRequest();
   xhr.open('PUT',url,true);
   const p=$('pinIn').value.trim();if(p)xhr.setRequestHeader('X-Note4-Pin',p);
   xhr.upload.onprogress=e=>{if(e.lengthComputable)$('pFill').style.width=Math.round(e.loaded*100/e.total)+'%';};
   xhr.onload=async()=>{
-    $('upMsg').textContent=xhr.status===200?('Uploaded '+file.name+' ('+(file.size/1024).toFixed(1)+' KB)'):('Error '+xhr.status+': '+xhr.responseText);
+    if(xhr.status===200){
+      let info=`Uploaded ${file.name}`;
+      try{
+        const j=JSON.parse(xhr.responseText);
+        const totStrip=(prep.stripped||0)+(j.stripped_assets||0);
+        info+=` (stored ${(j.bytes_stored/1024).toFixed(1)} KB`+(totStrip?`, stripped ${totStrip} media/font assets`:'')+`)`;
+      }catch(e){}
+      $('upMsg').textContent=info;
+    }else{
+      $('upMsg').textContent='Error '+xhr.status+': '+xhr.responseText;
+    }
     await refreshStatus();setTimeout(reloadBmp,700);
   };
   xhr.onerror=()=>{$('upMsg').textContent='Network error during upload';};
-  xhr.send(file);
+  xhr.send(sendBlob);
 }
 function uploadOta(file){
   if(!file)return;
@@ -424,7 +528,7 @@ async function loadPower(reset){
     $('pwrSummary').innerHTML=
       `<strong>${m.running?'On Battery':'USB Connected'}</strong> &middot; Run: ${hrs}${drain} &middot; Tool Channel: <strong>${vmUp}</strong><br>`+
       `Gauge: ${bPct} (${bMv})<br>`+
-      `Light Sleep: <strong>${m.slept??0}%</strong> (${m.sleeps??0} wakes) &middot; Resting: ${m.resting??0}% &middot; Busy: ${m.busy??0}%<br>`+
+      `Light Sleep: <strong>${m.slept??0}%</strong> (${m.sleept??m.sleeps??0} wakes) &middot; Resting: ${m.resting??0}% &middot; Busy: ${m.busy??0}%<br>`+
       `Top PM Locks: <code>${locks}</code>`;
   }catch(e){$('pwrSummary').textContent='Battery telemetry unavailable';}
 }
@@ -466,34 +570,131 @@ std::string SanitizeBookFilename(const char *raw)
     if (!raw) return "book.epub";
     std::string decoded = UrlDecode(raw);
 
+    /* Strip any directory prefix */
+    const size_t slash = decoded.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        decoded = decoded.substr(slash + 1);
+    }
+
     std::string clean;
-    for (char ch : decoded) {
-        if (std::isalnum(static_cast<unsigned char>(ch)) ||
-            ch == '.' || ch == '-' || ch == '_' || ch == ' ') {
-            if (ch == ' ') ch = '_';
-            clean.push_back(ch);
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        const unsigned char uch = static_cast<unsigned char>(decoded[i]);
+        if (std::isalnum(uch) || uch == '.' || uch == '-' || uch == '_' || uch >= 0x80U) {
+            clean.push_back(static_cast<char>(uch));
+        } else if (uch == ' ') {
+            clean.push_back('_');
         }
     }
     while (!clean.empty() && clean.front() == '.') {
         clean.erase(clean.begin());
     }
+    while (clean.find("..") != std::string::npos) {
+        const size_t p = clean.find("..");
+        clean.replace(p, 2, ".");
+    }
     if (clean.empty()) {
         clean = "book.epub";
     }
     if (clean.size() > 56) {
-        clean = clean.substr(clean.size() - 56);
+        /* Preserve file extension and UTF-8 character boundary */
+        const size_t dot = clean.find_last_of('.');
+        const std::string ext = (dot != std::string::npos && clean.size() - dot <= 8)
+                                    ? clean.substr(dot)
+                                    : std::string();
+        size_t keep = 56 - ext.size();
+        while (keep > 0 && (static_cast<unsigned char>(clean[keep]) & 0xC0U) == 0x80U) {
+            --keep;
+        }
+        clean = clean.substr(0, keep) + ext;
     }
     return clean;
 }
 
-esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_t max_bytes)
+void GetCombinedBookStorageInfo(size_t *out_total, size_t *out_used,
+                                size_t *out_files_free, size_t *out_ext_free)
 {
-    if (req->content_len == 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty upload body");
-        return ESP_FAIL;
+    note4_companion_ensure_storage();
+    size_t f_tot = 0, f_used = 0;
+    size_t e_tot = 0, e_used = 0;
+    (void)esp_littlefs_info("files", &f_tot, &f_used);
+    if (note4_companion_has_ext_book_storage()) {
+        (void)esp_littlefs_info("apps", &e_tot, &e_used);
     }
-    if (req->content_len > max_bytes) {
-        httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "File exceeds LittleFS limit");
+    if (out_total) *out_total = f_tot + e_tot;
+    if (out_used) *out_used = f_used + e_used;
+    if (out_files_free) *out_files_free = (f_tot > f_used) ? (f_tot - f_used) : 0;
+    if (out_ext_free) *out_ext_free = (e_tot > e_used) ? (e_tot - e_used) : 0;
+}
+
+std::string ResolveExistingBookPath(const std::string &clean_name)
+{
+    if (clean_name == "book.epub") {
+        struct stat sb;
+        if (stat("/files/book.epub", &sb) == 0) return "/files/book.epub";
+    }
+    const std::string p1 = "/files/books/" + clean_name;
+    struct stat sb1;
+    if (stat(p1.c_str(), &sb1) == 0) return p1;
+
+    if (note4_companion_has_ext_book_storage()) {
+        const std::string p2 = "/books_ext/" + clean_name;
+        struct stat sb2;
+        if (stat(p2.c_str(), &sb2) == 0) return p2;
+    }
+    return std::string();
+}
+
+std::string ChooseDestBookPath(const std::string &clean_name, bool default_slot, size_t *out_vol_free)
+{
+    size_t f_free = 0, e_free = 0;
+    GetCombinedBookStorageInfo(nullptr, nullptr, &f_free, &e_free);
+
+    if (default_slot || clean_name == "book.epub") {
+        if (f_free >= 262144 || !note4_companion_has_ext_book_storage() || f_free >= e_free) {
+            if (out_vol_free) *out_vol_free = f_free;
+            return "/files/book.epub";
+        }
+        if (out_vol_free) *out_vol_free = e_free;
+        return "/books_ext/book.epub";
+    }
+
+    const std::string existing = ResolveExistingBookPath(clean_name);
+    if (!existing.empty()) {
+        struct stat sb;
+        const size_t reclaim = (stat(existing.c_str(), &sb) == 0 && sb.st_size > 0)
+                                   ? static_cast<size_t>(sb.st_size)
+                                   : 0;
+        const bool on_ext = (existing.compare(0, 11, "/books_ext/") == 0);
+        if (out_vol_free) *out_vol_free = (on_ext ? e_free : f_free) + reclaim;
+        return existing;
+    }
+
+    if (note4_companion_has_ext_book_storage() && e_free > f_free + 131072) {
+        if (out_vol_free) *out_vol_free = e_free;
+        return "/books_ext/" + clean_name;
+    }
+    if (out_vol_free) *out_vol_free = f_free;
+    return "/files/books/" + clean_name;
+}
+
+struct UploadStats {
+    uint64_t bytes_received = 0;
+    uint64_t bytes_stored = 0;
+    size_t stripped_assets = 0;
+};
+
+esp_err_t StreamBookUploadToStorage(httpd_req_t *req,
+                                    const std::string &dest_path,
+                                    size_t max_output_bytes,
+                                    UploadStats *out_stats)
+{
+    char te_hdr[48] = {0};
+    const bool is_chunked =
+        (httpd_req_get_hdr_value_str(req, "Transfer-Encoding", te_hdr, sizeof(te_hdr)) == ESP_OK &&
+         strcasestr(te_hdr, "chunked") != nullptr);
+
+    if (req->content_len == 0 && !is_chunked) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty upload body");
         return ESP_FAIL;
     }
 
@@ -508,7 +709,7 @@ esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_
         return ESP_FAIL;
     }
 
-    constexpr size_t kChunk = 4096;
+    constexpr size_t kChunk = 8192;
     uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!buf) buf = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_8BIT));
     if (!buf) {
@@ -518,10 +719,22 @@ esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_
         return ESP_FAIL;
     }
 
+    /* Leave 32 KB LittleFS metadata headroom for state/card/event stores */
+    const size_t safe_out_cap = (max_output_bytes > 49152) ? (max_output_bytes - 32768) : max_output_bytes;
+    note4::EpubStreamCompactor compactor(fp, safe_out_cap);
+
     size_t remaining = req->content_len;
-    while (remaining > 0) {
-        const int to_recv = static_cast<int>(std::min(remaining, kChunk));
+    for (;;) {
+        if (!is_chunked && remaining == 0) {
+            break;
+        }
+        const int to_recv = is_chunked
+                                ? static_cast<int>(kChunk)
+                                : static_cast<int>(std::min(remaining, kChunk));
         const int got = httpd_req_recv(req, reinterpret_cast<char *>(buf), to_recv);
+        if (got == 0 && is_chunked) {
+            break;
+        }
         if (got <= 0) {
             heap_caps_free(buf);
             std::fclose(fp);
@@ -531,18 +744,28 @@ esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_
             }
             return ESP_FAIL;
         }
-        if (std::fwrite(buf, 1, static_cast<size_t>(got), fp) != static_cast<size_t>(got)) {
+        if (!compactor.Feed(buf, static_cast<size_t>(got))) {
             heap_caps_free(buf);
             std::fclose(fp);
             unlink(tmp_path.c_str());
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "LittleFS full or write error");
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                compactor.ErrorMessage().c_str());
             return ESP_FAIL;
         }
         TouchPortalActivity();
-        remaining -= static_cast<size_t>(got);
+        if (!is_chunked) {
+            remaining -= static_cast<size_t>(got);
+        }
     }
 
     heap_caps_free(buf);
+    if (!compactor.Finish()) {
+        std::fclose(fp);
+        unlink(tmp_path.c_str());
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, compactor.ErrorMessage().c_str());
+        return ESP_FAIL;
+    }
+
     std::fflush(fp);
     std::fclose(fp);
 
@@ -552,6 +775,16 @@ esp_err_t StreamBodyToFile(httpd_req_t *req, const std::string &dest_path, size_
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Atomic rename failed");
         return ESP_FAIL;
     }
+
+    if (out_stats) {
+        out_stats->bytes_received = compactor.BytesReceived();
+        out_stats->bytes_stored = compactor.BytesWritten();
+        out_stats->stripped_assets = compactor.StrippedEntries();
+    }
+    ESP_LOGI(TAG, "Stored book (%llu B received -> %llu B stored, %u media/font assets stripped)",
+             static_cast<unsigned long long>(compactor.BytesReceived()),
+             static_cast<unsigned long long>(compactor.BytesWritten()),
+             static_cast<unsigned>(compactor.StrippedEntries()));
     return ESP_OK;
 }
 
@@ -564,13 +797,22 @@ esp_err_t HandleGetRoot(httpd_req_t *req)
 esp_err_t HandlePutDefaultBook(httpd_req_t *req)
 {
     if (!CheckPinAuth(req)) return ESP_OK;
-    const std::string target = "/files/book.epub";
-    if (StreamBodyToFile(req, target, 10 * 1024 * 1024) != ESP_OK) {
+    size_t vol_free = 0;
+    const std::string target = ChooseDestBookPath("book.epub", true, &vol_free);
+    UploadStats st{};
+    if (StreamBookUploadToStorage(req, target, vol_free, &st) != ESP_OK) {
         return ESP_FAIL;
     }
     note4_companion_select_book(target.c_str(), true);
+    char resp[256];
+    std::snprintf(resp, sizeof(resp),
+                  "{\"ok\":true,\"path\":\"%s\",\"bytes_received\":%llu,\"bytes_stored\":%llu,\"stripped_assets\":%u}",
+                  JsonEscape(target.c_str()).c_str(),
+                  static_cast<unsigned long long>(st.bytes_received),
+                  static_cast<unsigned long long>(st.bytes_stored),
+                  static_cast<unsigned>(st.stripped_assets));
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true,\"path\":\"/files/book.epub\"}");
+    return httpd_resp_sendstr(req, resp);
 }
 
 esp_err_t HandleGetStatus(httpd_req_t *req)
@@ -579,8 +821,7 @@ esp_err_t HandleGetStatus(httpd_req_t *req)
     note4_companion_get_status(&st);
 
     size_t fs_total = 0, fs_used = 0;
-    note4_companion_ensure_storage();
-    (void)esp_littlefs_info("files", &fs_total, &fs_used);
+    GetCombinedBookStorageInfo(&fs_total, &fs_used, nullptr, nullptr);
 
     std::string json = "{";
     char num_buf[512];
@@ -639,17 +880,24 @@ esp_err_t HandleGetBooks(httpd_req_t *req)
 
     add_entry("book.epub", "/files/book.epub");
 
-    DIR *dir = opendir("/files/books");
-    if (dir) {
+    auto scan_dir = [&](const char *dir_path) {
+        DIR *dir = opendir(dir_path);
+        if (!dir) return;
         struct dirent *de = nullptr;
         while ((de = readdir(dir)) != nullptr) {
             if (de->d_name[0] == '.') continue;
             std::string nm(de->d_name);
             if (nm.size() > 5 && nm.substr(nm.size() - 5) == ".part") continue;
-            std::string full = std::string("/files/books/") + nm;
+            if (nm.size() > 4 && nm.substr(nm.size() - 4) == ".tmp") continue;
+            std::string full = std::string(dir_path) + "/" + nm;
             add_entry(nm.c_str(), full.c_str());
         }
         closedir(dir);
+    };
+
+    scan_dir("/files/books");
+    if (note4_companion_has_ext_book_storage()) {
+        scan_dir("/books_ext");
     }
     json += "]}";
 
@@ -661,40 +909,44 @@ esp_err_t HandlePutNamedBook(httpd_req_t *req)
 {
     if (!CheckPinAuth(req)) return ESP_OK;
 
-    char query[192] = {0};
-    char raw_name[96] = {0};
+    char query[256] = {0};
+    char raw_name[128] = {0};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         (void)httpd_query_key_value(query, "name", raw_name, sizeof(raw_name));
     }
     const std::string clean_name = SanitizeBookFilename(raw_name[0] ? raw_name : "book.epub");
-    const std::string dest = (clean_name == "book.epub")
-                                 ? "/files/book.epub"
-                                 : (std::string("/files/books/") + clean_name);
+    size_t vol_free = 0;
+    const std::string dest = ChooseDestBookPath(clean_name, false, &vol_free);
 
-    if (StreamBodyToFile(req, dest, 10 * 1024 * 1024) != ESP_OK) {
+    UploadStats st{};
+    if (StreamBookUploadToStorage(req, dest, vol_free, &st) != ESP_OK) {
         return ESP_FAIL;
     }
     note4_companion_select_book(dest.c_str(), true);
+    char resp[256];
+    std::snprintf(resp, sizeof(resp),
+                  "{\"ok\":true,\"path\":\"%s\",\"bytes_received\":%llu,\"bytes_stored\":%llu,\"stripped_assets\":%u}",
+                  JsonEscape(dest.c_str()).c_str(),
+                  static_cast<unsigned long long>(st.bytes_received),
+                  static_cast<unsigned long long>(st.bytes_stored),
+                  static_cast<unsigned>(st.stripped_assets));
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    return httpd_resp_sendstr(req, resp);
 }
 
 esp_err_t HandleSelectBook(httpd_req_t *req)
 {
     if (!CheckPinAuth(req)) return ESP_OK;
 
-    char query[192] = {0};
-    char raw_name[96] = {0};
+    char query[256] = {0};
+    char raw_name[128] = {0};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
         httpd_query_key_value(query, "name", raw_name, sizeof(raw_name)) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing ?name=");
     }
     const std::string clean = SanitizeBookFilename(raw_name);
-    const std::string full = (clean == "book.epub")
-                                 ? "/files/book.epub"
-                                 : (std::string("/files/books/") + clean);
-    struct stat sb;
-    if (stat(full.c_str(), &sb) != 0) {
+    const std::string full = ResolveExistingBookPath(clean);
+    if (full.empty()) {
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Book not found");
     }
     note4_companion_select_book(full.c_str(), false);
@@ -706,18 +958,18 @@ esp_err_t HandleDeleteBook(httpd_req_t *req)
 {
     if (!CheckPinAuth(req)) return ESP_OK;
 
-    char query[192] = {0};
-    char raw_name[96] = {0};
+    char query[256] = {0};
+    char raw_name[128] = {0};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
         httpd_query_key_value(query, "name", raw_name, sizeof(raw_name)) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing ?name=");
     }
     const std::string clean = SanitizeBookFilename(raw_name);
-    const std::string full = (clean == "book.epub")
-                                 ? "/files/book.epub"
-                                 : (std::string("/files/books/") + clean);
-    unlink(full.c_str());
-    note4_companion_notify_book_deleted(full.c_str());
+    const std::string full = ResolveExistingBookPath(clean);
+    if (!full.empty()) {
+        unlink(full.c_str());
+        note4_companion_notify_book_deleted(full.c_str());
+    }
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
@@ -827,13 +1079,6 @@ esp_err_t HandlePostConfig(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
-/*
- * Streaming Signed Wi-Fi Firmware OTA (`POST /api/ota` / `PUT /api/ota`):
- * - Coordinates with BLE MCUmgr SMP via `ota_claim(OTA_OWNER_WIFI)`
- * - Verifies ESP32-S3 magic byte (0xE9) & partition capacity
- * - Verifies SHA-256 + RSA signature inside `esp_ota_end()`
- * - Schedules clean 800-ms reboot with `GPIO17` battery latch held HIGH
- */
 esp_err_t HandlePostOta(httpd_req_t *req)
 {
     if (!CheckPinAuth(req)) return ESP_OK;
@@ -879,7 +1124,7 @@ esp_err_t HandlePostOta(httpd_req_t *req)
                 heap_caps_free(buf);
                 ota_release(OTA_OWNER_WIFI);
                 return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                                           "Not an ESP-IDF app image (upload build-muse-zectrix-note4/homehub.bin)");
+                                           "Not an ESP-IDF app image (upload build-muse-zectrix-note4/muse-gadget.bin)");
             }
             if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &ota_h) != ESP_OK) {
                 heap_caps_free(buf);
@@ -1069,7 +1314,7 @@ extern "C" esp_err_t note4_http_server_start(void)
     cfg.server_port = CONFIG_NOTE4_UPLOAD_SERVER_PORT;
     cfg.max_uri_handlers = 20;
     cfg.stack_size = 8192;
-    cfg.recv_wait_timeout = 30;
+    cfg.recv_wait_timeout = 45;
     cfg.send_wait_timeout = 15;
     cfg.lru_purge_enable = true;
 

@@ -63,6 +63,10 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_ui.h"
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+#include "muse_input.h"
+#include "muse_wifi.h"
+#endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_mic_ring.h"
 #include "muse_video.h"
@@ -211,7 +215,14 @@ static void set_phase(muse_call_phase_t phase)
              * quiet spell about a second of the phone's retries. Wake it
              * now, while the phone gets its stream ready. */
             ESP_LOGI(TAG, "waking the screen for the call");
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+            muse_input_wake("ble live call");
+            if (!muse_wifi_connected()) {
+                muse_wifi_apply();
+            }
+#else
             muse_state_set_asleep(false);
+#endif
         }
         call_store_phase(phase);   /* the phase and the unproven mark together: none clears the mark in this store */
     }

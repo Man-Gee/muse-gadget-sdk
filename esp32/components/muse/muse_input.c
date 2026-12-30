@@ -1202,6 +1202,11 @@ static void check_sleep(void)
         return;
     }
     if (muse_voice_in_call()) return;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 && CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    /* Keep Wi-Fi Noise VM command channel online throughout BLE live calls (+30 s post-call tail)
+     * so mid-call display.show_markdown / display.card_upsert / display.prompt never hit node_offline. */
+    if (!muse_call_unproven() && (muse_call_active() || muse_call_ended_within(30 * 1000000LL))) return;
+#endif
     /* On USB the screen times out as on battery (no
      * USB keep-alive); only Sleep when charged: Never holds a lit
      * one, below. The mic captures for someone: the ring stays in sight. */
@@ -1363,6 +1368,11 @@ static bool update_power(void)
  * Not while a voice note recorded offline waits to go (for a while). Returns
  * true while napping.
  */
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+static volatile bool s_note4_wifi_napping = false;
+bool note4_input_is_wifi_napping(void) { return s_note4_wifi_napping; }
+#endif
+
 static bool update_wifi_nap(TickType_t now, bool paused)
 {
     static TickType_t low_since;
@@ -1375,9 +1385,15 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         muse_state_set_as_if_battery(false);
     }
     bool nap = paused && !muse_voice_notes_waiting()
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4 && CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+               && (muse_call_unproven() || (!muse_call_active() && !muse_call_ended_within(30 * 1000000LL)))
+#endif
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
     if (nap != napping) {
         napping = nap;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        s_note4_wifi_napping = nap;
+#endif
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
         muse_wifi_nap(nap);
     }

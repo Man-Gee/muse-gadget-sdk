@@ -341,9 +341,11 @@ if(CONFIG_MUSE_ENABLED)
             "boards/note4/note4_rtc_pcf8563.c"
             "boards/note4/note4_nfc_nt3h.c"
             "boards/note4/note4_text_layout.cpp"
+            "boards/note4/note4_store.cpp"
             "boards/note4/note4_epub.cpp"
             "boards/note4/note4_http_server.cpp"
             "boards/note4/note4_companion.cpp"
+            "boards/note4/note4_commands.cpp"
         )
         list(APPEND srcs ${note4_srcs})
         set_source_files_properties(${note4_srcs} PROPERTIES

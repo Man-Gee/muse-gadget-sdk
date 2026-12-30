@@ -85,6 +85,12 @@ extern "C" {
 #include "muse_state.h"
 }
 #endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+extern "C" {
+void note4_agent_augment_health_json(cJSON *health);
+void note4_agent_on_result_ack(const char *request_id, bool sent_ok);
+}
+#endif
 }
 
 #ifdef PRODUCT_CONTROL_EXTENSION_HEADER
@@ -1275,9 +1281,17 @@ struct pending_json_body {
     bool is_registration = false;
     bool is_heartbeat = false;
     bool is_error_report = false;
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    char request_id[40] = {};
+#endif
 };
 
 static void clear_pending_json_body(pending_json_body &body) {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    if (body.request_id[0]) {
+        note4_agent_on_result_ack(body.request_id, false);
+    }
+#endif
     cJSON_free(body.json);
     body = {};
 }
@@ -2285,6 +2299,13 @@ static char *build_register_json(void) {
 #else
         bool inks4 = false;
 #endif
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        (void)mono;
+        (void)inks4;
+        snprintf(desc, sizeof(desc),
+                 "Draw https:// JPEG/RGB565 image on %dx%d 4-gray e-paper until OK. Use display.show_markdown for text.",
+                 disp_w, disp_h);
+#else
         snprintf(desc, sizeof(desc),
                  "Download an image and draw it on the %dx%d %s. Takes a "
                  "baseline "
@@ -2355,6 +2376,7 @@ static char *build_register_json(void) {
 #endif
                  );
 #endif
+#endif
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
         // A BLE-only gadget has no network of its own (image_fetch.c refuses
         // a URL there): only display.draw_file, from the VM.
@@ -2424,6 +2446,11 @@ static char *build_register_json(void) {
         // A use case taught to Muse by this description alone (session_image.h):
         // what the command is for, what the screen takes, and how to get there.
         // In desc's room again (add_command copied the last one).
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        snprintf(desc, sizeof(desc),
+                 "Show VM baseline JPEG (<30KB, %dx%d) on 4-gray e-paper; duration_ms=0 stays until OK.",
+                 disp_w, disp_h);
+#else
         snprintf(desc, sizeof(desc),
                  "Show a picture on this gadget's screen for duration_ms, then go "
                  "back to what it was showing. This is how to show any picture "
@@ -2439,6 +2466,7 @@ static char *build_register_json(void) {
                  "took; an error says what to fix.",
                  disp_w, disp_h, led_status_display_round() ? "round (the corners are cut off), " : "",
                  disp_w, disp_h);
+#endif
         cJSON *show_required = cJSON_CreateObject();
         cJSON_AddItemToObject(show_required, "path",
                               string_param("Path of the JPEG on this VM, relative to the "
@@ -2447,10 +2475,7 @@ static char *build_register_json(void) {
         cJSON *ms_param = cJSON_CreateObject();
         cJSON_AddStringToObject(ms_param, "type", "integer");
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
-        cJSON_AddStringToObject(ms_param, "description",
-                                "How long to show it, in ms: 0 (default on e-paper: stays on "
-                                "screen at 0 mW until dismissed with OK or display.show_animation), "
-                                "or 1000 to 60000 only if the user explicitly asked for a timer.");
+        cJSON_AddStringToObject(ms_param, "description", "0 (stay until OK) or 1000..60000.");
 #else
         cJSON_AddStringToObject(ms_param, "description",
                                 "How long to show it, in ms: 1000 to 60000, default 5000; "
@@ -2506,62 +2531,160 @@ static char *build_register_json(void) {
 
 #if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
     {
-        #define NOTE4_ADD_BOOL_OPT(obj, key, desc_text) do { \
-            cJSON *_bp = cJSON_CreateObject(); \
-            cJSON_AddStringToObject(_bp, "type", "boolean"); \
-            cJSON_AddStringToObject(_bp, "description", (desc_text)); \
-            cJSON_AddItemToObject((obj), (key), _bp); \
+        #define N4_TP(obj, key, typ) do { \
+            cJSON *_p = cJSON_CreateObject(); \
+            cJSON_AddStringToObject(_p, "type", (typ)); \
+            cJSON_AddItemToObject((obj), (key), _p); \
         } while (0)
-        cJSON *md_req = cJSON_CreateObject();
-        cJSON_AddItemToObject(md_req, "markdown",
-                              string_param("UTF-8 Markdown (# headings, **bold**, `code`, - [ ] tasks, | tables |, EN/ZH)."));
-        cJSON *md_opt = cJSON_CreateObject();
-        cJSON_AddItemToObject(md_opt, "title", string_param("Optional H1 title."));
-        NOTE4_ADD_BOOL_OPT(md_opt, "save_memo", "Also save to Desk Sticky Memo.");
+        #define N4_TMO(name, ms) cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, (name)), "timeout_ms", (ms))
+
+        cJSON *r = cJSON_CreateObject(), *o = cJSON_CreateObject();
+        N4_TP(r, "markdown", "string");
+        N4_TP(o, "title", "string");
+        N4_TP(o, "save_memo", "boolean");
+        N4_TP(o, "card_id", "string");
+        N4_TP(o, "command_id", "string");
+        N4_TP(o, "ttl_s", "integer");
         add_command(commands, "display.show_markdown",
-                    "ALWAYS call this to push full-screen Markdown (# headings, **bold**, `code`, - [ ] checklists, "
-                    "| tables |, multi-line notes) onto the 4.2-inch e-paper screen with UP/DOWN paging.",
-                    md_req, md_opt);
+                    "Render UTF-8 Markdown (EN/ZH, tables, - [ ] tasks) on e-paper; returns stage & hashes.", r, o);
+        N4_TMO("display.show_markdown", 15000);
 
-        cJSON *txt_req = cJSON_CreateObject();
-        cJSON_AddItemToObject(txt_req, "text", string_param("UTF-8 / Markdown text."));
-        cJSON *txt_opt = cJSON_CreateObject();
-        cJSON_AddItemToObject(txt_opt, "title", string_param("Optional heading."));
-        NOTE4_ADD_BOOL_OPT(txt_opt, "save_memo", "Also save to Desk Sticky Memo.");
-        add_command(commands, "display.show_text", "Alias for display.show_markdown.", txt_req, txt_opt);
+        r = cJSON_CreateObject(); o = cJSON_CreateObject();
+        N4_TP(r, "text", "string");
+        N4_TP(o, "title", "string");
+        add_command(commands, "display.show_text", "Alias for display.show_markdown.", r, o);
+        N4_TMO("display.show_text", 15000);
 
-        cJSON *mode_req = cJSON_CreateObject();
-        cJSON_AddItemToObject(mode_req, "mode", string_param("'ebook' or 'muse'."));
-        add_command(commands, "device.set_mode",
-                    "Switch NOTE4 between 'ebook' reader mode and 'muse' companion mode.",
-                    mode_req, nullptr);
-
-        add_command(commands, "ebook.get_current_page",
-                    "Read the currently open eBook title, chapter, page number, and visible page text on NOTE4.",
+        add_command(commands, "display.get_state",
+                    "Read mode, rotation, surface, hashes, retention, last_transaction & presence.",
                     nullptr, nullptr);
 
-        cJSON *sn_req = cJSON_CreateObject();
-        cJSON_AddItemToObject(sn_req, "title", string_param("Book/note title."));
-        cJSON_AddItemToObject(sn_req, "markdown", string_param("UTF-8 Markdown content to save in /files/books/."));
-        cJSON *sn_opt = cJSON_CreateObject();
-        NOTE4_ADD_BOOL_OPT(sn_opt, "open_now", "Open immediately in eBook Reader.");
-        add_command(commands, "ebook.save_note",
-                    "Save a Markdown article, summary, or study guide permanently to NOTE4's offline eBook library.",
-                    sn_req, sn_opt);
+        o = cJSON_CreateObject();
+        N4_TP(o, "transaction_id", "string");
+        add_command(commands, "display.get_transaction", "Get display tx stage.", nullptr, o);
 
-        add_command(commands, "memo.get",
-                    "Read the current Desk Sticky Memo & interactive - [ ] checklist from NOTE4.",
-                    nullptr, nullptr);
+        o = cJSON_CreateObject();
+        N4_TP(o, "encoding", "string");
+        N4_TP(o, "offset_bytes", "integer");
+        add_command(commands, "display.get_framebuffer", "Read 400x300 2bpp framebuffer chunk & hash.", nullptr, o);
 
-        cJSON *mu_req = cJSON_CreateObject();
-        cJSON_AddItemToObject(mu_req, "markdown", string_param("Sticky memo or - [ ] checklist Markdown."));
-        cJSON *mu_opt = cJSON_CreateObject();
-        NOTE4_ADD_BOOL_OPT(mu_opt, "append", "Append instead of replacing.");
-        NOTE4_ADD_BOOL_OPT(mu_opt, "show", "Open interactive Desk Memo view now.");
-        #undef NOTE4_ADD_BOOL_OPT
-        add_command(commands, "memo.update",
-                    "Update or append items to NOTE4's persistent Desk Sticky Memo & Standby Clock checklist.",
-                    mu_req, mu_opt);
+        r = cJSON_CreateObject(); o = cJSON_CreateObject();
+        N4_TP(r, "title", "string");
+        N4_TP(r, "options", "array");
+        N4_TP(o, "body", "string");
+        N4_TP(o, "prompt_id", "string");
+        N4_TP(o, "default_option", "string");
+        N4_TP(o, "timeout_s", "integer");
+        N4_TP(o, "timeout_action", "string");
+        add_command(commands, "display.prompt",
+                    "Show 2-4 button prompt; poll result via device.events.poll.", r, o);
+        N4_TMO("display.prompt", 15000);
+
+        r = cJSON_CreateObject(); o = cJSON_CreateObject();
+        N4_TP(r, "card_id", "string");
+        N4_TP(r, "markdown", "string");
+        N4_TP(o, "title", "string");
+        N4_TP(o, "source", "string");
+        N4_TP(o, "priority", "string");
+        N4_TP(o, "pinned", "boolean");
+        N4_TP(o, "ttl_s", "integer");
+        N4_TP(o, "show_now", "boolean");
+        add_command(commands, "display.card_upsert", "Upsert persistent card (priority, pin, TTL).", r, o);
+        N4_TMO("display.card_upsert", 15000);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "source", "string");
+        add_command(commands, "display.card_list", "List active & expired cards.", nullptr, o);
+
+        r = cJSON_CreateObject();
+        N4_TP(r, "card_id", "string");
+        add_command(commands, "display.card_remove", "Remove card.", r, nullptr);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "source", "string");
+        N4_TP(o, "include_pinned", "boolean");
+        add_command(commands, "display.card_clear", "Clear cards.", nullptr, o);
+
+        r = cJSON_CreateObject();
+        N4_TP(r, "card_id", "string");
+        add_command(commands, "display.card_show", "Show card in front.", r, nullptr);
+        N4_TMO("display.card_show", 15000);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "command_id", "string");
+        add_command(commands, "command.get_outcome", "Lookup command outcome by command_id.", nullptr, o);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "limit", "integer");
+        add_command(commands, "device.events.poll", "Poll button prompt & checkbox events.", nullptr, o);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "event_id", "string");
+        N4_TP(o, "event_ids", "array");
+        add_command(commands, "device.events.ack", "Ack polled events.", nullptr, o);
+
+        r = cJSON_CreateObject();
+        N4_TP(r, "mode", "string");
+        add_command(commands, "device.set_mode", "Set mode: ebook|muse.", r, nullptr);
+
+        add_command(commands, "device.diagnostics", "Presence, battery ADC/mV/%, RAM/PSRAM & store stats.", nullptr, nullptr);
+        add_command(commands, "notification.get_policy", "Get quiet-hours & snooze policy.", nullptr, nullptr);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "quiet_enabled", "boolean");
+        N4_TP(o, "quiet_start", "string");
+        N4_TP(o, "quiet_end", "string");
+        N4_TP(o, "quiet_min_priority", "string");
+        N4_TP(o, "default_ttl_s", "integer");
+        N4_TP(o, "snooze_s", "integer");
+        add_command(commands, "notification.set_policy", "Set quiet-hours & snooze policy.", nullptr, o);
+
+        add_command(commands, "ebook.get_current_page", "Read open book chapter, page & text.", nullptr, nullptr);
+
+        r = cJSON_CreateObject(); o = cJSON_CreateObject();
+        N4_TP(r, "title", "string");
+        N4_TP(r, "markdown", "string");
+        N4_TP(o, "open_now", "boolean");
+        add_command(commands, "ebook.save_note", "Save Markdown note to library.", r, o);
+
+        add_command(commands, "ebook.list", "List saved EPUB/MD/TXT books.", nullptr, nullptr);
+
+        r = cJSON_CreateObject();
+        N4_TP(r, "book_id", "string");
+        add_command(commands, "ebook.open", "Open book.", r, nullptr);
+
+        r = cJSON_CreateObject();
+        N4_TP(r, "book_id", "string");
+        add_command(commands, "ebook.delete", "Delete book.", r, nullptr);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "book_id", "string");
+        add_command(commands, "ebook.get_progress", "Get book progress.", nullptr, o);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "book_id", "string");
+        N4_TP(o, "chapter", "integer");
+        N4_TP(o, "page", "integer");
+        N4_TP(o, "progress_pct", "integer");
+        add_command(commands, "ebook.set_progress", "Set book progress.", nullptr, o);
+
+        o = cJSON_CreateObject();
+        N4_TP(o, "action", "string");
+        N4_TP(o, "book_id", "string");
+        N4_TP(o, "index", "integer");
+        N4_TP(o, "label", "string");
+        add_command(commands, "ebook.bookmarks", "Manage bookmarks (list|add|jump|delete).", nullptr, o);
+
+        add_command(commands, "memo.get", "Read Desk Memo & checklist.", nullptr, nullptr);
+
+        r = cJSON_CreateObject(); o = cJSON_CreateObject();
+        N4_TP(r, "markdown", "string");
+        N4_TP(o, "append", "boolean");
+        N4_TP(o, "show", "boolean");
+        add_command(commands, "memo.update", "Update Desk Memo & checklist.", r, o);
+
+        #undef N4_TMO
+        #undef N4_TP
     }
 #endif
 
@@ -2856,6 +2979,9 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
     const esp_app_desc_t *desc = esp_app_get_description();
     cJSON_AddStringToObject(health, "version",
                             desc ? desc->version : "unknown");
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+    note4_agent_augment_health_json(health);
+#endif
     return health;
 }
 
@@ -3448,6 +3574,9 @@ static bool control_tx_step(esp_tls_t *tls, Session &session, pending_json_body 
         if (!noise_ctrl_session_is_current(
                 pr.session_generation, session_generation)) {
             ESP_LOGW(TAG, "dropping invoke result from stale control session");
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+            note4_agent_on_result_ack(pr.request_id, false);
+#endif
             free(pr.request_id);
             cJSON_Delete(pr.result);
             continue;
@@ -3455,10 +3584,18 @@ static bool control_tx_step(esp_tls_t *tls, Session &session, pending_json_body 
         // wrap_result_json consumes the result tree. Retain its output
         // directly; there is no second whole-message allocation/copy.
         char *json = wrap_result_json(pr.request_id, pr.result);
-        free(pr.request_id);
         if (json) {
             control_tx = {json, strlen(json), 0, false, session_generation};
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+            strncpy(control_tx.request_id, pr.request_id, sizeof(control_tx.request_id) - 1);
+            control_tx.request_id[sizeof(control_tx.request_id) - 1] = '\0';
+#endif
+        } else {
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+            note4_agent_on_result_ack(pr.request_id, false);
+#endif
         }
+        free(pr.request_id);
     }
     if (control_tx.json) {
         size_t old_offset = control_tx.json_offset;
@@ -3491,6 +3628,12 @@ static bool control_tx_step(esp_tls_t *tls, Session &session, pending_json_body 
                      control_tx.is_error_report ? "link.error_report" :
                      "control message",
                      (unsigned)control_tx.json_len);
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+            if (control_tx.request_id[0]) {
+                note4_agent_on_result_ack(control_tx.request_id, true);
+                control_tx.request_id[0] = '\0';
+            }
+#endif
             clear_pending_json_body(control_tx);
         }
     }
@@ -4732,6 +4875,9 @@ static bool ble_session_begin(ble_link &link, uint32_t id) {
                 continue;
             }
         }
+#if CONFIG_MUSE_BOARD_ZECTRIX_NOTE4
+        note4_agent_on_result_ack(pr.request_id, false);
+#endif
         free(pr.request_id);
         cJSON_Delete(pr.result);
     }
